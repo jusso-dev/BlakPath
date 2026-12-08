@@ -237,8 +237,13 @@ test.describe('BlakPath Laravel-Rust E2E Suite', () => {
         await expect(pubPage.getByText(/does not match/i)).toBeVisible();
 
         // Revoke certificate and confirm public verify reflects revocation
-        await page.getByRole('button', { name: 'Revoke' }).first().click();
-        await page.waitForLoadState('networkidle');
+        await Promise.all([
+            page.waitForResponse(
+                (res) => res.url().includes('/revoke') && res.request().method() === 'POST',
+            ),
+            page.getByRole('button', { name: 'Revoke' }).first().click(),
+        ]);
+        await expect(page.getByText(/revoked/i).first()).toBeVisible();
         await pubPage.reload();
         await expect(pubPage.getByText('Revoked', { exact: true }).first()).toBeVisible();
 
@@ -262,8 +267,12 @@ test.describe('BlakPath Laravel-Rust E2E Suite', () => {
         await page.getByLabel('Task title').fill(taskTitle);
         await page.getByRole('button', { name: 'Add task' }).click();
         await expect(page.getByText(taskTitle)).toBeVisible();
-        await page.getByLabel(`Move ${taskTitle}`).selectOption('done');
-        await page.waitForLoadState('networkidle');
+        await Promise.all([
+            page.waitForResponse(
+                (res) => res.url().includes('/tasks/') && res.request().method() === 'POST',
+            ),
+            page.getByLabel(`Move ${taskTitle}`).selectOption('done'),
+        ]);
         await page.reload();
         await expect(page.getByLabel(`Move ${taskTitle}`)).toHaveValue('done');
 
