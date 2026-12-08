@@ -54,7 +54,9 @@ test.describe('BlakPath Laravel-Rust E2E Suite', () => {
         const homeRes = await page.goto('/');
         expect(homeRes?.headers()['x-content-type-options']).toBe('nosniff');
         expect(homeRes?.headers()['x-frame-options']).toBe('DENY');
-        await expect(page.getByText('The software facilitates. Community decides.')).toBeVisible();
+        await expect(
+            page.getByRole('heading', { name: 'The software facilitates. Community decides.' }),
+        ).toBeVisible();
 
         for (const path of ['/accessibility', '/privacy', '/key-custody', '/support', '/sign-up']) {
             await page.goto(path);

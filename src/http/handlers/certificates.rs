@@ -214,7 +214,7 @@ pub async fn sign(
         "decisionId": cert.decision_id.to_string(),
         "outcome": "confirmed",
         "verificationCode": cert.verification_code,
-        "signedAt": signed_at.to_string(),
+        "signedAt": signed_at.as_second(),
         "holderNameHash": holder_name_hash,
         "pdfSha256": pdf_sha256,
     })

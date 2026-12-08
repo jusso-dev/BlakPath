@@ -247,7 +247,7 @@ pub async fn verify_show(Params(code): Params<String>) -> laravel::Result<Page> 
                     "decisionId": c.decision_id.to_string(),
                     "outcome": "confirmed",
                     "verificationCode": c.verification_code,
-                    "signedAt": signed_at.to_string(),
+                    "signedAt": signed_at.as_second(),
                     "holderNameHash": c.holder_name_hash,
                     "pdfSha256": c.sha256,
                 })
