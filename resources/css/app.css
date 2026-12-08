@@ -1,0 +1,123 @@
+@import 'tailwindcss';
+
+/**
+ * BlakPath design system tokens — calm, warm, grounded, human, community-controlled.
+ * WCAG 2.2 AA contrast, visible focus rings, reduced motion, and high contrast support.
+ */
+@theme {
+    --color-charcoal: #24211d;
+    --color-charcoal-soft: #3a352e;
+    --color-off-white: #f7f2ea;
+    --color-off-white-warm: #efe7db;
+
+    --color-ochre: #b45f26;
+    --color-ochre-deep: #8f4718;
+    --color-ochre-soft: #d98a4f;
+
+    --color-desert-gold: #c9992e;
+    --color-desert-gold-deep: #9c740f;
+
+    --color-deep-red: #9c2b21;
+    --color-deep-red-soft: #c0463a;
+
+    --color-eucalyptus: #5c6b57;
+    --color-eucalyptus-deep: #3f4a3b;
+    --color-earth: #7a6c58;
+    --color-earth-soft: #a1927c;
+
+    --color-success: #3f6b47;
+    --color-warning: #9c740f;
+    --color-info: #3f5c6b;
+
+    --color-background: var(--color-off-white);
+    --color-surface: #fffdf9;
+    --color-surface-muted: var(--color-off-white-warm);
+    --color-foreground: var(--color-charcoal);
+    --color-foreground-muted: #5b5347;
+
+    --color-primary: var(--color-ochre-deep);
+    --color-primary-hover: #713611;
+    --color-primary-foreground: #fffdf9;
+
+    --color-secondary: var(--color-surface-muted);
+    --color-secondary-foreground: var(--color-charcoal);
+
+    --color-accent: var(--color-desert-gold);
+    --color-accent-foreground: var(--color-charcoal);
+
+    --color-destructive: var(--color-deep-red);
+    --color-destructive-hover: #7e2119;
+    --color-destructive-foreground: #fffdf9;
+
+    --color-muted: var(--color-surface-muted);
+    --color-muted-foreground: var(--color-foreground-muted);
+
+    --color-border: #d9cebc;
+    --color-border-strong: #b9ab93;
+    --color-input: #d9cebc;
+    --color-ring: var(--color-ochre-deep);
+
+    --color-status-success: var(--color-success);
+    --color-status-success-surface: #e6efe4;
+    --color-status-warning: var(--color-warning);
+    --color-status-warning-surface: #f6ecd2;
+    --color-status-destructive: var(--color-deep-red);
+    --color-status-destructive-surface: #f6e2df;
+    --color-status-info: var(--color-info);
+    --color-status-info-surface: #e2ecef;
+    --color-status-neutral: var(--color-earth);
+    --color-status-neutral-surface: var(--color-off-white-warm);
+
+    --font-sans: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
+}
+
+@layer base {
+    * {
+        border-color: var(--color-border);
+    }
+
+    body {
+        background-color: var(--color-background);
+        color: var(--color-foreground);
+        font-family: var(--font-sans);
+        line-height: 1.6;
+        -webkit-font-smoothing: antialiased;
+    }
+
+    h1, h2, h3, h4 {
+        line-height: 1.25;
+        font-weight: 600;
+        color: var(--color-foreground);
+    }
+
+    :focus-visible {
+        outline: 3px solid var(--color-ring);
+        outline-offset: 2px;
+        border-radius: 0.25rem;
+    }
+}
+
+.skip-link {
+    position: absolute;
+    left: 0.75rem;
+    top: -3.5rem;
+    z-index: 100;
+    border-radius: 0.5rem;
+    background-color: var(--color-charcoal);
+    color: var(--color-off-white);
+    padding: 0.625rem 1rem;
+    font-weight: 600;
+    transition: top 150ms ease;
+}
+
+.skip-link:focus {
+    top: 0.75rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        transition-duration: 0.01ms !important;
+    }
+}

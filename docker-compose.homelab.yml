@@ -1,0 +1,118 @@
+name: blakpath-homelab
+
+x-app-common: &app-common
+  image: blakpath:homelab
+  build:
+    context: .
+    dockerfile: Dockerfile
+    args:
+      APP_REVISION: ${APP_REVISION:-local}
+  env_file:
+    - ${BLAKPATH_ENV_FILE:-.env.homelab}
+  environment:
+    DB_CONNECTION: postgres
+    DATABASE_URL: postgres://${DB_USERNAME:-blakpath}:${DB_PASSWORD:?Set DB_PASSWORD in .env.homelab}@database:5432/${DB_DATABASE:-blakpath}
+    SERVER_HOST: 0.0.0.0
+    SERVER_PORT: '8000'
+  volumes:
+    - blakpath_storage:/app/storage
+  depends_on:
+    database:
+      condition: service_healthy
+  restart: unless-stopped
+
+services:
+  database:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_DB: ${DB_DATABASE:-blakpath}
+      POSTGRES_USER: ${DB_USERNAME:-blakpath}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env.homelab}
+    volumes:
+      - blakpath_postgres:/var/lib/postgresql
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  mailpit:
+    image: axllent/mailpit:latest
+    ports:
+      - '127.0.0.1:${MAILPIT_UI_PORT:-18461}:8025'
+    restart: unless-stopped
+
+  app:
+    <<: *app-common
+    environment:
+      BLAKPATH_ROLE: web
+      DB_CONNECTION: postgres
+      DATABASE_URL: postgres://${DB_USERNAME:-blakpath}:${DB_PASSWORD:?Set DB_PASSWORD in .env.homelab}@database:5432/${DB_DATABASE:-blakpath}
+      SERVER_HOST: 0.0.0.0
+      SERVER_PORT: '8000'
+    ports:
+      - '127.0.0.1:${APP_PORT:-3436}:8000'
+    healthcheck:
+      test: ['CMD', 'curl', '-fsS', 'http://127.0.0.1:8000/up']
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+  worker:
+    <<: *app-common
+    environment:
+      BLAKPATH_ROLE: worker
+      DB_CONNECTION: postgres
+      DATABASE_URL: postgres://${DB_USERNAME:-blakpath}:${DB_PASSWORD:?Set DB_PASSWORD in .env.homelab}@database:5432/${DB_DATABASE:-blakpath}
+    healthcheck:
+      test: ['CMD', 'pgrep', '-f', 'blakpath queue:work']
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    depends_on:
+      app:
+        condition: service_healthy
+      database:
+        condition: service_healthy
+
+  scheduler:
+    <<: *app-common
+    environment:
+      BLAKPATH_ROLE: scheduler
+      DB_CONNECTION: postgres
+      DATABASE_URL: postgres://${DB_USERNAME:-blakpath}:${DB_PASSWORD:?Set DB_PASSWORD in .env.homelab}@database:5432/${DB_DATABASE:-blakpath}
+    healthcheck:
+      test: ['CMD', 'pgrep', '-f', 'blakpath schedule:work']
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    depends_on:
+      app:
+        condition: service_healthy
+      database:
+        condition: service_healthy
+
+  migration:
+    <<: *app-common
+    profiles:
+      - tools
+    environment:
+      BLAKPATH_ROLE: command
+      DB_CONNECTION: postgres
+      DATABASE_URL: postgres://${DB_USERNAME:-blakpath}:${DB_PASSWORD:?Set DB_PASSWORD in .env.homelab}@database:5432/${DB_DATABASE:-blakpath}
+    command:
+      - blakpath
+      - migrate
+      - --force
+      - --no-interaction
+    restart: 'no'
+
+volumes:
+  blakpath_postgres:
+  blakpath_storage:

@@ -1,47 +1,23 @@
-# dependencies
+/target
 /node_modules
-.pnp
-.pnp.*
-
-# next
-/.next/
-/out/
-next-env.d.ts
-*.tsbuildinfo
-
-# production
-/build
-/dist
-
-# testing
-/coverage
+/public/build
+/public/hot
+/bootstrap/ssr
+/storage/*.key
+/storage/app/private/*
+!/storage/app/private/.gitkeep
+/storage/app/public/*
+!/storage/app/public/.gitkeep
+/storage/framework/cache/*
+/storage/framework/sessions/*
+/storage/logs/*
+/.env
+/.env.*
+!/.env.example
+!/.env.homelab.example
 /playwright-report
 /test-results
-/.playwright
-
-# env — never commit secrets
-.env
-.env.*
-!.env.example
-infra/k8s/secret.yaml
-infra/k8s/**/secret.yaml
-
-# local data
-/data
-/tmp
-*.log
-
-# os / editor
+/database/*.sqlite
+/database/*.sqlite-*
 .DS_Store
-*.pem
-# Public AWS RDS trust bundle baked into the runtime image. Not a secret.
-!certs/rds-global-bundle.pem
-.idea
-.vscode/*
-!.vscode/extensions.json
-
-# drizzle local
-/drizzle/meta/_journal.local.json
-
-# otel / observability local
-/.otel
+*.log
