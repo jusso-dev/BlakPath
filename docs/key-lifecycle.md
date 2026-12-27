@@ -76,10 +76,13 @@ key usage check below has passed.
    cannot pretend that rotation happened and the copy fails closed.
 3. Checkpoints the cursor and counts after each saved item. Killing the worker
    loses at most the item in flight. The next attempt resumes. `last_error` is
-   an error name, not a payload.
+   an error name, not a payload. If the job is lost or uses up its attempts, the
+   worker's key health loop queues it again within a minute, or an hour after a
+   failure.
 4. Counts the fields still wrapped by the old CMK and walks them again if there
-   are any. `previous_kms_key_arn` is cleared only at 0. Completion then audits
-   `key.rewrap_completed` once.
+   are any. `previous_kms_key_arn` is cleared only at 0, and only if it still
+   belongs to this replacement. That, the completed status and the
+   `key.rewrap_completed` audit commit together.
 
 The blind-index key moves to the new CMK in the same write that changes the ARN,
 so name and reference search keep working throughout.

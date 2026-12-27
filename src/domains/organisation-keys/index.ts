@@ -26,6 +26,7 @@ export {
   enqueueKeyRewrap,
   processOrganisationKeyRewrap,
   replaceOrganisationKey,
+  resumeKeyReplacements,
   type PersistedRewrap,
 } from './rewrap-job';
 export { sweepOrganisationKeyHealth } from './health';

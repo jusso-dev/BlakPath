@@ -1,6 +1,6 @@
-import { eq } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import { db, type Database } from '@/db/client';
-import { organisationKeyRewraps, organisationKeys } from '@/db/schema';
+import { organisationKeyRewraps, organisationKeys, organisations } from '@/db/schema';
 import { recordPlatformAudit } from '@/domains/audit';
 import type { KeyProvider } from '@/lib/encryption/key-provider';
 import { createKeyProvider } from '@/lib/encryption/provider';
@@ -11,7 +11,10 @@ import {
   type ObjectRewrapStore,
   type RewrapState,
 } from '@/lib/encryption/rewrap';
+import { logger } from '@/lib/observability/logger';
 import { addJob, QueueName, type TenantJob } from '@/lib/queues';
+import { clearFinishedJob } from '@/lib/queues/requeue';
+import { OPERATIONAL_ORGANISATION_STATUSES } from '@/lib/tenancy/organisation-status';
 import { rotateOrganisationKey, type KeyReplacement } from './service';
 import { fieldStoreFor, objectStoreFor } from './rewrap-stores';
 
@@ -36,11 +39,11 @@ export interface PersistedRewrap {
 export interface ProcessRewrapDeps {
   load(rewrapId: string): Promise<PersistedRewrap | null>;
   save(row: PersistedRewrap): Promise<void>;
-  clearPreviousKey(organisationId: string): Promise<void>;
+  /** Complete the row, stop accepting the key it replaced and audit it, all or nothing. */
+  finish(row: PersistedRewrap): Promise<void>;
   fields: FieldRewrapStore;
   objects: ObjectRewrapStore;
   provider: KeyProvider;
-  audit(row: PersistedRewrap): Promise<void>;
 }
 
 /** Extra field passes for writes that were in flight when the key changed. */
@@ -142,45 +145,65 @@ async function defaultDeps(
           fieldCursor: row.fieldCursor,
           objectCursor: row.objectCursor,
           lastError: row.lastError,
-          finishedAt: row.status === 'completed' ? new Date() : null,
         })
         .where(eq(organisationKeyRewraps.id, row.id));
     },
-    async clearPreviousKey(orgId) {
-      await database
-        .update(organisationKeys)
-        .set({ previousKmsKeyArn: null, previousKeyVersion: null })
-        .where(eq(organisationKeys.organisationId, orgId));
+    async finish(row) {
+      await database.transaction(async (tx) => {
+        // Only this replacement's own switch. If a newer one is under way, the
+        // previous key on the row belongs to it and must keep working.
+        await tx
+          .update(organisationKeys)
+          .set({ previousKmsKeyArn: null, previousKeyVersion: null })
+          .where(
+            and(
+              eq(organisationKeys.organisationId, row.organisationId),
+              eq(organisationKeys.previousKmsKeyArn, row.fromKmsKeyArn),
+              eq(organisationKeys.kmsKeyArn, row.toKmsKeyArn),
+              eq(organisationKeys.keyVersion, row.toKeyVersion),
+            ),
+          );
+        await tx
+          .update(organisationKeyRewraps)
+          .set({
+            status: 'completed',
+            phase: 'done',
+            lastError: null,
+            finishedAt: new Date(),
+          })
+          .where(eq(organisationKeyRewraps.id, row.id));
+        await recordPlatformAudit(
+          {
+            action: 'key.rewrap_completed',
+            resourceType: 'organisation_key_rewrap',
+            resourceId: row.id,
+            result: 'success',
+            after: {
+              data: {
+                organisationId: row.organisationId,
+                rewrapId: row.id,
+                fieldsDone: row.fieldsDone,
+                objectsDone: row.objectsDone,
+                kmsKeyArn: row.toKmsKeyArn,
+                keyVersion: row.toKeyVersion,
+              },
+              allow: [
+                'organisationId',
+                'rewrapId',
+                'fieldsDone',
+                'objectsDone',
+                'kmsKeyArn',
+                'keyVersion',
+              ],
+            },
+          },
+          tx,
+        );
+      });
     },
     fields: fieldStoreFor(organisationId, database),
     objects: objectStoreFor(organisationId, database),
     provider: createKeyProvider(),
-    async audit(row) {
-      await recordPlatformAudit({
-        action: 'key.rewrap_completed',
-        resourceType: 'organisation_key_rewrap',
-        resourceId: row.id,
-        result: 'success',
-        after: {
-          data: {
-            organisationId: row.organisationId,
-            rewrapId: row.id,
-            fieldsDone: row.fieldsDone,
-            objectsDone: row.objectsDone,
-            kmsKeyArn: row.toKmsKeyArn,
-            keyVersion: row.toKeyVersion,
-          },
-          allow: [
-            'organisationId',
-            'rewrapId',
-            'fieldsDone',
-            'objectsDone',
-            'kmsKeyArn',
-            'keyVersion',
-          ],
-        },
-      });
-    },
   };
 }
 
@@ -237,21 +260,19 @@ export async function processOrganisationKeyRewrap(input: {
       }
       await run({ ...toState(latest), phase: 'fields', fieldCursor: null });
     }
-    await deps.clearPreviousKey(latest.organisationId);
-    latest = {
-      ...latest,
-      status: 'completed',
-      phase: 'done',
-      lastError: null,
-    };
-    await deps.save(latest);
-    await deps.audit(latest);
+    latest = { ...latest, status: 'completed', phase: 'done', lastError: null };
+    await deps.finish(latest);
     return toState(latest);
   } catch (error) {
     latest = { ...latest, status: 'running', lastError: errorName(error) };
     await deps.save(latest);
     throw error;
   }
+}
+
+/** `-`, not `:`, so it is also the id the queue stores (see `addJob`). */
+function rewrapJobId(rewrapId: string): string {
+  return `key-rewrap-${rewrapId}`;
 }
 
 export async function enqueueKeyRewrap(input: {
@@ -265,12 +286,15 @@ export async function enqueueKeyRewrap(input: {
     rewrapId: input.rewrapId,
   };
   await addJob(QueueName.KeyRewrap, 'rewrap', payload, {
-    jobId: `key-rewrap:${input.rewrapId}`,
+    jobId: rewrapJobId(input.rewrapId),
     delay: REWRAP_START_DELAY_MS,
   });
 }
 
-/** Record the replacement, then queue the re-wrap. */
+/**
+ * Record the replacement, then queue the re-wrap. The replacement stands even if
+ * the queue is unavailable: `resumeKeyReplacements` queues it later.
+ */
 export async function replaceOrganisationKey(input: {
   organisationId: string;
   kmsKeyArn: string;
@@ -282,12 +306,56 @@ export async function replaceOrganisationKey(input: {
     input.kmsKeyArn,
     input.database,
   );
-  await enqueueKeyRewrap({
-    organisationId: input.organisationId,
-    rewrapId: replaced.rewrapId,
-    correlationId: input.correlationId,
-  });
+  try {
+    await enqueueKeyRewrap({
+      organisationId: input.organisationId,
+      rewrapId: replaced.rewrapId,
+      correlationId: input.correlationId,
+    });
+  } catch (err) {
+    logger.error(
+      { err, organisationId: input.organisationId, rewrapId: replaced.rewrapId },
+      'key re-wrap not queued; left for the key health loop',
+    );
+  }
   return replaced;
+}
+
+/**
+ * Queue unfinished re-wraps again when their job was lost or used up its
+ * attempts. They continue from the last checkpoint. Without this the old key could
+ * never be retired, because a second replacement is refused while one is running.
+ * Covers every organisation whose jobs may run, including one still being set up.
+ * Returns the re-wraps queued.
+ */
+export async function resumeKeyReplacements(now: Date = new Date()): Promise<string[]> {
+  const running = await db
+    .select({
+      rewrapId: organisationKeyRewraps.id,
+      organisationId: organisationKeyRewraps.organisationId,
+    })
+    .from(organisationKeyRewraps)
+    .innerJoin(organisations, eq(organisations.id, organisationKeyRewraps.organisationId))
+    .where(
+      and(
+        eq(organisationKeyRewraps.status, 'running'),
+        inArray(organisations.status, [...OPERATIONAL_ORGANISATION_STATUSES]),
+      ),
+    );
+  const queued: string[] = [];
+  for (const { rewrapId, organisationId } of running) {
+    if (!(await clearFinishedJob(QueueName.KeyRewrap, rewrapJobId(rewrapId), now))) {
+      continue;
+    }
+    await enqueueKeyRewrap({
+      organisationId,
+      rewrapId,
+      correlationId: globalThis.crypto.randomUUID(),
+    });
+    logger.warn({ organisationId, rewrapId }, 'key re-wrap queued again');
+    queued.push(rewrapId);
+  }
+  return queued;
 }
 
 export { emptyRewrapState };
