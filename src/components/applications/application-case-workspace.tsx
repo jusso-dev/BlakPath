@@ -425,8 +425,12 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
     }
   }
 
+  const linkedClientName = props.clientId
+    ? (clients.find((client) => client.id === props.clientId)?.displayName ?? null)
+    : null;
+
   return (
-    <div className="grid gap-8 lg:grid-cols-[minmax(0,1fr)_20rem]">
+    <div className="grid gap-8 lg:grid-cols-[minmax(0,1fr)_20rem] print:block print:space-y-6">
       <StepUpDialog open={stepUp.open} onFinish={stepUp.finish} />
       <div className="flex min-w-0 flex-col gap-8">
         {error ? (
@@ -447,44 +451,65 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
             Record only information supplied by the person or their representative.
           </p>
           {props.permissions.updateIntake ? (
-            <form
-              className="mt-5 grid gap-4 sm:grid-cols-[minmax(0,1fr)_12rem_auto] sm:items-end"
-              onSubmit={async (event) => {
-                event.preventDefault();
-                await mutate(
-                  'intake',
-                  { operation: 'update_intake', applicantName, priority },
-                  'Intake details saved.',
-                );
-              }}
-            >
-              <div className="grid gap-2">
-                <Label htmlFor="case-applicant-name">Name as provided</Label>
-                <Input
-                  id="case-applicant-name"
-                  value={applicantName}
-                  onChange={(event) => setApplicantName(event.target.value)}
-                  required
-                  maxLength={200}
-                />
-              </div>
-              <div className="grid gap-2">
-                <Label htmlFor="case-priority">Handling priority</Label>
-                <select
-                  id="case-priority"
-                  value={priority}
-                  onChange={(event) => setPriority(event.target.value)}
-                  className="border-input bg-surface h-10 rounded-md border px-3 text-sm"
-                >
-                  <option value="low">Low</option>
-                  <option value="normal">Normal</option>
-                  <option value="high">High</option>
-                </select>
-              </div>
-              <Button type="submit" disabled={busy !== null}>
-                {busy === 'intake' ? 'Saving…' : 'Save details'}
-              </Button>
-            </form>
+            <>
+              <form
+                className="mt-5 grid gap-4 sm:grid-cols-[minmax(0,1fr)_12rem_auto] sm:items-end print:hidden"
+                onSubmit={async (event) => {
+                  event.preventDefault();
+                  await mutate(
+                    'intake',
+                    { operation: 'update_intake', applicantName, priority },
+                    'Intake details saved.',
+                  );
+                }}
+              >
+                <div className="grid gap-2">
+                  <Label htmlFor="case-applicant-name">Name as provided</Label>
+                  <Input
+                    id="case-applicant-name"
+                    value={applicantName}
+                    onChange={(event) => setApplicantName(event.target.value)}
+                    required
+                    maxLength={200}
+                  />
+                </div>
+                <div className="grid gap-2">
+                  <Label htmlFor="case-priority">Handling priority</Label>
+                  <select
+                    id="case-priority"
+                    value={priority}
+                    onChange={(event) => setPriority(event.target.value)}
+                    className="border-input bg-surface h-10 rounded-md border px-3 text-sm"
+                  >
+                    <option value="low">Low</option>
+                    <option value="normal">Normal</option>
+                    <option value="high">High</option>
+                  </select>
+                </div>
+                <Button type="submit" disabled={busy !== null}>
+                  {busy === 'intake' ? 'Saving…' : 'Save details'}
+                </Button>
+              </form>
+              <dl
+                data-testid="print-intake-summary"
+                className="mt-4 hidden grid-cols-2 gap-3 text-sm print:grid"
+              >
+                <div>
+                  <dt className="text-muted-foreground">Name as provided</dt>
+                  <dd className="font-medium">{applicantName}</dd>
+                </div>
+                <div>
+                  <dt className="text-muted-foreground">Priority</dt>
+                  <dd className="font-medium">{displayLabel(priority)}</dd>
+                </div>
+                {linkedClientName ? (
+                  <div>
+                    <dt className="text-muted-foreground">Client record</dt>
+                    <dd className="font-medium">{linkedClientName}</dd>
+                  </div>
+                ) : null}
+              </dl>
+            </>
           ) : (
             <dl className="mt-4 grid gap-3 text-sm sm:grid-cols-2">
               <div>
@@ -499,7 +524,7 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
           )}
           {props.permissions.updateIntake ? (
             <form
-              className="mt-5 grid gap-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end"
+              className="mt-5 grid gap-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end print:hidden"
               aria-label="Link client"
               onSubmit={async (event) => {
                 event.preventDefault();
@@ -617,7 +642,7 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
                         {downloadable ? (
                           <button
                             type="button"
-                            className="text-primary inline-flex items-center gap-1 text-sm font-semibold underline-offset-4 hover:underline disabled:opacity-60"
+                            className="text-primary inline-flex items-center gap-1 text-sm font-semibold underline-offset-4 hover:underline disabled:opacity-60 print:hidden"
                             disabled={busy !== null}
                             onClick={() => void downloadEvidence(item.id)}
                           >
@@ -629,7 +654,7 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
                     </div>
                     {props.permissions.classifyEvidence ? (
                       <form
-                        className="flex flex-col gap-2 sm:flex-row sm:items-end"
+                        className="flex flex-col gap-2 sm:flex-row sm:items-end print:hidden"
                         onSubmit={(event) => {
                           event.preventDefault();
                           void (async () => {
@@ -709,7 +734,10 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
           )}
 
           {props.permissions.uploadEvidence ? (
-            <form className="border-border mt-6 border-t pt-5" onSubmit={uploadEvidence}>
+            <form
+              className="border-border mt-6 border-t pt-5 print:hidden"
+              onSubmit={uploadEvidence}
+            >
               <Label htmlFor="evidence-file">
                 {props.permissions.uploadOnBehalf
                   ? 'Record evidence received'
@@ -844,7 +872,7 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
           {props.permissions.requestEvidence ? (
             <form
               onSubmit={requestEvidence}
-              className="mt-6 grid gap-4 sm:grid-cols-[minmax(0,1fr)_11rem_auto] sm:items-end"
+              className="mt-6 grid gap-4 sm:grid-cols-[minmax(0,1fr)_11rem_auto] sm:items-end print:hidden"
             >
               <div className="grid gap-2">
                 <Label htmlFor="evidence-request">Request further evidence</Label>
@@ -893,7 +921,7 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
           )}
           {props.permissions.addNote ? (
             <form
-              className="mt-5 grid gap-4 sm:grid-cols-[minmax(0,1fr)_9rem_auto] sm:items-end"
+              className="mt-5 grid gap-4 sm:grid-cols-[minmax(0,1fr)_9rem_auto] sm:items-end print:hidden"
               onSubmit={async (event) => {
                 event.preventDefault();
                 const saved = await mutate(
@@ -936,7 +964,7 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
 
       <aside
         aria-label="Case workflow"
-        className="flex flex-col gap-7 lg:border-l lg:pl-6"
+        className="flex flex-col gap-7 lg:border-l lg:pl-6 print:border-t print:border-l-0 print:pt-6 print:pl-0"
       >
         <section>
           <h2 className="text-sm font-semibold">Current stage</h2>
@@ -958,7 +986,7 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
           </p>
           {props.permissions.assign && !props.assignedToCurrentUser ? (
             <Button
-              className="mt-3 w-full"
+              className="mt-3 w-full print:hidden"
               variant="outline"
               disabled={busy !== null}
               onClick={() =>
@@ -974,7 +1002,7 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
           ) : null}
           {props.permissions.assign && staff.length > 0 ? (
             <form
-              className="mt-4 grid gap-2"
+              className="mt-4 grid gap-2 print:hidden"
               aria-label="Assign case to a colleague"
               onSubmit={async (event) => {
                 event.preventDefault();
@@ -1022,7 +1050,7 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
                 'Case stage updated.',
               );
             }}
-            className="grid gap-3"
+            className="grid gap-3 print:hidden"
           >
             <h2 className="text-sm font-semibold">Record next step</h2>
             <div className="grid gap-2">

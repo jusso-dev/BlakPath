@@ -19,7 +19,7 @@ import {
   type AgendaEntry,
   type PackAgendaEntry,
 } from '@/domains/meetings';
-import { handlePageError } from '@/lib/http/page-errors';
+import { handlePageError, isRecordId } from '@/lib/http/page-errors';
 import { withRequestTenant } from '@/lib/http/tenant-route';
 import { hasAny, hasPermission, subjectFromContext } from '@/lib/permissions/check';
 import { AuthorizationError } from '@/lib/permissions/errors';
@@ -33,6 +33,7 @@ export default async function MeetingDetailPage({
 
   let workspace: MeetingWorkspaceProps | null = null;
   try {
+    if (!isRecordId(id)) throw new AuthorizationError('POLICY_DENIED');
     workspace = await withRequestTenant(async (ctx) => {
       const subject = subjectFromContext(ctx);
       const canPack = hasPermission(subject, 'meeting:pack-access');
@@ -169,14 +170,14 @@ export default async function MeetingDetailPage({
   }
 
   return (
-    <div className="mx-auto w-full max-w-4xl px-4 py-8 sm:px-6">
+    <div className="mx-auto w-full max-w-4xl px-4 py-8 sm:px-6 print:max-w-none print:px-0 print:py-0">
       <Link
         href="/meetings"
-        className="text-muted-foreground text-sm font-semibold underline-offset-4 hover:underline"
+        className="text-muted-foreground text-sm font-semibold underline-offset-4 hover:underline print:hidden"
       >
         Meetings
       </Link>
-      <div className="mt-4">
+      <div className="mt-4 print:mt-0">
         <MeetingWorkspace {...workspace} />
       </div>
     </div>
