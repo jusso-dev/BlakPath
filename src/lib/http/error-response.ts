@@ -127,8 +127,19 @@ const BY_NAME: Record<string, { status: number; code: string; error: string }> =
     code: 'FORM_RESPONSE_ALREADY_LINKED',
     error: 'This response is already linked to a case.',
   },
-  // Platform-operator lifecycle routes only; tenant routes never throw it.
+  // Platform-operator lifecycle & feature-flag routes only; tenant routes never throw these.
   OrganisationNotFoundError: { status: 404, code: 'NOT_FOUND', error: 'Not found' },
+  FeatureFlagOrganisationNotFoundError: {
+    status: 404,
+    code: 'NOT_FOUND',
+    error: 'Not found',
+  },
+  FeatureFlagGovernanceError: {
+    status: 403,
+    code: 'AI_GOVERNANCE_REQUIRED',
+    error:
+      'AI features can only be enabled by an organisation administrator with governance approval.',
+  },
   RoleSeparationOfDutiesError: {
     status: 400,
     code: 'SEPARATION_OF_DUTIES',

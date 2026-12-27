@@ -245,6 +245,30 @@ export const ROUTE_MATRIX: readonly RouteMatrixEntry[] = [
       body: { address: 'deny@example.test' },
     },
   ),
+  route('GET', '/api/admin/feature-flags', { kind: 'platform-operator' }),
+  route(
+    'PUT',
+    '/api/admin/feature-flags',
+    { kind: 'platform-operator' },
+    {
+      body: {
+        key: 'calendar-resource-hard-block',
+        organisationId: null,
+        enabled: true,
+      },
+    },
+  ),
+  route(
+    'DELETE',
+    '/api/admin/feature-flags',
+    { kind: 'platform-operator' },
+    {
+      body: {
+        key: 'calendar-resource-hard-block',
+        organisationId: FAKE_ID,
+      },
+    },
+  ),
   route(
     'POST',
     '/api/admin/organisations/[id]/status',
