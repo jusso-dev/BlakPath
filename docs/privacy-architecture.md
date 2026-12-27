@@ -262,8 +262,10 @@ correction (APP 13), complaints and withdrawal of consent.
   information, or withdraw a consent. Staff do that on the case, person or
   Consents page. The register sends no email or reminder.
 - **Disposal.** The request is deleted with the case or person record it is
-  linked to. An open request does not stop a retention policy from acting on
-  that case; place a legal hold if the case must be kept.
+  linked to. While a request is open, retention leaves alone the linked case, the
+  linked person's cases, and their evidence and form responses. Disposal resumes
+  once a person closes the request, so place a legal hold if the records must be
+  kept for longer.
 
 ## Public certificate checks
 

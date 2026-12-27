@@ -511,6 +511,193 @@ integration('retention sweep', () => {
     expect(deleteAllObjectVersions).not.toHaveBeenCalled();
   });
 
+  it('leaves a case alone while a rights request is open, then acts once it closes', async () => {
+    const orgId = await createOrg();
+    const dueAt = new Date(Date.now() - (MIN_RETENTION_DAYS + 10) * DAY);
+    const [client] = await db
+      .insert(schema.clients)
+      .values({ organisationId: orgId, displayName: 'Fixture client' })
+      .returning({ id: schema.clients.id });
+    if (!client) throw new Error('client insert failed');
+    const [byCase] = await insertApps(orgId, 'ASKED-CASE', 1, dueAt);
+    const [byPerson] = await insertApps(orgId, 'ASKED-PERSON', 1, dueAt, {
+      clientId: client.id,
+    });
+    const [unasked] = await insertApps(orgId, 'UNASKED', 1, dueAt);
+    if (!byCase || !byPerson || !unasked) throw new Error('fixture insert failed');
+    await db.insert(schema.evidence).values(
+      [byCase, byPerson, unasked].map((applicationId) => ({
+        organisationId: orgId,
+        applicationId,
+        fileName: 'asked.pdf',
+        declaredContentType: 'application/pdf',
+        sizeBytes: 10,
+        createdAt: dueAt,
+      })),
+    );
+    const request = {
+      organisationId: orgId,
+      requestType: 'access',
+      receivedOn: '2026-12-01',
+      dueOn: '2026-12-31',
+      originalDueOn: '2026-12-31',
+    };
+    await db.insert(schema.rightsRequests).values([
+      { ...request, applicationId: byCase },
+      { ...request, clientId: client.id, status: 'in_progress' },
+    ]);
+    await addPolicy(orgId, 'application', 'anonymise');
+    await addPolicy(orgId, 'evidence', 'anonymise');
+
+    const anonymised = async () => {
+      const cases = await db
+        .select({
+          id: schema.applications.id,
+          at: schema.applications.anonymisedAt,
+        })
+        .from(schema.applications)
+        .where(drizzle.eq(schema.applications.organisationId, orgId));
+      const files = await db
+        .select({ id: schema.evidence.applicationId, at: schema.evidence.anonymisedAt })
+        .from(schema.evidence)
+        .where(drizzle.eq(schema.evidence.organisationId, orgId));
+      const done = (rows: Array<{ id: string | null; at: Date | null }>) =>
+        rows.filter((row) => row.at !== null).map((row) => row.id);
+      return { cases: done(cases).sort(), files: done(files).sort() };
+    };
+
+    await processRetentionSweep({ organisationId: orgId, correlationId: 'asked-open' });
+    expect(await anonymised()).toEqual({ cases: [unasked], files: [unasked] });
+
+    await db
+      .update(schema.rightsRequests)
+      .set({ status: 'completed', closedAt: new Date() })
+      .where(drizzle.eq(schema.rightsRequests.organisationId, orgId));
+    await processRetentionSweep({ organisationId: orgId, correlationId: 'asked-closed' });
+    const all = [byCase, byPerson, unasked].sort();
+    expect(await anonymised()).toEqual({ cases: all, files: all });
+  });
+
+  /** Two due cases with one file each; the sweep reaches `first` before `second`. */
+  async function twoDueCases(orgId: string) {
+    const base = Date.now() - (MIN_RETENTION_DAYS + 10) * DAY;
+    const [first] = await insertApps(orgId, 'RACE-1', 1, new Date(base - DAY));
+    const [second] = await insertApps(orgId, 'RACE-2', 1, new Date(base));
+    if (!first || !second) throw new Error('fixture insert failed');
+    await db.insert(schema.evidence).values(
+      [first, second].map((applicationId) => ({
+        organisationId: orgId,
+        applicationId,
+        fileName: 'race.pdf',
+        declaredContentType: 'application/pdf',
+        sizeBytes: 10,
+        evidenceKey: `${orgId}/${applicationId}`,
+      })),
+    );
+    return { first, second };
+  }
+
+  function deletedKeys(): string[] {
+    return deleteAllObjectVersions.mock.calls.map(([params]) => params.key);
+  }
+
+  it.each(['rights request', 'legal hold'] as const)(
+    'spares a selected case when a %s lands before its turn',
+    async (protection) => {
+      const orgId = await createOrg();
+      const { first, second } = await twoDueCases(orgId);
+      await addPolicy(orgId, 'application', 'purge');
+      // Both cases are already selected when the first file is deleted.
+      deleteAllObjectVersions.mockImplementationOnce(async () => {
+        if (protection === 'legal hold') {
+          await db.insert(schema.legalHolds).values({
+            organisationId: orgId,
+            resourceType: 'application',
+            resourceId: second,
+            reason: 'subpoena',
+          });
+          return;
+        }
+        await db.insert(schema.rightsRequests).values({
+          organisationId: orgId,
+          applicationId: second,
+          requestType: 'access',
+          receivedOn: '2026-12-01',
+          dueOn: '2026-12-31',
+          originalDueOn: '2026-12-31',
+        });
+      });
+
+      await processRetentionSweep({ organisationId: orgId, correlationId: 'race' });
+
+      const rows = await db
+        .select({ id: schema.applications.id, deletedAt: schema.applications.deletedAt })
+        .from(schema.applications)
+        .where(drizzle.eq(schema.applications.organisationId, orgId));
+      const deletedAt = new Map(rows.map((row) => [row.id, row.deletedAt]));
+      expect(deletedAt.get(first)).toBeInstanceOf(Date);
+      expect(deletedAt.get(second)).toBeNull();
+      expect(deletedKeys()).toEqual([`${orgId}/${first}`]);
+    },
+  );
+
+  it('makes a new rights request wait for a disposal in progress, then refuses it', async () => {
+    const orgId = await createOrg();
+    const { first } = await twoDueCases(orgId);
+    await addPolicy(orgId, 'application', 'purge');
+    const userId = await createUser();
+    const { createRightsRequest } = await import('@/domains/rights-requests');
+    const { runWithTenantContext } = await import('@/lib/tenancy/context');
+    const context = {
+      organisationId: orgId,
+      userId,
+      membershipId: userId,
+      permissions: new Set(['report:export', 'application:read-any']),
+      roles: ['records-officer'],
+      sessionId: userId,
+      correlationId: 'race-wait',
+      requestId: 'race-wait',
+    };
+    const waiting = async () => {
+      const [row] = (await db.execute(
+        drizzle.sql`select count(*)::int as n from pg_locks where locktype = 'advisory' and not granted`,
+      )) as unknown as Array<{ n: number }>;
+      return (row?.n ?? 0) > 0;
+    };
+
+    let settledDuringDelete = true;
+    let outcome: Promise<unknown> = Promise.resolve();
+    deleteAllObjectVersions.mockImplementationOnce(async () => {
+      let settled = false;
+      outcome = runWithTenantContext(context, () =>
+        createRightsRequest({
+          requestType: 'access',
+          receivedOn: '2026-12-01',
+          applicationId: first,
+        }),
+      )
+        .catch((error: unknown) => error)
+        .finally(() => {
+          settled = true;
+        });
+      await vi.waitUntil(async () => settled || (await waiting()), {
+        timeout: 20_000,
+        interval: 50,
+      });
+      settledDuringDelete = settled;
+    });
+
+    await processRetentionSweep({ organisationId: orgId, correlationId: 'race-wait' });
+
+    expect(settledDuringDelete).toBe(false);
+    expect(await outcome).toMatchObject({ code: 'POLICY_DENIED' });
+    const requests = await db
+      .select({ id: schema.rightsRequests.id })
+      .from(schema.rightsRequests)
+      .where(drizzle.eq(schema.rightsRequests.organisationId, orgId));
+    expect(requests).toEqual([]);
+  });
+
   /**
    * A sent letter as `sendCorrespondence` leaves it: sealed text and recipient,
    * a hashed applicant link that is still live, a sealed delivery copy, and a

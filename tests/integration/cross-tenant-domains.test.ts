@@ -1707,6 +1707,20 @@ const CASES: readonly TenantCase[] = [
     refusal: 'empty',
   },
   {
+    fn: 'consent/service.assertKnownAccount',
+    run: (t) => domain('consent/service').assertKnownAccount(t.staffUser),
+    control: 'passes-tenancy',
+  },
+  {
+    fn: 'consent/service.recordConsent',
+    via: 'account',
+    run: (t) =>
+      domain('consent/service').recordConsent({
+        subjectUserId: t.staffUser,
+        purpose: 'Fixture',
+      }),
+  },
+  {
     fn: 'consent/service.recordConsent',
     via: 'client',
     run: (t) =>
@@ -2056,13 +2070,6 @@ const CASES: readonly TenantCase[] = [
   {
     fn: 'api-keys/service.revokeApiKey',
     run: (t) => domain('api-keys/service').revokeApiKey(t.apiKey),
-    // Refused, but by expectRow's "programming error" and not by a denial.
-    refusal: {
-      error: {
-        name: 'Error',
-        message: 'Expected api key to be returned from the database.',
-      },
-    },
   },
 
   // Retention
@@ -2506,7 +2513,7 @@ const TENANT_WIDE_WRITES: ReadonlyArray<{
 ];
 
 /** Raise these with new cases. A lower number means coverage was lost. */
-const EXPECTED_COVERAGE = { withForeignIds: 147, reads: 41, writes: 9, total: 195 };
+const EXPECTED_COVERAGE = { withForeignIds: 148, reads: 41, writes: 9, total: 196 };
 
 /* ---------------------------------------------------------------------------
  * Harness

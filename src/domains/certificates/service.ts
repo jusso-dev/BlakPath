@@ -1323,11 +1323,18 @@ export async function verifyCertificate(
 }
 
 export type HolderCheckStatus =
-  'match' | 'no_match' | 'unbound' | 'not_found' | 'rate_limited' | 'invalid';
+  | 'match'
+  | 'match_name_only'
+  | 'no_match'
+  | 'unbound'
+  | 'not_found'
+  | 'rate_limited'
+  | 'invalid';
 
 /**
- * Compare details a verifier typed with the sealed holder hashes.
- * Match and no-match are the only outcomes when a version-2 seal checks out.
+ * Compare details a verifier typed with the sealed holder hashes. When a
+ * version-2 seal checks out the outcome is a match, a name-only match (a date
+ * was typed but none is sealed) or no match.
  * The typed name and date of birth are never stored or returned.
  */
 export async function checkCertificateHolder(input: {
@@ -1393,5 +1400,7 @@ export async function checkCertificateHolder(input: {
     result: 'success',
     reason: matched ? 'holder_match' : 'holder_no_match',
   });
-  return matched ? 'match' : 'no_match';
+  if (!matched) return 'no_match';
+  // Say so when the date was not compared, or a wrong one would look confirmed.
+  return suppliedDob && !cert.holderDobHash ? 'match_name_only' : 'match';
 }

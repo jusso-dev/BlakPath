@@ -19,6 +19,7 @@ vi.mock('@/lib/storage/s3', async (importOriginal) => ({
 }));
 
 const HOLDER = { name: 'Fixture Holder', dateOfBirth: '1980-02-29' };
+const HOLDER_INTAKE = { dateOfBirth: HOLDER.dateOfBirth };
 
 async function loadRuntime() {
   const [client, schema, tenancy, applications, certificates, keys, env] =
@@ -101,12 +102,12 @@ integration('certificate holder binding', () => {
   });
 
   /** A decided case whose name and intake were sealed by the real write path. */
-  async function decidedCase() {
+  async function decidedCase(intake: Record<string, string> = HOLDER_INTAKE) {
     const { db, schema, tenancy, applications } = runtime;
     const application = await tenancy.runWithTenantContext(context, () =>
       applications.createApplication({
         applicantName: HOLDER.name,
-        intake: { dateOfBirth: HOLDER.dateOfBirth },
+        intake,
       }),
     );
     await db
@@ -137,20 +138,22 @@ integration('certificate holder binding', () => {
     return { applicationId: application.id, decisionId };
   }
 
+  function check(code: string, body: { name: string; dateOfBirth?: string }) {
+    // A fresh address per call, so the public rate limit stays out of the way.
+    return runtime.certificates.checkCertificateHolder({
+      code,
+      body,
+      ipAddress: `test-${randomUUID()}`,
+    });
+  }
+
   async function expectHolderCheck(code: string) {
-    const check = (body: { name: string; dateOfBirth?: string }) =>
-      // A fresh address per call, so the public rate limit stays out of the way.
-      runtime.certificates.checkCertificateHolder({
-        code,
-        body,
-        ipAddress: `test-${randomUUID()}`,
-      });
-    expect(await check({ name: HOLDER.name })).toBe('match');
-    expect(await check(HOLDER)).toBe('match');
-    expect(await check({ name: HOLDER.name, dateOfBirth: '1981-01-01' })).toBe(
+    expect(await check(code, { name: HOLDER.name })).toBe('match');
+    expect(await check(code, HOLDER)).toBe('match');
+    expect(await check(code, { name: HOLDER.name, dateOfBirth: '1981-01-01' })).toBe(
       'no_match',
     );
-    expect(await check({ name: 'Someone Else' })).toBe('no_match');
+    expect(await check(code, { name: 'Someone Else' })).toBe('no_match');
   }
 
   it('binds the opened name and date of birth to a new and a reissued certificate', async () => {
@@ -201,5 +204,21 @@ integration('certificate holder binding', () => {
     });
     await tenancy.runWithTenantContext(context, () => certificates.signCertificate(id));
     await expectHolderCheck(verificationCode);
+  });
+
+  it('says the date was not checked when none is sealed', async () => {
+    const { tenancy, certificates } = runtime;
+    const { decisionId } = await decidedCase({ contactPreference: 'phone' });
+    const draft = await tenancy.runWithTenantContext(context, () =>
+      certificates.generateCertificate({ decisionId }),
+    );
+    expect(draft.holderDobHash).toBeNull();
+    await tenancy.runWithTenantContext(context, () =>
+      certificates.signCertificate(draft.id),
+    );
+    const code = draft.verificationCode;
+    expect(await check(code, { name: HOLDER.name })).toBe('match');
+    expect(await check(code, HOLDER)).toBe('match_name_only');
+    expect(await check(code, { ...HOLDER, name: 'Someone Else' })).toBe('no_match');
   });
 });
