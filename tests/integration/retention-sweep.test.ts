@@ -511,6 +511,73 @@ integration('retention sweep', () => {
     expect(deleteAllObjectVersions).not.toHaveBeenCalled();
   });
 
+  it('leaves a case alone while a rights request is open, then acts once it closes', async () => {
+    const orgId = await createOrg();
+    const dueAt = new Date(Date.now() - (MIN_RETENTION_DAYS + 10) * DAY);
+    const [client] = await db
+      .insert(schema.clients)
+      .values({ organisationId: orgId, displayName: 'Fixture client' })
+      .returning({ id: schema.clients.id });
+    if (!client) throw new Error('client insert failed');
+    const [byCase] = await insertApps(orgId, 'ASKED-CASE', 1, dueAt);
+    const [byPerson] = await insertApps(orgId, 'ASKED-PERSON', 1, dueAt, {
+      clientId: client.id,
+    });
+    const [unasked] = await insertApps(orgId, 'UNASKED', 1, dueAt);
+    if (!byCase || !byPerson || !unasked) throw new Error('fixture insert failed');
+    await db.insert(schema.evidence).values(
+      [byCase, byPerson, unasked].map((applicationId) => ({
+        organisationId: orgId,
+        applicationId,
+        fileName: 'asked.pdf',
+        declaredContentType: 'application/pdf',
+        sizeBytes: 10,
+        createdAt: dueAt,
+      })),
+    );
+    const request = {
+      organisationId: orgId,
+      requestType: 'access',
+      receivedOn: '2026-12-01',
+      dueOn: '2026-12-31',
+      originalDueOn: '2026-12-31',
+    };
+    await db.insert(schema.rightsRequests).values([
+      { ...request, applicationId: byCase },
+      { ...request, clientId: client.id, status: 'in_progress' },
+    ]);
+    await addPolicy(orgId, 'application', 'anonymise');
+    await addPolicy(orgId, 'evidence', 'anonymise');
+
+    const anonymised = async () => {
+      const cases = await db
+        .select({
+          id: schema.applications.id,
+          at: schema.applications.anonymisedAt,
+        })
+        .from(schema.applications)
+        .where(drizzle.eq(schema.applications.organisationId, orgId));
+      const files = await db
+        .select({ id: schema.evidence.applicationId, at: schema.evidence.anonymisedAt })
+        .from(schema.evidence)
+        .where(drizzle.eq(schema.evidence.organisationId, orgId));
+      const done = (rows: Array<{ id: string | null; at: Date | null }>) =>
+        rows.filter((row) => row.at !== null).map((row) => row.id);
+      return { cases: done(cases).sort(), files: done(files).sort() };
+    };
+
+    await processRetentionSweep({ organisationId: orgId, correlationId: 'asked-open' });
+    expect(await anonymised()).toEqual({ cases: [unasked], files: [unasked] });
+
+    await db
+      .update(schema.rightsRequests)
+      .set({ status: 'completed', closedAt: new Date() })
+      .where(drizzle.eq(schema.rightsRequests.organisationId, orgId));
+    await processRetentionSweep({ organisationId: orgId, correlationId: 'asked-closed' });
+    const all = [byCase, byPerson, unasked].sort();
+    expect(await anonymised()).toEqual({ cases: all, files: all });
+  });
+
   /**
    * A sent letter as `sendCorrespondence` leaves it: sealed text and recipient,
    * a hashed applicant link that is still live, a sealed delivery copy, and a

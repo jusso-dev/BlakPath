@@ -118,7 +118,7 @@ export function RetentionPanel({
                   : {}),
               });
             },
-            'Retention policy drafted. A different person must activate it before a sweep applies it. A legal hold stops a record from being touched.',
+            'Retention policy drafted. A different person must activate it before a sweep applies it. A legal hold or an open rights request stops a record from being touched.',
           );
         }}
       >

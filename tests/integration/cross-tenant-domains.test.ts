@@ -2056,13 +2056,6 @@ const CASES: readonly TenantCase[] = [
   {
     fn: 'api-keys/service.revokeApiKey',
     run: (t) => domain('api-keys/service').revokeApiKey(t.apiKey),
-    // Refused, but by expectRow's "programming error" and not by a denial.
-    refusal: {
-      error: {
-        name: 'Error',
-        message: 'Expected api key to be returned from the database.',
-      },
-    },
   },
 
   // Retention

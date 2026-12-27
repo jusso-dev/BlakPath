@@ -39,6 +39,7 @@ import {
   retentionPolicies,
   reviewComments,
   reviews,
+  rightsRequests,
 } from '@/db/schema';
 import type { Database } from '@/db/client';
 import { scopeFor } from '@/db/tenant-db';
@@ -52,6 +53,7 @@ import {
   sealFormResponse,
   sealNoteBody,
 } from '@/lib/encryption/tenant-fields';
+import { OPEN_STATUSES } from '@/domains/rights-requests/workflow';
 import { nextRowVersion } from '@/lib/concurrency/claim';
 import { logger } from '@/lib/observability/logger';
 import {
@@ -81,7 +83,8 @@ import {
  * Retention sweep (worker side).
  *
  * For each active policy that a second person approved (issue #44), selects
- * records past retention that are not under a legal hold and not already
+ * records past retention that are not under a legal hold, not the subject of an
+ * open rights request (issue #46), and not already
  * anonymised or tombstoned. A purge, and the hard-delete after grace, runs only
  * when the policy's disposal authority reference matches a current
  * records-manager sign-off; otherwise the policy is skipped and the block is
@@ -156,6 +159,27 @@ function afterCursor(at: PgColumn, id: PgColumn, cursor: Cursor | null): SQL | u
   return or(gt(at, cursor.at), and(eq(at, cursor.at), gt(id, cursor.id))) as SQL;
 }
 
+/**
+ * No open rights request about this case, or about the person it belongs to.
+ * Destroying a record someone has asked to see or correct would decide their
+ * request for them. Disposal resumes once a person closes the request.
+ */
+function noOpenRightsRequest(organisationId: string, caseId: SQL): SQL {
+  return sql`not exists (
+    select 1 from ${rightsRequests}
+    where ${rightsRequests.organisationId} = ${organisationId}
+      and ${inArray(rightsRequests.status, [...OPEN_STATUSES])}
+      and (
+        ${rightsRequests.applicationId} = ${caseId}
+        or ${rightsRequests.clientId} in (
+          select requested_case.client_id from ${applications} as requested_case
+          where requested_case.id = ${caseId}
+            and requested_case.organisation_id = ${organisationId}
+        )
+      )
+  )`;
+}
+
 /** A hold on the row, or on a child the application cascade would touch. */
 function applicationNotHeld(organisationId: string): SQL {
   return sql`not exists (
@@ -179,7 +203,7 @@ function applicationNotHeld(organisationId: string): SQL {
               and ${forms.organisationId} = ${organisationId}
           ))
       )
-  )`;
+  ) and ${noOpenRightsRequest(organisationId, sql`${applications.id}`)}`;
 }
 
 function evidenceNotHeld(organisationId: string): SQL {
@@ -193,7 +217,7 @@ function evidenceNotHeld(organisationId: string): SQL {
         or (${legalHolds.resourceType} = 'application'
           and ${legalHolds.resourceId} = ${evidence.applicationId}::text)
       )
-  )`;
+  ) and ${noOpenRightsRequest(organisationId, sql`${evidence.applicationId}`)}`;
 }
 
 function formResponseNotHeld(organisationId: string): SQL {
@@ -211,7 +235,10 @@ function formResponseNotHeld(organisationId: string): SQL {
               and ${forms.applicationId} is not null
           ))
       )
-  )`;
+  ) and ${noOpenRightsRequest(
+    organisationId,
+    sql`(select ${forms.applicationId} from ${forms} where ${forms.id} = ${formResponses.formId})`,
+  )}`;
 }
 
 function issuedCertificateExists(

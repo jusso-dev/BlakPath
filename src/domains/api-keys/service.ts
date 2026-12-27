@@ -1,5 +1,6 @@
 import { desc, eq, isNull } from 'drizzle-orm';
 import { customAlphabet } from 'nanoid';
+import { z } from 'zod';
 import { apiKeys } from '@/db/schema';
 import { currentScope } from '@/db/tenant-db';
 import { expectRow } from '@/db/expect-row';
@@ -137,6 +138,7 @@ export async function listApiKeys(): Promise<
 export async function revokeApiKey(id: string): Promise<ApiKeyRow> {
   const ctx = requireTenantContext();
   requirePermission(subjectFromContext(ctx), 'tenant:configure');
+  if (!z.uuid().safeParse(id).success) throw new AuthorizationError('POLICY_DENIED');
 
   const scope = currentScope();
   return scope.db.transaction(async (tx) => {
@@ -151,7 +153,9 @@ export async function revokeApiKey(id: string): Promise<ApiKeyRow> {
         ),
       )
       .returning();
-    const row = expectRow(updated[0], 'api key');
+    const row = updated[0];
+    // Unknown, already revoked and another tenant's key all look the same.
+    if (!row) throw new AuthorizationError('POLICY_DENIED');
 
     await recordAudit(
       {
