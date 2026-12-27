@@ -127,6 +127,14 @@ export const formResponses = pgTable(
     submittedAt: timestamp('submitted_at', { withTimezone: true }).notNull().defaultNow(),
     /** Coarse origin for abuse investigation; not shown in the UI. */
     ipAddress: text('ip_address'),
+    /**
+     * APP 5 collection-notice acknowledgement captured at submission time when
+     * the organisation had published `consentWording`. Non-PII proof of which
+     * notice version and SHA-256 digest the respondent acknowledged.
+     */
+    noticeAcknowledgedAt: timestamp('notice_acknowledged_at', { withTimezone: true }),
+    noticeVersion: text('notice_version'),
+    noticeSha256: text('notice_sha256'),
     /** Set once retention has anonymised this response. A later sweep skips it. */
     anonymisedAt: timestamp('anonymised_at', { withTimezone: true }),
     ...timestamps,

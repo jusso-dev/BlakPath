@@ -17,6 +17,8 @@ export interface CaseFormResponseView {
   respondentEmail: string | null;
   submittedAt: string;
   answers: Record<string, unknown>;
+  noticeAcknowledgedAt?: string | null;
+  noticeVersion?: string | null;
 }
 
 function entries(
@@ -59,7 +61,21 @@ export function CaseFormResponses({ responses }: { responses: CaseFormResponseVi
                 {response.respondentName ?? response.respondentEmail ?? 'Anonymous'}
               </span>
               <span>·</span>
-              <span>{new Date(response.submittedAt).toLocaleString()}</span>
+              <span>
+                {new Date(response.submittedAt).toLocaleString('en-AU', {
+                  dateStyle: 'medium',
+                  timeStyle: 'short',
+                })}
+              </span>
+              {response.noticeAcknowledgedAt ? (
+                <>
+                  <span>·</span>
+                  <span>
+                    Collection notice acknowledged
+                    {response.noticeVersion ? ` (v${response.noticeVersion})` : ''}
+                  </span>
+                </>
+              ) : null}
             </div>
             <dl className="grid gap-1 text-sm sm:grid-cols-[max-content_1fr] sm:gap-x-4">
               {entries(response.fields, response.answers).map((entry) => (

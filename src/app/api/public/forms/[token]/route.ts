@@ -38,8 +38,16 @@ export const POST = tenantHandler(async function POST(
   // FormTokenError (404) and OrganisationUnavailableError (403) map in the
   // shared mapper with the same status and message as before.
   try {
-    const body = (await request.json()) as { answers?: unknown };
-    await submitPublicResponse(token, body.answers, ipAddress);
+    const body = (await request.json()) as {
+      answers?: unknown;
+      noticeAcknowledgement?: unknown;
+    };
+    await submitPublicResponse(
+      token,
+      body.answers,
+      ipAddress,
+      body.noticeAcknowledgement,
+    );
     return NextResponse.json({ ok: true });
   } catch (error) {
     // Malformed JSON and answer-policy failures share one message so the

@@ -379,6 +379,8 @@ export default async function ApplicationDetailPage({
           respondentEmail: response.respondentEmail,
           submittedAt: response.submittedAt.toISOString(),
           answers: response.answers,
+          noticeAcknowledgedAt: response.noticeAcknowledgedAt?.toISOString() ?? null,
+          noticeVersion: response.noticeVersion,
         })),
       };
     });

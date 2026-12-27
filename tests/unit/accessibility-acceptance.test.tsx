@@ -10,6 +10,11 @@ import { PublicFormRenderer } from '@/components/forms/public-form-renderer';
 import { MeetingWorkspace } from '@/components/meetings/meeting-workspace';
 import { StartApplicationForm } from '@/components/portal/start-application-form';
 import { OrganisationSettingsEditor } from '@/components/settings/organisation-settings-editor';
+import { SiteFooter } from '@/components/site-footer';
+import AccessibilityPage from '@/app/accessibility/page';
+import PrivacyPage from '@/app/privacy/page';
+import SupportPage from '@/app/support/page';
+import TermsPage from '@/app/terms/page';
 
 const navigation = vi.hoisted(() => ({
   refresh: vi.fn(),
@@ -349,6 +354,7 @@ describe('WCAG 2.2 AA acceptance & keyboard interaction coverage (#19)', () => {
             title: 'Privacy & consent',
             version: '2026-10',
             body: 'Your answers are stored only for your organisation.',
+            sha256: 'a'.repeat(64),
           },
           draft: {
             answers: { full_name: '' },
@@ -367,7 +373,56 @@ describe('WCAG 2.2 AA acceptance & keyboard interaction coverage (#19)', () => {
         'Some answers need another look. Please check the form and try again.',
       ),
     ).toBeTruthy();
+    expect(
+      screen.getByText('Acknowledge the collection notice before submitting.'),
+    ).toBeTruthy();
     await expectNoWcagViolations(container);
+
+    // Filling required answers still blocks submit until the collection notice is acknowledged
+    fireEvent.change(screen.getByLabelText(/Full name/), {
+      target: { value: 'Yolŋu Applicant' },
+    });
+    fireEvent.click(screen.getByLabelText('Email'));
+    fireEvent.click(screen.getByRole('button', { name: 'Submit' }));
+    expect(
+      screen.getByText(
+        'Please read and acknowledge the collection notice before submitting.',
+      ),
+    ).toBeTruthy();
+    expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+
+    // Acknowledging the notice sends the versioned SHA-256 hash on submit
+    vi.mocked(fetch).mockResolvedValueOnce(
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    fireEvent.click(
+      screen.getByLabelText(/I have read and acknowledge this collection notice/),
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Submit' }));
+    expect(
+      await screen.findByText('Thank you — your response has been recorded.'),
+    ).toBeTruthy();
+    expect(vi.mocked(fetch)).toHaveBeenCalledWith(
+      '/api/public/forms/tok-123',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          answers: {
+            full_name: 'Yolŋu Applicant',
+            contact_methods: ['Email'],
+            ack: false,
+          },
+          noticeAcknowledgement: {
+            acknowledged: true,
+            version: '2026-10',
+            sha256: 'a'.repeat(64),
+          },
+        }),
+      }),
+    );
   });
 
   it('StartApplicationForm validates blank name accessibly and passes axe', async () => {
@@ -452,5 +507,19 @@ describe('WCAG 2.2 AA acceptance & keyboard interaction coverage (#19)', () => {
       />,
     );
     await expectNoWcagViolations(settingsContainer);
+  });
+
+  it('public policy pages (Privacy, Terms, Accessibility, Support) and SiteFooter pass WCAG 2.2 AA', async () => {
+    for (const element of [
+      <PrivacyPage key="privacy" />,
+      <TermsPage key="terms" />,
+      <AccessibilityPage key="accessibility" />,
+      <SupportPage key="support" />,
+      <SiteFooter key="footer" />,
+    ]) {
+      const { container } = render(element);
+      await expectNoWcagViolations(container);
+      cleanup();
+    }
   });
 });

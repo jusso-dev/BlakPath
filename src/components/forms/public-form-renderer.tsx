@@ -202,6 +202,8 @@ export function PublicFormRenderer({ token, form }: { token: string; form: Publi
   );
   const [submit, setSubmit] = useState<SubmitState>({ status: 'idle' });
   const [invalidKeys, setInvalidKeys] = useState<ReadonlySet<string>>(new Set());
+  const [noticeAcknowledged, setNoticeAcknowledged] = useState(false);
+  const [noticeInvalid, setNoticeInvalid] = useState(false);
   const [draftExpiresAt, setDraftExpiresAt] = useState<string | null>(
     () => form.draft?.expiresAt ?? null,
   );
@@ -297,32 +299,51 @@ export function PublicFormRenderer({ token, form }: { token: string; form: Publi
     const missing = form.fields.filter((field) =>
       missingRequiredAnswer(field, values[field.key] ?? initialValue(field)),
     );
-    if (missing.length > 0) {
+    const needsNoticeAck = Boolean(form.consentWording) && !noticeAcknowledged;
+    if (missing.length > 0 || needsNoticeAck) {
       const keys = new Set(missing.map(({ key }) => key));
       setInvalidKeys(keys);
+      setNoticeInvalid(needsNoticeAck);
       setSubmit({
         status: 'error',
-        message: 'Some answers need another look. Please check the form and try again.',
+        message:
+          missing.length > 0
+            ? 'Some answers need another look. Please check the form and try again.'
+            : 'Please read and acknowledge the collection notice before submitting.',
       });
       const first = missing[0];
       requestAnimationFrame(() => {
-        if (!first) return;
-        const id = `${baseId}-${first.key}`;
-        const focusId = first.type === 'multiselect' ? `${id}-opt-0` : id;
-        document.getElementById(focusId)?.focus();
+        if (first) {
+          const id = `${baseId}-${first.key}`;
+          const focusId = first.type === 'multiselect' ? `${id}-opt-0` : id;
+          document.getElementById(focusId)?.focus();
+        } else if (needsNoticeAck) {
+          document.getElementById(`${baseId}-consent-ack`)?.focus();
+        }
       });
       return;
     }
 
     setInvalidKeys(new Set());
+    setNoticeInvalid(false);
     setSubmit({ status: 'submitting' });
     const answers = buildAnswers(form.fields, values);
+    const noticeAcknowledgement = form.consentWording
+      ? {
+          acknowledged: true as const,
+          version: form.consentWording.version,
+          sha256: form.consentWording.sha256,
+        }
+      : undefined;
 
     try {
       const res = await fetch(`/api/public/forms/${encodeURIComponent(token)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ answers }),
+        body: JSON.stringify({
+          answers,
+          ...(noticeAcknowledgement ? { noticeAcknowledgement } : {}),
+        }),
       });
 
       if (res.ok) {
@@ -426,7 +447,7 @@ export function PublicFormRenderer({ token, form }: { token: string; form: Publi
               className="border-border bg-surface-muted rounded-md border p-4"
             >
               <h2 id={`${baseId}-consent`} className="text-sm font-semibold">
-                {form.consentWording.title ?? 'Consent'}
+                {form.consentWording.title ?? 'Collection notice and consent'}
               </h2>
               {form.consentWording.version ? (
                 <p className="text-muted-foreground mt-1 text-xs">
@@ -436,6 +457,41 @@ export function PublicFormRenderer({ token, form }: { token: string; form: Publi
               <p className="mt-2 text-sm whitespace-pre-wrap">
                 {form.consentWording.body}
               </p>
+              <div className="mt-4 flex flex-col gap-1.5">
+                <div className="flex items-start gap-2">
+                  <input
+                    id={`${baseId}-consent-ack`}
+                    type="checkbox"
+                    checked={noticeAcknowledged}
+                    aria-required="true"
+                    aria-invalid={noticeInvalid || undefined}
+                    aria-describedby={
+                      noticeInvalid ? `${baseId}-consent-ack-error` : undefined
+                    }
+                    onChange={(event) => {
+                      setNoticeAcknowledged(event.target.checked);
+                      if (event.target.checked) setNoticeInvalid(false);
+                    }}
+                    className="border-input text-primary focus-visible:ring-ring mt-0.5 size-5 rounded"
+                  />
+                  <Label
+                    htmlFor={`${baseId}-consent-ack`}
+                    required
+                    className="font-medium"
+                  >
+                    I have read and acknowledge this collection notice.
+                  </Label>
+                </div>
+                {noticeInvalid ? (
+                  <p
+                    id={`${baseId}-consent-ack-error`}
+                    role="alert"
+                    className="text-destructive text-sm font-medium"
+                  >
+                    Acknowledge the collection notice before submitting.
+                  </p>
+                ) : null}
+              </div>
             </section>
           ) : null}
 
