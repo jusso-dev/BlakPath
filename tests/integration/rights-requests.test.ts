@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { ConcurrencyConflictError } from '@/lib/concurrency/error';
 import type { Permission } from '@/lib/permissions/catalog';
 import type { TenantContext } from '@/lib/tenancy/context';
@@ -189,6 +189,10 @@ integration('rights requests', () => {
       await rt.db.delete(rt.schema.users).where(inArray(rt.schema.users.id, userIds));
     }
     await rt.sqlClient.end({ timeout: 5 });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   it('logs, extends and completes a request, sealing every free-text column', async () => {
@@ -419,6 +423,8 @@ integration('rights requests', () => {
   });
 
   it('counts for the dashboard exactly what the register shows each person', async () => {
+    // Due dates move at midnight, so every read here must see the same day.
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() });
     const tenant = await makeTenant('due');
     extraTenants.push(tenant);
     const { addCalendarDays, todayCalendarDate } =
@@ -437,12 +443,22 @@ integration('rights requests', () => {
         ...link,
       });
     }
+    // Another organisation with both kinds, which must not be counted here.
+    for (const received of [-31, -30]) {
+      await create(away.office, {
+        receivedOn: addCalendarDays(today, received),
+        applicationId: away.applicationId,
+      });
+    }
 
     const counts = (context: TenantContext) =>
       as(context, () => rt.rights.countRightsRequestsDue());
     const shown = async (context: TenantContext, due: 'overdue' | 'due_soon') =>
       (await as(context, () => rt.rights.listRightsRequests({ due }))).items.length;
 
+    const elsewhere = await counts(away.office);
+    expect(elsewhere.overdue).toBeGreaterThan(0);
+    expect(elsewhere.dueSoon).toBeGreaterThan(0);
     expect(await counts(tenant.office)).toEqual({ overdue: 2, dueSoon: 2 });
     for (const context of [tenant.office, tenant.caseWorker]) {
       expect(await counts(context)).toEqual({

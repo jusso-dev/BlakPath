@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { render, screen, within } from '@testing-library/react';
 import axe from 'axe-core';
 import { describe, expect, it, vi } from 'vitest';
 import { StatDashboard } from '@/components/dashboard/stat-dashboard';
@@ -36,8 +36,11 @@ describe('dashboard attention list', () => {
     expect(overdue.getAttribute('href')).toBe('/rights-requests?due=overdue');
     const dueSoon = screen.getByRole('link', { name: 'Rights requests due soon' });
     expect(dueSoon.getAttribute('href')).toBe('/rights-requests?due=due_soon');
-    expect(screen.getAllByText('Overdue tasks').length).toBeGreaterThan(0);
-    expect(screen.queryByRole('link', { name: 'Overdue tasks' })).toBeNull();
+    // A metric card uses the same words, so look inside the attention list.
+    const list = overdue.closest('ul');
+    if (!list) throw new Error('attention list not found');
+    expect(within(list).getByText('Overdue tasks')).toBeTruthy();
+    expect(within(list).queryByRole('link', { name: 'Overdue tasks' })).toBeNull();
 
     const results = await axe.run(container, {
       runOnly: ['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa'],
