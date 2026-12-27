@@ -77,6 +77,7 @@ const MODULES_NOT_COVERED: Record<string, string> = {
     'Reads another tenant by design, under an approved grant. See tests/integration/break-glass.test.ts.',
   'dashboard/layout': 'Stores the caller’s own card order. Takes no record id.',
   'dashboard/stats': 'Returns counts for the active tenant. Takes no record id.',
+  'correspondence/sweep': 'Worker sweep over one organisation id. Takes no record id.',
   'evidence/sweep': 'Worker sweep over one organisation id. Takes no record id.',
   'family-links/cultural-safety':
     'Reads the active tenant’s wording. Takes no record id.',

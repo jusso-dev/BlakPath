@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { eq } from 'drizzle-orm';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
  * Database proof for human-sent correspondence (#99). Skipped unless
@@ -12,24 +12,13 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 const integration =
   process.env.RUN_INTEGRATION === 'true' ? describe.sequential : describe.skip;
 
-vi.mock('@/lib/email/queue', async () => {
-  const fields = await import('@/lib/encryption/tenant-fields');
-  return {
-    queueTenantEmail: async (input: {
-      organisationId: string;
-      to: string;
-      subject: string;
-      text: string;
-    }) =>
-      fields.insertSealedCorrespondence({
-        organisationId: input.organisationId,
-        recipient: input.to,
-        subject: input.subject,
-        textBody: input.text,
-        htmlBody: null,
-      }),
-  };
-});
+const queue = vi.hoisted(() => ({
+  addJob: vi.fn(async (..._args: unknown[]): Promise<string | undefined> => 'job'),
+}));
+vi.mock('@/lib/queues', async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  addJob: queue.addJob,
+}));
 
 async function loadRuntime() {
   const [client, schema, tenancy, applications, evidence, correspondence, fields] =
@@ -42,6 +31,7 @@ async function loadRuntime() {
       import('@/domains/correspondence'),
       import('@/lib/encryption/tenant-fields'),
     ]);
+  const sweep = await import('@/domains/correspondence/sweep');
   return {
     ...client,
     schema,
@@ -50,6 +40,7 @@ async function loadRuntime() {
     evidence,
     correspondence,
     fields,
+    sweep,
   };
 }
 
@@ -238,6 +229,103 @@ integration('correspondence', () => {
     expect(
       await runtime.correspondence.getPublicCertificateDownloadUrl(token),
     ).toBeNull();
+  });
+
+  describe('when the email queue is unavailable', () => {
+    const later = () => new Date(Date.now() + 10 * 60 * 1000);
+    const sweep = (now = later()) =>
+      runtime.sweep.sweepWaitingLetters({
+        organisationId,
+        correlationId: randomUUID(),
+        now,
+      });
+
+    async function sendLetter() {
+      const { item } = await asStaff(() =>
+        runtime.correspondence.draftCorrespondence(applicationId, {
+          kind: 'general',
+          channel: 'email',
+          recipientEmail: 'jane.letterhead@example.test',
+        }),
+      );
+      return asStaff(() => runtime.correspondence.sendCorrespondence(item.id));
+    }
+
+    async function waiting(messageId: string | null) {
+      const [row] = await runtime.db
+        .select({ awaitingQueue: runtime.schema.correspondenceMessages.awaitingQueue })
+        .from(runtime.schema.correspondenceMessages)
+        .where(eq(runtime.schema.correspondenceMessages.id, messageId ?? ''));
+      return row?.awaitingQueue;
+    }
+
+    beforeEach(() => {
+      queue.addJob.mockReset();
+      queue.addJob.mockResolvedValue('job');
+    });
+
+    it('queues a letter once and leaves nothing for the sweep', async () => {
+      const sent = await sendLetter();
+      expect(await waiting(sent.messageId)).toBe(false);
+      await sweep();
+      expect(queue.addJob).toHaveBeenCalledTimes(1);
+      expect(queue.addJob).toHaveBeenCalledWith(
+        'email',
+        'send',
+        expect.objectContaining({ organisationId, messageId: sent.messageId }),
+        { jobId: sent.messageId },
+      );
+    });
+
+    it('keeps the letter and queues it when the queue returns', async () => {
+      queue.addJob.mockRejectedValueOnce(new Error('queue down'));
+      const sent = await sendLetter();
+      expect(sent.status).toBe('sent');
+      expect(await waiting(sent.messageId)).toBe(true);
+
+      // Too recent: the request may still be queueing it.
+      expect(await sweep(new Date())).toEqual({ queued: 0 });
+      expect(await sweep()).toEqual({ queued: 1 });
+      expect(queue.addJob).toHaveBeenLastCalledWith(
+        'email',
+        'send',
+        expect.objectContaining({ messageId: sent.messageId }),
+        { jobId: sent.messageId },
+      );
+      expect(await sweep()).toEqual({ queued: 0 });
+    });
+
+    it('does not keep staff waiting on a queue that never answers', async () => {
+      queue.addJob.mockReturnValueOnce(new Promise(() => undefined));
+      const sent = await sendLetter();
+      expect(sent.status).toBe('sent');
+      expect(await waiting(sent.messageId)).toBe(true);
+      expect(await sweep()).toEqual({ queued: 1 });
+    }, 20_000);
+
+    it('holds a waiting letter while the case is paused', async () => {
+      queue.addJob.mockRejectedValueOnce(new Error('queue down'));
+      await sendLetter();
+      const pause = (at: Date | null) =>
+        runtime.db
+          .update(runtime.schema.applications)
+          .set({ communicationsPausedAt: at })
+          .where(eq(runtime.schema.applications.id, applicationId));
+      await pause(new Date());
+      try {
+        expect(await sweep()).toEqual({ queued: 0 });
+      } finally {
+        await pause(null);
+      }
+      expect(await sweep()).toEqual({ queued: 1 });
+    });
+
+    it('does not send a letter whose link has expired', async () => {
+      queue.addJob.mockRejectedValueOnce(new Error('queue down'));
+      const sent = await sendLetter();
+      const afterExpiry = new Date((sent.portalExpiresAt?.getTime() ?? 0) + 1000);
+      expect(await sweep(afterExpiry)).toEqual({ queued: 0 });
+    });
   });
 
   it('refuses sends that are missing their facts', async () => {

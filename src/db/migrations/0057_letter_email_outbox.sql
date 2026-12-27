@@ -1,0 +1,2 @@
+ALTER TABLE "correspondence_messages" ADD COLUMN "awaiting_queue" boolean DEFAULT false NOT NULL;--> statement-breakpoint
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "correspondence_messages_awaiting_idx" ON "correspondence_messages" USING btree ("organisation_id","created_at") WHERE "correspondence_messages"."awaiting_queue";

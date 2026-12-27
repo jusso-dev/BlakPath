@@ -1,4 +1,4 @@
-import { relations } from 'drizzle-orm';
+import { relations, sql } from 'drizzle-orm';
 import {
   boolean,
   index,
@@ -40,9 +40,19 @@ export const correspondenceMessages = pgTable(
     subject: text('subject').notNull(),
     textBody: text('text_body').notNull(),
     htmlBody: text('html_body'),
+    /**
+     * Saved with the letter it delivers, but not yet handed to the email queue.
+     * Cleared once queued. A sweep queues any that are left behind.
+     */
+    awaitingQueue: boolean('awaiting_queue').notNull().default(false),
     ...timestamps,
   },
-  (table) => [index('correspondence_messages_org_idx').on(table.organisationId)],
+  (table) => [
+    index('correspondence_messages_org_idx').on(table.organisationId),
+    index('correspondence_messages_awaiting_idx')
+      .on(table.organisationId, table.createdAt)
+      .where(sql`${table.awaitingQueue}`),
+  ],
 );
 
 /**

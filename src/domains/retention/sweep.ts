@@ -660,13 +660,14 @@ async function anonymiseCorrespondence(
     if (row.messageId) {
       await tx
         .update(correspondenceMessages)
-        .set(
-          await sealCorrespondenceMessageText(
+        .set({
+          ...(await sealCorrespondenceMessageText(
             organisationId,
             row.messageId,
             ANONYMISED_PLACEHOLDER,
-          ),
-        )
+          )),
+          awaitingQueue: false,
+        })
         .where(
           and(
             eq(correspondenceMessages.organisationId, organisationId),

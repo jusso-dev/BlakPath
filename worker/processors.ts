@@ -15,6 +15,7 @@ import {
   invitationKindFromJobName,
 } from '@/lib/email/invitation-delivery';
 import { sendEmail } from '@/lib/email/mailer';
+import { markMessageQueued } from '@/lib/email/queue';
 import { openCorrespondence } from '@/lib/encryption/tenant-fields';
 import {
   enqueueEncryptionBackfillCursor,
@@ -114,6 +115,7 @@ const emailProcessor: ProcessorFn = async (job, logger) => {
     logger.error({ jobId: job.id, organisationId }, 'email message not found — dropping');
     return;
   }
+  await markMessageQueued(organisationId, messageId);
   await sendEmail({
     to: message.to,
     subject: message.subject,
@@ -332,7 +334,8 @@ const encryptionBackfillProcessor: ProcessorFn = async (job, logger) => {
 
 /**
  * Reminder processor. Dispatches due calendar reminders, then overdue evidence
- * requests, for the tenant. Both paths record in-app notices and queue an email
+ * requests, for the tenant, then queues any sent letter whose email never
+ * reached the queue. The first two record in-app notices and queue an email
  * copy only when the member has asked for one. Each source is idempotent: a
  * calendar reminder is marked sent, and an evidence request is claimed once.
  */
@@ -343,6 +346,8 @@ const reminderProcessor: ProcessorFn = async (job) => {
   const { processOverdueEvidenceSweep } =
     await import('@/domains/notifications/dispatch');
   await processOverdueEvidenceSweep({ organisationId, correlationId });
+  const { sweepWaitingLetters } = await import('@/domains/correspondence/sweep');
+  await sweepWaitingLetters({ organisationId, correlationId });
 };
 
 /**

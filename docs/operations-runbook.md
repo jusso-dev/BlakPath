@@ -44,6 +44,17 @@ incident ticket.
   request is audited as `integration.redelivery_requested`; a still-`pending`
   delivery is refused because it is already being retried.
 
+### Case letters sent by email
+
+- Sending saves the letter and its email together, then queues the email. If
+  Redis is unavailable the letter still shows as sent and its email waits in
+  `correspondence_messages` with `awaiting_queue` set.
+- The per-tenant `sweep` job on the `reminder` queue (every
+  `REMINDER_SWEEP_INTERVAL_MS`, default 15 min) queues any left waiting for more
+  than 5 minutes and logs `queued letters left waiting`.
+- It holds letters on a case whose communications are paused, and never sends one
+  whose link has expired. Staff need to draft a new letter in that case.
+
 ## `audit_integrity_failure`
 
 1. Treat this as a security incident. Preserve database snapshots and relevant

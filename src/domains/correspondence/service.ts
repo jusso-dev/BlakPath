@@ -7,6 +7,7 @@ import { db } from '@/db/client';
 import {
   certificates,
   correspondenceItems,
+  correspondenceMessages,
   correspondenceTemplates,
   decisions,
   evidenceRequests,
@@ -19,14 +20,14 @@ import { recordAudit } from '@/domains/audit/service';
 import { getApplication, type ApplicationRow } from '@/domains/applications';
 import { isSuppressed } from '@/domains/email';
 import { env } from '@/lib/env';
-import { queueTenantEmail } from '@/lib/email/queue';
+import { queueSavedMessage } from '@/lib/email/queue';
 import {
   openCorrespondenceItemRows,
   openTemplateRows,
   sealCorrespondenceItemText,
+  sealCorrespondenceMessage,
   sealTemplateText,
 } from '@/lib/encryption/tenant-fields';
-import { logger } from '@/lib/observability/logger';
 import {
   requireAny,
   requirePermission,
@@ -857,6 +858,26 @@ export async function sendCorrespondence(
     renderedSubject,
     renderedBody,
   });
+  // The delivered copy, with the live link, is sealed in its own row and saved
+  // with the letter. The item keeps only a pointer to it.
+  let message: Awaited<ReturnType<typeof sealCorrespondenceMessage>> | null = null;
+  if (existing.channel === 'email' && existing.recipientEmail) {
+    const email = minimiseEmail({
+      kind: existing.kind as CorrespondenceKind,
+      organisationName,
+      applicationReference: application.reference,
+      portalUrl,
+      expiresOn,
+      dueDate,
+    });
+    message = await sealCorrespondenceMessage({
+      organisationId: scope.organisationId,
+      recipient: existing.recipientEmail,
+      subject: email.subject,
+      textBody: email.text,
+      htmlBody: null,
+    });
+  }
   const sent = await scope.db.transaction(async (tx) => {
     const updated = await tx
       .update(correspondenceItems)
@@ -880,6 +901,20 @@ export async function sendCorrespondence(
       .returning();
     const row = updated[0];
     if (!row) return null;
+    if (message) {
+      await tx
+        .insert(correspondenceMessages)
+        .values(scope.insertValues({ ...message, awaitingQueue: true }));
+      await tx
+        .update(correspondenceItems)
+        .set({ messageId: message.id })
+        .where(
+          scope.where(
+            correspondenceItems.organisationId,
+            eq(correspondenceItems.id, correspondenceId),
+          ),
+        );
+    }
     await recordAudit(
       {
         action: 'correspondence.sent',
@@ -908,47 +943,17 @@ export async function sendCorrespondence(
     throw new CorrespondenceError('not_draft');
   }
 
-  let messageId: string | null = null;
-  if (existing.channel === 'email' && existing.recipientEmail) {
-    const email = minimiseEmail({
-      kind: existing.kind as CorrespondenceKind,
-      organisationName,
-      applicationReference: application.reference,
-      portalUrl,
-      expiresOn,
-      dueDate,
+  if (message) {
+    await queueSavedMessage({
+      organisationId: scope.organisationId,
+      correlationId: ctx.correlationId,
+      messageId: message.id,
     });
-    try {
-      // The delivered copy (with the live link) is sealed in
-      // correspondence_messages; the item keeps only a pointer to it.
-      messageId = await queueTenantEmail({
-        organisationId: scope.organisationId,
-        correlationId: ctx.correlationId,
-        to: existing.recipientEmail,
-        subject: email.subject,
-        text: email.text,
-      });
-      await scope.db
-        .update(correspondenceItems)
-        .set({ messageId })
-        .where(
-          scope.where(
-            correspondenceItems.organisationId,
-            eq(correspondenceItems.id, correspondenceId),
-          ),
-        );
-    } catch (err) {
-      logger.error(
-        { organisationId: scope.organisationId, correspondenceId, err },
-        'failed to enqueue correspondence email',
-      );
-      if (env.NODE_ENV === 'development') throw err;
-    }
   }
 
   const item: CorrespondenceItemRow = {
     ...sent,
-    messageId: messageId ?? sent.messageId,
+    messageId: message?.id ?? sent.messageId,
     subjectTemplate: existing.subjectTemplate,
     bodyTemplate: existing.bodyTemplate,
     renderedSubject,
