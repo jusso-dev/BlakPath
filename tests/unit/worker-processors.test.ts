@@ -23,6 +23,8 @@ const deps = vi.hoisted(() => ({
   })),
   processRetentionSweep: vi.fn(async () => undefined),
   processReminderSweep: vi.fn(async () => undefined),
+  sweepWaitingLetters: vi.fn(async () => ({ queued: 0 })),
+  deliverLetter: vi.fn(async () => undefined),
   processOrganisationKeyRewrap: vi.fn(async (): Promise<unknown> => null),
   sendEmail: vi.fn(async () => undefined),
   deliverInvitationEmail: vi.fn(async () => undefined),
@@ -58,6 +60,10 @@ vi.mock('@/domains/retention', () => ({
 }));
 vi.mock('@/domains/calendar/service', () => ({
   processReminderSweep: deps.processReminderSweep,
+}));
+vi.mock('@/domains/correspondence/delivery', () => ({
+  sweepWaitingLetters: deps.sweepWaitingLetters,
+  deliverLetter: deps.deliverLetter,
 }));
 vi.mock('@/domains/organisation-keys/rewrap-job', () => ({
   processOrganisationKeyRewrap: deps.processOrganisationKeyRewrap,
@@ -469,5 +475,27 @@ describe('worker processors', () => {
     await expect(
       PROCESSORS[QueueName.Retention](job({}), asLogger(logger())),
     ).rejects.toThrow(/sweep failed/);
+  });
+
+  it('still queues waiting letters when the reminder sweep fails, and retries', async () => {
+    deps.processReminderSweep.mockRejectedValueOnce(new Error('reminders failed'));
+    await expect(
+      PROCESSORS[QueueName.Reminder](job({}), asLogger(logger())),
+    ).rejects.toThrow(/reminders failed/);
+    expect(deps.sweepWaitingLetters).toHaveBeenCalledWith({
+      organisationId: 'org-1',
+      correlationId: 'corr-1',
+    });
+  });
+
+  it('delivers a case letter through its own path, not as plain mail', async () => {
+    const log = asLogger(logger());
+    await PROCESSORS[QueueName.Email](job({ letterMessageId: 'letter-1' }), log);
+    expect(deps.deliverLetter).toHaveBeenCalledWith({
+      organisationId: 'org-1',
+      messageId: 'letter-1',
+      logger: log,
+    });
+    expect(deps.sendEmail).not.toHaveBeenCalled();
   });
 });

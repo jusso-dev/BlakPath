@@ -782,16 +782,18 @@ export async function sealCorrespondenceMessageText(
   };
 }
 
-export async function insertSealedCorrespondence(input: {
+interface CorrespondenceMessageInput {
   organisationId: string;
   recipient: string;
   subject: string;
   textBody: string;
   htmlBody: string | null;
-}): Promise<string> {
+}
+
+/** Seal a message without storing it, so the caller can insert it in its own transaction. */
+export async function sealCorrespondenceMessage(input: CorrespondenceMessageInput) {
   const id = uuidv7();
   const scope = await scopeFor(input.organisationId);
-  const tenant = tenantScope(input.organisationId);
   const recipient = await sealText(
     scope,
     bind('correspondence_messages', 'recipient', id),
@@ -815,16 +817,16 @@ export async function insertSealedCorrespondence(input: {
     bind('correspondence_messages', 'html_body', id),
     input.htmlBody,
   );
-  await tenant.db.insert(correspondenceMessages).values(
-    tenant.insertValues({
-      id,
-      recipient,
-      subject,
-      textBody,
-      htmlBody,
-    }),
-  );
-  return id;
+  return { id, recipient, subject, textBody, htmlBody };
+}
+
+export async function insertSealedCorrespondence(
+  input: CorrespondenceMessageInput,
+): Promise<string> {
+  const message = await sealCorrespondenceMessage(input);
+  const tenant = tenantScope(input.organisationId);
+  await tenant.db.insert(correspondenceMessages).values(tenant.insertValues(message));
+  return message.id;
 }
 
 export async function openCorrespondence(
