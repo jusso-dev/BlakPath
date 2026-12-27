@@ -39,11 +39,13 @@ Resources:
               - s3:PutObject
             Resource:
               - !Sub '${EvidenceBucketArn}/${OrganisationId}/applications/*/evidence/*'
+              - !Sub '${EvidenceBucketArn}/${OrganisationId}/forms/*/evidence/*'
               - !Sub '${EvidenceBucketArn}/${OrganisationId}/certificates/*'
               - !Sub '${EvidenceBucketArn}/${OrganisationId}/certificate-logos/*'
               - !Sub '${EvidenceBucketArn}/${OrganisationId}/correspondence/*'
               - !Sub '${EvidenceBucketArn}/${OrganisationId}/exports/*'
               - !Sub '${QuarantineBucketArn}/${OrganisationId}/applications/*/evidence/*'
+              - !Sub '${QuarantineBucketArn}/${OrganisationId}/forms/*/evidence/*'
           # A copy keeps the lifecycle tag that expires an export.
           - Sid: RewrapExportTags
             Effect: Allow
