@@ -3,7 +3,6 @@ import { correspondenceMessages } from '@/db/schema';
 import { scopeFor } from '@/db/tenant-db';
 import { insertSealedCorrespondence } from '@/lib/encryption/tenant-fields';
 import { addJob, QueueName } from '@/lib/queues';
-import { withinDeadline } from '@/lib/queues/requeue';
 
 /**
  * Tenant invitation email enqueue.
@@ -54,17 +53,15 @@ export async function queueInvitationEmail(
   if (!input.invitationId) {
     throw new Error('Invitation email job is missing invitationId');
   }
-  await withinDeadline(
-    addJob(
-      QueueName.Email,
-      INVITATION_EMAIL_JOB[input.kind],
-      {
-        organisationId: input.organisationId,
-        correlationId: input.correlationId,
-        invitationId: input.invitationId,
-      },
-      { jobId: invitationEmailJobId(input) },
-    ),
+  await addJob(
+    QueueName.Email,
+    INVITATION_EMAIL_JOB[input.kind],
+    {
+      organisationId: input.organisationId,
+      correlationId: input.correlationId,
+      invitationId: input.invitationId,
+    },
+    { jobId: invitationEmailJobId(input) },
   );
 }
 
@@ -91,17 +88,15 @@ export async function queueTenantEmail(input: QueueTenantEmailInput): Promise<st
     htmlBody: input.html ?? null,
   });
   try {
-    await withinDeadline(
-      addJob(
-        QueueName.Email,
-        'send',
-        {
-          organisationId: input.organisationId,
-          correlationId: input.correlationId,
-          messageId,
-        },
-        { jobId: messageId },
-      ),
+    await addJob(
+      QueueName.Email,
+      'send',
+      {
+        organisationId: input.organisationId,
+        correlationId: input.correlationId,
+        messageId,
+      },
+      { jobId: messageId },
     );
   } catch (error) {
     await scopeFor(input.organisationId)

@@ -6,7 +6,7 @@ import { sendEmail } from '@/lib/email/mailer';
 import { openCorrespondence } from '@/lib/encryption/tenant-fields';
 import { logger } from '@/lib/observability/logger';
 import { addJob, QueueName } from '@/lib/queues';
-import { clearFinishedJob, withinDeadline } from '@/lib/queues/requeue';
+import { clearFinishedJob } from '@/lib/queues/requeue';
 
 /**
  * Emailing a case letter.
@@ -53,7 +53,7 @@ async function addLetterJob(letter: LetterRef): Promise<void> {
 /** Queue a letter that was just saved. Never throws: the sweep covers a failure. */
 export async function queueLetter(letter: LetterRef): Promise<void> {
   try {
-    await withinDeadline(addLetterJob(letter));
+    await addLetterJob(letter);
   } catch (err) {
     logger.warn(
       { err, organisationId: letter.organisationId, messageId: letter.messageId },
@@ -163,7 +163,7 @@ export async function sweepWaitingLetters(input: {
   let queued = 0;
   for (const { id } of waiting) {
     const letter = { organisationId, correlationId, messageId: id };
-    if (await withinDeadline(requeueLetter(letter, now))) queued += 1;
+    if (await requeueLetter(letter, now)) queued += 1;
   }
   if (queued > 0) {
     logger.warn({ organisationId, correlationId, queued }, 'queued letters left waiting');

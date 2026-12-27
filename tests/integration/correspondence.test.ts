@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { QUEUE_WAIT_MS } from '@/lib/queues/requeue';
 import * as queue from './helpers/fake-queue';
 
 /**
@@ -330,19 +329,6 @@ integration('correspondence', () => {
       await work(messageId);
       expect(mailer.sendEmail).toHaveBeenCalledTimes(1);
     });
-
-    it('does not keep staff waiting on a queue that never answers', async () => {
-      const { messageId } = await sendLetter();
-      await work(messageId);
-
-      queue.addJob.mockReturnValueOnce(new Promise(() => undefined));
-      const started = Date.now();
-      const stuck = await sendLetter();
-      const waited = Date.now() - started;
-      expect(waited).toBeGreaterThanOrEqual(QUEUE_WAIT_MS - 50);
-      expect(waited).toBeLessThan(QUEUE_WAIT_MS * 2);
-      expect(await awaiting(stuck.messageId)).toBe(true);
-    }, 30_000);
 
     it('tries a failed letter again after an hour', async () => {
       mailer.sendEmail.mockRejectedValueOnce(new Error('email provider down'));

@@ -1,4 +1,5 @@
 import { Queue, type JobsOptions } from 'bullmq';
+import { QUEUE_WAIT_MS, withinDeadline } from '@/lib/deadline';
 import { redis } from '@/lib/redis';
 import { logger } from '@/lib/observability/logger';
 
@@ -45,12 +46,15 @@ export async function enqueuePasswordResetEmail(input: {
   name: string;
   url: string;
 }): Promise<void> {
-  const job = await getAuthEmailQueue().add('password-reset', {
-    kind: 'password-reset',
-    to: input.to,
-    name: input.name,
-    url: input.url,
-  });
+  const job = await withinDeadline(
+    getAuthEmailQueue().add('password-reset', {
+      kind: 'password-reset',
+      to: input.to,
+      name: input.name,
+      url: input.url,
+    }),
+    QUEUE_WAIT_MS,
+  );
   logger.debug({ queue: AUTH_EMAIL_QUEUE, jobId: job.id }, 'auth email enqueued');
 }
 

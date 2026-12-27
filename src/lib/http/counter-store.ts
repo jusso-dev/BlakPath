@@ -1,3 +1,4 @@
+import { REDIS_LIMIT_WAIT_MS, withinDeadline } from '@/lib/deadline';
 import { redis } from '@/lib/redis';
 
 /**
@@ -5,6 +6,7 @@ import { redis } from '@/lib/redis';
  *
  * `INCR` plus `EXPIRE` only when the key is new (or has no TTL) is the atomic
  * step. Two replicas calling `increment` on the same key share one count.
+ * A call rejects if Redis does not answer in time, so callers can deny.
  * Tests inject an in-memory store so unit tests never open Redis.
  */
 
@@ -89,10 +91,14 @@ export function createMemoryCounterStore(
   };
 }
 
+const answer = <T>(work: Promise<T>) => withinDeadline(work, REDIS_LIMIT_WAIT_MS);
+
 function createRedisCounterStore(): CounterStore {
   return {
     async increment(key, ttlSec) {
-      const raw: unknown = await redis.eval(INCREMENT_LUA, 1, key, String(ttlSec));
+      const raw: unknown = await answer(
+        redis.eval(INCREMENT_LUA, 1, key, String(ttlSec)),
+      );
       if (!Array.isArray(raw) || raw.length < 2) {
         throw new Error('unexpected counter reply');
       }
@@ -103,7 +109,7 @@ function createRedisCounterStore(): CounterStore {
       };
     },
     async get(key) {
-      const exec = await redis.pipeline().get(key).ttl(key).exec();
+      const exec = await answer(redis.pipeline().get(key).ttl(key).exec());
       if (!exec) return null;
       const getResult = exec[0];
       const ttlResult = exec[1];
@@ -117,10 +123,10 @@ function createRedisCounterStore(): CounterStore {
       return { count: Number(raw), ttlSec: ttl > 0 ? ttl : 0 };
     },
     async set(key, count, ttlSec) {
-      await redis.set(key, String(count), 'EX', ttlSec);
+      await answer(redis.set(key, String(count), 'EX', ttlSec));
     },
     async delete(key) {
-      await redis.del(key);
+      await answer(redis.del(key));
     },
   };
 }

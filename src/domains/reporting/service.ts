@@ -10,6 +10,7 @@ import {
   subjectFromContext,
 } from '@/lib/permissions/check';
 import { AuthorizationError } from '@/lib/permissions/errors';
+import { logger } from '@/lib/observability/logger';
 import { addJob, QueueName } from '@/lib/queues';
 import { EVIDENCE_BUCKET, presignDownload } from '@/lib/storage/s3';
 import { requestExportSchema, type RequestExportInput } from './schemas';
@@ -67,16 +68,24 @@ export async function requestExport(
     return created;
   });
 
-  await addJob(
-    QueueName.Export,
-    'generate',
-    {
-      organisationId: scope.organisationId,
-      correlationId: ctx.correlationId,
-      exportRequestId: row.id,
-    },
-    { jobId: row.id },
-  );
+  try {
+    await addJob(
+      QueueName.Export,
+      'generate',
+      {
+        organisationId: scope.organisationId,
+        correlationId: ctx.correlationId,
+        exportRequestId: row.id,
+      },
+      { jobId: row.id },
+    );
+  } catch (err) {
+    // The request is recorded as `pending`; the maintenance sweep queues it.
+    logger.error(
+      { err, organisationId: scope.organisationId, exportRequestId: row.id },
+      'export not queued; left for the sweep',
+    );
+  }
 
   return row;
 }

@@ -273,16 +273,33 @@ export async function completeUpload(evidenceId: string): Promise<EvidenceRow> {
   // The other call moved it on, and has queued the scan.
   if (!row) return (await loadEvidence(evidenceId)) ?? existing;
 
-  // Enqueue only after the quarantine and its audit have committed. A lost
-  // enqueue is redriven by the stuck-scan sweeper.
-  await enqueueMalwareScan({
+  await queueScan({
     organisationId: scope.organisationId,
     correlationId: ctx.correlationId,
     evidenceId,
-    jobId: evidenceId,
   });
 
   return row;
+}
+
+/**
+ * Call only after the quarantine and its audit have committed. The file is safe
+ * and stays quarantined, so a queue outage is not the uploader's problem: the
+ * stuck-scan sweeper queues it later.
+ */
+async function queueScan(input: {
+  organisationId: string;
+  correlationId: string;
+  evidenceId: string;
+}): Promise<void> {
+  try {
+    await enqueueMalwareScan({ ...input, jobId: input.evidenceId });
+  } catch (err) {
+    logger.error(
+      { err, organisationId: input.organisationId, evidenceId: input.evidenceId },
+      'scan not queued; left for the sweeper',
+    );
+  }
 }
 
 /**
@@ -431,13 +448,10 @@ export async function completeFormFileUpload(input: {
   // A concurrent complete already moved it on.
   if (!row) return existing;
 
-  // Enqueue only after the quarantine and its audit have committed. A lost
-  // enqueue is redriven by the stuck-scan sweeper.
-  await enqueueMalwareScan({
+  await queueScan({
     organisationId: scope.organisationId,
     correlationId: input.correlationId,
     evidenceId: input.evidenceId,
-    jobId: input.evidenceId,
   });
 
   return row;
