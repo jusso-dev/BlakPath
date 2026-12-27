@@ -802,6 +802,21 @@ export const ROUTE_MATRIX: readonly RouteMatrixEntry[] = [
   }),
   route('POST', '/api/retention/holds', anyOf(['retention:manage'])),
   route('DELETE', '/api/retention/holds/[id]', anyOf(['retention:manage'])),
+  route('GET', '/api/roles', anyOf(['membership:manage']), {
+    allowRole: 'organisation-admin',
+    allowProbe: true,
+  }),
+  route('POST', '/api/roles', anyOf(['membership:manage']), {
+    body: {
+      slug: 'matrix-reviewer',
+      name: 'Matrix Reviewer',
+      permissions: ['application:read-assigned'],
+    },
+  }),
+  route('PATCH', '/api/roles/[id]', anyOf(['membership:manage']), {
+    body: { name: 'Updated Matrix Reviewer' },
+  }),
+  route('DELETE', '/api/roles/[id]', anyOf(['membership:manage'])),
   route('GET', '/api/retention/policies', anyOf(['retention:manage']), {
     allowRole: 'records-officer',
     allowProbe: true,

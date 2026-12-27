@@ -129,6 +129,21 @@ const BY_NAME: Record<string, { status: number; code: string; error: string }> =
   },
   // Platform-operator lifecycle routes only; tenant routes never throw it.
   OrganisationNotFoundError: { status: 404, code: 'NOT_FOUND', error: 'Not found' },
+  RoleSeparationOfDutiesError: {
+    status: 400,
+    code: 'SEPARATION_OF_DUTIES',
+    error: 'This combination of permissions conflicts with separation of duties.',
+  },
+  RoleInUseError: {
+    status: 409,
+    code: 'ROLE_IN_USE',
+    error: 'Reassign members and cancel invitations using this role before deleting it.',
+  },
+  RoleSlugConflictError: {
+    status: 409,
+    code: 'ROLE_SLUG_CONFLICT',
+    error: 'A role with that identifier already exists.',
+  },
   BreakGlassError: { status: 403, code: 'FORBIDDEN', error: 'Forbidden' },
   // A write attempted under a read-only break-glass grant.
   BreakGlassWriteError: { status: 403, code: 'FORBIDDEN', error: 'Forbidden' },

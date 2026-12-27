@@ -1,4 +1,5 @@
 import { ForbiddenNotice } from '@/components/errors/forbidden-notice';
+import { CustomRoleEditor } from '@/components/settings/custom-role-editor';
 import {
   MemberManagement,
   type MembershipInvitationView,
@@ -10,6 +11,7 @@ import {
   listManagedMembers,
   listMembershipInvitations,
 } from '@/domains/memberships';
+import { listOrganisationRoles, type OrganisationRoleView } from '@/domains/roles';
 import { handlePageError } from '@/lib/http/page-errors';
 import { withRequestTenant } from '@/lib/http/tenant-route';
 
@@ -17,13 +19,15 @@ export default async function PeopleSettingsPage() {
   let members: MemberView[] = [];
   let roles: RoleView[] = [];
   let invitations: MembershipInvitationView[] = [];
+  let organisationRoles: OrganisationRoleView[] = [];
   let denied = false;
   try {
-    [members, roles, invitations] = await withRequestTenant(async () =>
+    [members, roles, invitations, organisationRoles] = await withRequestTenant(async () =>
       Promise.all([
         listManagedMembers(),
         listAssignableRoles(),
         listMembershipInvitations(),
+        listOrganisationRoles(),
       ]),
     );
   } catch (error) {
@@ -37,8 +41,9 @@ export default async function PeopleSettingsPage() {
       </ForbiddenNotice>
     );
   return (
-    <div className="mx-auto w-full max-w-6xl px-4 py-8 sm:px-6">
+    <div className="mx-auto flex w-full max-w-6xl flex-col gap-10 px-4 py-8 sm:px-6">
       <MemberManagement members={members} roles={roles} invitations={invitations} />
+      <CustomRoleEditor roles={organisationRoles} />
     </div>
   );
 }
