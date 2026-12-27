@@ -73,9 +73,10 @@ export const decisionVotes = pgTable(
     decisionId: refId('decision_id')
       .notNull()
       .references(() => decisions.id, { onDelete: 'cascade' }),
+    /** Restricted: deleting an account must never erase a recorded vote. */
     voterUserId: refId('voter_user_id')
       .notNull()
-      .references(() => users.id, { onDelete: 'cascade' }),
+      .references(() => users.id, { onDelete: 'restrict' }),
     choice: voteChoice('choice').notNull(),
     note: text('note'),
     ...timestamps,

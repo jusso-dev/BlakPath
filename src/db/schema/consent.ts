@@ -31,7 +31,8 @@ export const consentRecords = pgTable(
     }),
     /** Portal account of the person the consent is about (nullable for non-account clients). */
     subjectUserId: refId('subject_user_id').references(() => users.id, {
-      onDelete: 'cascade',
+      // The ledger outlives the account; remove consent only through retention.
+      onDelete: 'restrict',
     }),
     /** Client person record when consent is recorded without a portal user account. */
     clientId: refId('client_id').references(() => clients.id, {
