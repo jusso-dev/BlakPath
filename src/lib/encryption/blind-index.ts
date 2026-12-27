@@ -11,6 +11,7 @@ import { TenantKeyUnavailableError } from './errors';
 import { asKmsKeyAccessError, type KeyProvider } from './key-provider';
 import { logger } from '@/lib/observability/logger';
 import { createKeyProvider } from './provider';
+import { BLIND_INDEX_PURPOSE } from './rewrap';
 
 /**
  * Keyed HMAC blind index for reference and name lookup.
@@ -20,8 +21,6 @@ import { createKeyProvider } from './provider';
  * whole-word lookup use the digest. There is no plaintext index and no
  * substring match inside a word. This is a lookup, not a judgement.
  */
-
-const PURPOSE = 'blind-index';
 
 function httpStatus(
   status:
@@ -69,7 +68,7 @@ async function hmacKey(
   const denied = httpStatus(row.status);
   if (denied !== null) throw new TenantKeyUnavailableError(organisationId, denied);
 
-  const context = { org_id: organisationId, purpose: PURPOSE };
+  const context = { org_id: organisationId, purpose: BLIND_INDEX_PURPOSE };
   const keyRow = row;
 
   async function unwrap(wrapped: Buffer): Promise<Buffer> {
