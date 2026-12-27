@@ -53,6 +53,16 @@ integration('calendar invitations', () => {
   }
   const emails = () => mailer.sendEmail.mock.calls.map(([email]) => email);
 
+  /** Ids of the sealed email copies this organisation has stored. */
+  async function saved(): Promise<string[]> {
+    const { correspondenceMessages } = runtime.schema;
+    const rows = await runtime.db
+      .select({ id: correspondenceMessages.id })
+      .from(correspondenceMessages)
+      .where(eq(correspondenceMessages.organisationId, organisationId));
+    return rows.map((row) => row.id);
+  }
+
   beforeAll(async () => {
     runtime = await loadRuntime();
     const { db, schema } = runtime;
@@ -139,19 +149,54 @@ integration('calendar invitations', () => {
   });
 
   it('says so when the queue is down, and keeps no unsent copy', async () => {
-    const { correspondenceMessages } = runtime.schema;
-    const saved = async () =>
-      (
-        await runtime.db
-          .select({ id: correspondenceMessages.id })
-          .from(correspondenceMessages)
-          .where(eq(correspondenceMessages.organisationId, organisationId))
-      ).length;
     const before = await saved();
     queue.addJob.mockRejectedValueOnce(new Error('queue down'));
     expect(await invite()).toEqual({ invited: 0, notQueued: 2 });
-    expect(await saved()).toBe(before);
+    expect(await saved()).toEqual(before);
 
     expect(await invite()).toEqual({ invited: 2, notQueued: 0 });
+  });
+
+  it('deletes the saved copy once the email is sent, not before', async () => {
+    const before = await saved();
+    mailer.sendEmail.mockRejectedValueOnce(new Error('email provider down'));
+    await invite();
+    expect(await saved()).toHaveLength(before.length + 2);
+    await work();
+    // One was sent. The other failed, and its retry still needs the copy.
+    expect(emails()).toHaveLength(2);
+    expect(await saved()).toHaveLength(before.length + 1);
+  });
+
+  it('keeps the copy of a case letter sent the same way', async () => {
+    const { applications, correspondenceItems } = runtime.schema;
+    const { queueTenantEmail } = await import('@/lib/email/queue');
+    const applicationId = randomUUID();
+    await runtime.db.insert(applications).values({
+      id: applicationId,
+      organisationId,
+      reference: `APP-COPY-${applicationId.slice(0, 8)}`,
+      applicantName: 'Name supplied for letter testing',
+    });
+    // Letters queued before they had their own job carry a plain message id.
+    const messageId = await queueTenantEmail({
+      organisationId,
+      correlationId: randomUUID(),
+      to: 'applicant@example.test',
+      subject: 'A letter',
+      text: 'Read your letter.',
+    });
+    await runtime.db.insert(correspondenceItems).values({
+      organisationId,
+      applicationId,
+      kind: 'general',
+      channel: 'email',
+      subjectTemplate: 'sealed',
+      bodyTemplate: 'sealed',
+      messageId,
+    });
+    await work();
+    expect(emails()).toHaveLength(1);
+    expect(await saved()).toContain(messageId);
   });
 });

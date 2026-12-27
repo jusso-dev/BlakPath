@@ -197,7 +197,8 @@ BullMQ payloads carry identifiers only: `organisationId`, `correlationId`,
 fields ending in `Id`, and a backfill `cursor` of the form `table:rowId`.
 Outbound email is inserted into `correspondence_messages` first. The job
 carries `messageId`. The worker decrypts the body in memory and does not log
-it. Operational logs redact every inventoried field name, including nested
+it. Once the email is sent the row is deleted, unless it is the delivery copy
+of a case letter, which follows the case. Operational logs redact every inventoried field name, including nested
 paths.
 
 OAuth tokens use Better Auth `account.encryptOAuthTokens` under

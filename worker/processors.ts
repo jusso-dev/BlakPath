@@ -17,6 +17,7 @@ import {
 } from '@/lib/email/invitation-delivery';
 import { sweepWaitingInvitations } from '@/lib/email/invitation-sweep';
 import { sendEmail } from '@/lib/email/mailer';
+import { discardTenantEmail } from '@/lib/email/queue';
 import { openCorrespondence } from '@/lib/encryption/tenant-fields';
 import {
   enqueueEncryptionBackfillCursor,
@@ -127,6 +128,12 @@ const emailProcessor: ProcessorFn = async (job, logger) => {
     text: message.text,
     ...(message.html ? { html: message.html } : {}),
   });
+  try {
+    await discardTenantEmail(organisationId, messageId);
+  } catch (err) {
+    // The email has gone. Failing the job here would send it again.
+    logger.error({ err, organisationId, messageId }, 'sent email copy not deleted');
+  }
 };
 
 /**
