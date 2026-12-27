@@ -51,3 +51,25 @@ describe('ImportsPanel partial batch failure recovery', () => {
     expect(screen.getByText(/Created 100 of 100 applications as drafts\./i)).toBeTruthy();
   });
 });
+
+describe('ImportsPanel file encoding', () => {
+  const choose = (bytes: Uint8Array<ArrayBuffer>) =>
+    fireEvent.change(screen.getByLabelText('Upload CSV or text file (optional)'), {
+      target: { files: [new File([bytes], 'register.csv', { type: 'text/csv' })] },
+    });
+  const rows = () =>
+    screen.getByLabelText<HTMLTextAreaElement>('Applications to import').value;
+
+  it('loads a UTF-8 file and refuses one that would damage names', async () => {
+    render(<ImportsPanel />);
+    choose(new TextEncoder().encode('Yolŋu Marika,high'));
+    expect(await screen.findByText(/Loaded register\.csv/)).toBeTruthy();
+    expect(rows()).toBe('Yolŋu Marika,high');
+
+    // "José" as Excel's plain CSV option saves it.
+    choose(new Uint8Array([0x4a, 0x6f, 0x73, 0xe9]));
+    expect(await screen.findByText(/not saved as UTF-8/)).toBeTruthy();
+    expect(rows()).toBe('Yolŋu Marika,high');
+    expect(fetch).not.toHaveBeenCalled();
+  });
+});

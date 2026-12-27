@@ -5,7 +5,8 @@
  * `Name, priority, externalReference`), quoted CSV fields containing commas or
  * escaped quotes (`""`), UTF-8 BOM, `#` comments, and optional header rows
  * (`Name, Priority`, `Name, Priority, External reference`, or camelCase/snake_case
- * equivalents in any column order).
+ * equivalents in any column order). Rows copied from a spreadsheet are separated by
+ * tabs instead of commas, and are read the same way.
  *
  * Nothing here creates or decides an application — the import service writes
  * imported matters as drafts.
@@ -38,7 +39,27 @@ export interface ParseApplicationImportOptions {
 
 type ColumnRole = 'name' | 'priority' | 'externalReference';
 
-function parseCsvLine(line: string): { cells: string[]; unclosedQuote: boolean } {
+type Separator = ',' | '\t';
+
+/** Tabs when the first row has one outside quotes, as a spreadsheet copy does. */
+function detectSeparator(text: string): Separator {
+  const first = text
+    .split(/\r\n|\r|\n/)
+    .find((line) => line.trim().length > 0 && !line.trim().startsWith('#'));
+  return first?.replace(/"[^"]*"?/g, '').includes('\t') ? '\t' : ',';
+}
+
+/**
+ * Signs that a name was damaged before it got here: the character decoders put in
+ * place of bytes they cannot read, or a `?` where a letter belongs, which is what
+ * Excel writes for letters such as ŋ in an older format.
+ */
+const DAMAGED_NAME = /\uFFFD|(?:^|\p{L})\?\p{L}/u;
+
+function parseCsvLine(
+  line: string,
+  separator: Separator,
+): { cells: string[]; unclosedQuote: boolean } {
   const cells: string[] = [];
   let current = '';
   let inQuotes = false;
@@ -59,7 +80,7 @@ function parseCsvLine(line: string): { cells: string[]; unclosedQuote: boolean }
       continue;
     }
 
-    if (ch === ',') {
+    if (ch === separator) {
       cells.push(current.trim());
       current = '';
       continue;
@@ -123,7 +144,10 @@ function detectHeaderMapping(cells: string[]): Record<ColumnRole, number> | null
  * number where each record begins. Comment lines starting with `#` outside
  * quotes are skipped cleanly without entering quote mode.
  */
-function splitCsvRecords(text: string): Array<{ line: number; text: string }> {
+function splitCsvRecords(
+  text: string,
+  separator: Separator,
+): Array<{ line: number; text: string }> {
   const records: Array<{ line: number; text: string }> = [];
   let current = '';
   let recordStartLine = 1;
@@ -198,8 +222,7 @@ function splitCsvRecords(text: string): Array<{ line: number; text: string }> {
     }
     if (ch === '"') {
       // Only enter quoted-field mode at the beginning of a cell (matching parseCsvLine).
-      const lastComma = current.lastIndexOf(',');
-      const cellPrefix = lastComma === -1 ? current : current.slice(lastComma + 1);
+      const cellPrefix = current.slice(current.lastIndexOf(separator) + 1);
       if (cellPrefix.trim().length === 0) {
         inQuotes = true;
       }
@@ -225,7 +248,8 @@ export function parseApplicationImportLines(
   const text = rawText.startsWith('\uFEFF') ? rawText.slice(1) : rawText;
   const rows: ImportLineRow[] = [];
   const errors: ImportLineError[] = [];
-  const records = splitCsvRecords(text);
+  const separator = detectSeparator(text);
+  const records = splitCsvRecords(text, separator);
   let headerChecked = false;
   let columns: Record<ColumnRole, number> = {
     name: 0,
@@ -237,7 +261,7 @@ export function parseApplicationImportLines(
     const lineNumber = record.line;
     const rawLine = record.text;
 
-    const { cells, unclosedQuote } = parseCsvLine(rawLine);
+    const { cells, unclosedQuote } = parseCsvLine(rawLine, separator);
     if (unclosedQuote) {
       errors.push({
         line: lineNumber,
@@ -277,6 +301,14 @@ export function parseApplicationImportLines(
       errors.push({
         line: lineNumber,
         message: 'Enter a name of 1 to 200 characters.',
+      });
+      continue;
+    }
+
+    if (DAMAGED_NAME.test(applicantName)) {
+      errors.push({
+        line: lineNumber,
+        message: `Check the name “${applicantName}”. Some letters look lost. Correct it here, or save the file as CSV UTF-8 and upload it again.`,
       });
       continue;
     }
