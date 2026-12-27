@@ -162,4 +162,64 @@ describe('application case workspace', () => {
       }),
     );
   });
+
+  it('gates downloads behind the configured cultural-safety warning for deceased-person evidence', async () => {
+    const fetchMock = vi.mocked(fetch);
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ evidence: { id: 'ev-clean', containsDeceasedPerson: false } }),
+        {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        },
+      ),
+    );
+
+    render(
+      workspace({
+        deceasedWarning: 'Custom warning: this file may show a passed Elder.',
+        evidence: [
+          {
+            id: 'ev-clean',
+            fileName: 'family-photo.jpg',
+            status: 'clean',
+            classification: 'Family photograph',
+            containsDeceasedPerson: true,
+            sizeBytes: 2048,
+            createdAt: '2026-10-01T01:00:00.000Z',
+            receiptChannel: null,
+            receivedOn: null,
+          },
+        ],
+      }),
+    );
+
+    // Warning shown, download hidden until staff explicitly acknowledge
+    expect(screen.getByText('Contains deceased person')).toBeTruthy();
+    expect(
+      screen.getByText('Custom warning: this file may show a passed Elder.'),
+    ).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /^download$/i })).toBeNull();
+
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Continue to download family-photo.jpg' }),
+    );
+    expect(screen.getByRole('button', { name: /^download$/i })).toBeTruthy();
+
+    // Toggling the cultural-safety checkbox saves without requiring a new label
+    const checkboxes = screen.getAllByRole('checkbox');
+    const itemCheckbox = checkboxes.find((box) => box.id === 'deceased-flag-ev-clean')!;
+    fireEvent.click(itemCheckbox);
+    fireEvent.click(screen.getByRole('button', { name: 'Save classification' }));
+    expect(
+      await screen.findByText('Cultural-safety warning updated for family-photo.jpg.'),
+    ).toBeTruthy();
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/evidence/ev-clean/classification',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ containsDeceasedPerson: false }),
+      }),
+    );
+  });
 });

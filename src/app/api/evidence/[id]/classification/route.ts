@@ -12,6 +12,10 @@ export const POST = tenantHandler(async function POST(
   const input = classifyEvidenceSchema.parse(await request.json().catch(() => null));
   const row = await withRequestTenant(() => classifyEvidence(id, input));
   return NextResponse.json({
-    evidence: { id: row.id, classification: row.classification },
+    evidence: {
+      id: row.id,
+      classification: row.classification,
+      containsDeceasedPerson: row.containsDeceasedPerson,
+    },
   });
 });

@@ -1,6 +1,7 @@
 'use client';
 
 import {
+  AlertTriangle,
   CheckCircle2,
   Circle,
   Clock3,
@@ -36,6 +37,7 @@ interface CaseEvidence {
   fileName: string;
   status: string;
   classification: string | null;
+  containsDeceasedPerson?: boolean | undefined;
   sizeBytes: number;
   createdAt: string;
   receiptChannel: string | null;
@@ -101,6 +103,8 @@ export interface ApplicationCaseWorkspaceProps {
   status: string;
   communicationsPausedAt?: string | null | undefined;
   communicationsPauseReason?: string | null | undefined;
+  /** Cultural-safety warning text shown before opening files flagged as containing a deceased person. */
+  deceasedWarning?: string | undefined;
   assignedToCurrentUser: boolean;
   /** Linked client record; omitted when the viewer cannot link clients. */
   clientId?: string | null;
@@ -222,13 +226,21 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
   const fileInput = useRef<HTMLInputElement>(null);
   const [receiptChannel, setReceiptChannel] = useState('');
   const [receivedOn, setReceivedOn] = useState('');
+  const [uploadContainsDeceased, setUploadContainsDeceased] = useState(false);
   const [classifications, setClassifications] = useState<Record<string, string>>({});
+  const [deceasedFlags, setDeceasedFlags] = useState<Record<string, boolean>>({});
+  const [acknowledgedEvidence, setAcknowledgedEvidence] = useState<
+    Record<string, boolean>
+  >({});
   const [clientId, setClientId] = useState(props.clientId ?? '');
   const [assigneeUserId, setAssigneeUserId] = useState('');
   const [pauseReason, setPauseReason] =
     useState<CommunicationPauseReason>('sorry_business');
   const canPauseCommunications =
     props.permissions.updateIntake || props.permissions.assign;
+  const evidenceDeceasedWarning =
+    props.deceasedWarning?.trim() ||
+    'Warning: Aboriginal and Torres Strait Islander viewers are advised that this document may contain the name or image of a person who has passed away.';
 
   function chooseFiles(files: FileList | null) {
     const chosen = Array.from(files ?? []);
@@ -263,6 +275,7 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
           contentType,
           sizeBytes: file.size,
           ...(props.permissions.uploadOnBehalf ? { receiptChannel, receivedOn } : {}),
+          ...(uploadContainsDeceased ? { containsDeceasedPerson: true } : {}),
         }),
       });
       if (!request.ok) {
@@ -317,6 +330,7 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
     }
     setBusy(null);
     setSelectedFiles([]);
+    setUploadContainsDeceased(false);
     if (fileInput.current) fileInput.current.value = '';
     if (failures.length > 0) setError(failures.join(' '));
     if (succeeded === 1) {
@@ -660,6 +674,11 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
                 const downloadable =
                   item.status === 'clean' && props.permissions.downloadEvidence;
                 const received = receiptSummary(item.receiptChannel, item.receivedOn);
+                const flaggedDeceased = item.containsDeceasedPerson === true;
+                const warningAcknowledged =
+                  !flaggedDeceased || acknowledgedEvidence[item.id] === true;
+                const pendingDeceasedFlag = deceasedFlags[item.id] ?? flaggedDeceased;
+                const deceasedFlagChanged = pendingDeceasedFlag !== flaggedDeceased;
                 return (
                   <li key={item.id} className="flex flex-col gap-3 py-3">
                     <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
@@ -673,7 +692,12 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
                           {received ? ` · ${received}` : ''}
                         </span>
                       </span>
-                      <span className="flex items-center gap-3">
+                      <span className="flex flex-wrap items-center gap-2">
+                        {flaggedDeceased ? (
+                          <Badge tone="warning" icon={AlertTriangle}>
+                            Contains deceased person
+                          </Badge>
+                        ) : null}
                         <Badge
                           tone={evidenceTone(item.status)}
                           icon={evidenceIcon(item.status)}
@@ -682,7 +706,7 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
                             ? 'Scan clean'
                             : displayLabel(item.status)}
                         </Badge>
-                        {downloadable ? (
+                        {downloadable && warningAcknowledged ? (
                           <button
                             type="button"
                             className="text-primary inline-flex items-center gap-1 text-sm font-semibold underline-offset-4 hover:underline disabled:opacity-60 print:hidden"
@@ -695,16 +719,40 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
                         ) : null}
                       </span>
                     </div>
+                    {flaggedDeceased && downloadable && !warningAcknowledged ? (
+                      <Alert
+                        tone="warning"
+                        title="Cultural safety warning"
+                        className="print:hidden"
+                      >
+                        <p>{evidenceDeceasedWarning}</p>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="mt-2"
+                          disabled={!hydrated || busy !== null}
+                          onClick={() =>
+                            setAcknowledgedEvidence((current) => ({
+                              ...current,
+                              [item.id]: true,
+                            }))
+                          }
+                        >
+                          Continue to download {item.fileName}
+                        </Button>
+                      </Alert>
+                    ) : null}
                     {props.permissions.classifyEvidence ? (
                       <form
-                        className="flex flex-col gap-2 sm:flex-row sm:items-end print:hidden"
+                        className="flex flex-col gap-3 print:hidden"
                         onSubmit={(event) => {
                           event.preventDefault();
                           void (async () => {
                             const classification = (
                               classifications[item.id] ?? ''
                             ).trim();
-                            if (!classification) return;
+                            if (!classification && !deceasedFlagChanged) return;
                             setBusy(`classify:${item.id}`);
                             setError(null);
                             setMessage(null);
@@ -714,7 +762,12 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
                                 {
                                   method: 'POST',
                                   headers: { 'Content-Type': 'application/json' },
-                                  body: JSON.stringify({ classification }),
+                                  body: JSON.stringify({
+                                    ...(classification ? { classification } : {}),
+                                    ...(deceasedFlagChanged
+                                      ? { containsDeceasedPerson: pendingDeceasedFlag }
+                                      : {}),
+                                  }),
                                 },
                               );
                               if (!response.ok) {
@@ -729,7 +782,11 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
                                 ...current,
                                 [item.id]: '',
                               }));
-                              setMessage(`Classification recorded for ${item.fileName}.`);
+                              setMessage(
+                                classification
+                                  ? `Classification recorded for ${item.fileName}.`
+                                  : `Cultural-safety warning updated for ${item.fileName}.`,
+                              );
                               router.refresh();
                             } catch {
                               setError(
@@ -741,33 +798,57 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
                           })();
                         }}
                       >
-                        <div className="grid min-w-0 flex-1 gap-2">
-                          <Label htmlFor={`classify-${item.id}`}>
-                            Classification for {item.fileName}
-                          </Label>
-                          <Input
-                            id={`classify-${item.id}`}
-                            value={classifications[item.id] ?? ''}
-                            maxLength={120}
-                            required
+                        <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+                          <div className="grid min-w-0 flex-1 gap-2">
+                            <Label htmlFor={`classify-${item.id}`}>
+                              Classification for {item.fileName}
+                            </Label>
+                            <Input
+                              id={`classify-${item.id}`}
+                              value={classifications[item.id] ?? ''}
+                              maxLength={120}
+                              required={!deceasedFlagChanged}
+                              onChange={(event) =>
+                                setClassifications((current) => ({
+                                  ...current,
+                                  [item.id]: event.target.value,
+                                }))
+                              }
+                            />
+                          </div>
+                          <Button
+                            type="submit"
+                            size="sm"
+                            variant="outline"
+                            disabled={busy !== null}
+                          >
+                            {busy === `classify:${item.id}`
+                              ? 'Saving…'
+                              : 'Save classification'}
+                          </Button>
+                        </div>
+                        <label
+                          htmlFor={`deceased-flag-${item.id}`}
+                          className="text-muted-foreground flex items-center gap-2 text-xs"
+                        >
+                          <input
+                            id={`deceased-flag-${item.id}`}
+                            type="checkbox"
+                            checked={pendingDeceasedFlag}
+                            disabled={busy !== null}
                             onChange={(event) =>
-                              setClassifications((current) => ({
+                              setDeceasedFlags((current) => ({
                                 ...current,
-                                [item.id]: event.target.value,
+                                [item.id]: event.target.checked,
                               }))
                             }
+                            className="border-input text-primary focus-visible:ring-ring size-4 rounded"
                           />
-                        </div>
-                        <Button
-                          type="submit"
-                          size="sm"
-                          variant="outline"
-                          disabled={busy !== null}
-                        >
-                          {busy === `classify:${item.id}`
-                            ? 'Saving…'
-                            : 'Save classification'}
-                        </Button>
+                          <span>
+                            Contains name or image of a deceased person (show cultural
+                            safety warning before opening)
+                          </span>
+                        </label>
                       </form>
                     ) : null}
                   </li>
@@ -833,6 +914,23 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
                   </div>
                 </div>
               ) : null}
+              <label
+                htmlFor="evidence-contains-deceased"
+                className="mt-3 flex items-start gap-2 text-sm"
+              >
+                <input
+                  id="evidence-contains-deceased"
+                  type="checkbox"
+                  checked={uploadContainsDeceased}
+                  disabled={busy !== null}
+                  onChange={(event) => setUploadContainsDeceased(event.target.checked)}
+                  className="border-input text-primary focus-visible:ring-ring mt-0.5 size-4 rounded"
+                />
+                <span>
+                  This file contains the name or image of a deceased person (display a
+                  cultural-safety warning before staff open it).
+                </span>
+              </label>
               <p id="evidence-file-hint" className="text-muted-foreground mt-2 text-xs">
                 PDF, photos (JPEG, PNG, TIFF or HEIC) or Word documents, up to 25 MB each.
                 You can choose several files.

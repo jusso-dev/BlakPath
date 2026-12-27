@@ -102,6 +102,8 @@ export const requestUploadSchema = z
     receiptChannel: receiptChannelSchema.optional(),
     /** Civil date received. Required together with `receiptChannel`. */
     receivedOn: receivedOnSchema.optional(),
+    /** Cultural-safety flag when the file may contain a deceased person's name or image. */
+    containsDeceasedPerson: z.boolean().optional(),
   })
   .superRefine((value, context) => {
     const hasChannel = value.receiptChannel !== undefined;
@@ -116,10 +118,17 @@ export const requestUploadSchema = z
   });
 export type RequestUploadInput = z.input<typeof requestUploadSchema>;
 
-/** Record an administrative classification on a piece of evidence. */
-export const classifyEvidenceSchema = z.object({
-  classification: z.string().trim().min(1).max(120),
-});
+/** Record an administrative classification and/or cultural-safety warning on evidence. */
+export const classifyEvidenceSchema = z
+  .object({
+    classification: z.string().trim().min(1).max(120).optional(),
+    containsDeceasedPerson: z.boolean().optional(),
+  })
+  .refine(
+    (value) =>
+      value.classification !== undefined || value.containsDeceasedPerson !== undefined,
+    { message: 'Provide a classification or cultural-safety setting to save.' },
+  );
 export type ClassifyEvidenceInput = z.input<typeof classifyEvidenceSchema>;
 
 /** Ask an applicant to provide further evidence. */

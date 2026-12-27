@@ -140,7 +140,7 @@ export default async function ApplicationDetailPage({
         listCertificates(id),
         listResponsesForApplication(id),
         readFamilyLinks ? listFamilyLinks(id) : Promise.resolve(null),
-        readFamilyLinks ? loadDeceasedNameWarning() : Promise.resolve(''),
+        loadDeceasedNameWarning(),
         readEvidenceRequirements(),
         mayAssign ? listActiveStaff() : Promise.resolve([]),
         mayLinkClient ? listClients() : Promise.resolve([]),
@@ -187,6 +187,7 @@ export default async function ApplicationDetailPage({
           communicationsPausedAt:
             application.communicationsPausedAt?.toISOString() ?? null,
           communicationsPauseReason: application.communicationsPauseReason ?? null,
+          deceasedWarning,
           assignedToCurrentUser: application.currentAssigneeUserId === ctx.userId,
           clientId: application.clientId,
           clients: clients.map((client) => ({
@@ -200,6 +201,7 @@ export default async function ApplicationDetailPage({
             fileName: item.fileName,
             status: item.status,
             classification: item.classification,
+            containsDeceasedPerson: item.containsDeceasedPerson,
             sizeBytes: item.sizeBytes,
             createdAt: item.createdAt.toISOString(),
             receiptChannel: item.receiptChannel,

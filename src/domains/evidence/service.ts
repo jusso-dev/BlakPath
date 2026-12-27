@@ -65,8 +65,12 @@ export type EvidenceRow = typeof evidence.$inferSelect;
 export type EvidenceRequestRow = typeof evidenceRequests.$inferSelect;
 type EvidencePatch = Partial<typeof evidence.$inferInsert>;
 
+const EVIDENCE_UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 /** Load a live (non-deleted) evidence row within the active tenant scope. */
 async function loadEvidence(id: string): Promise<EvidenceRow | null> {
+  if (!EVIDENCE_UUID_PATTERN.test(id)) return null;
   const scope = currentScope();
   const rows = await scope.db
     .select()
@@ -162,6 +166,7 @@ export async function requestUpload(
         quarantineKey: key,
         receiptChannel: decision.mode === 'on-behalf' ? decision.receiptChannel : null,
         receivedOn: decision.mode === 'on-behalf' ? decision.receivedOn : null,
+        containsDeceasedPerson: input.containsDeceasedPerson ?? false,
       }),
     )
     .returning();
@@ -229,6 +234,10 @@ export async function completeUpload(evidenceId: string): Promise<EvidenceRow> {
       after.data.receiptChannel = saved.receiptChannel;
       after.data.receivedOn = saved.receivedOn;
       after.allow.push('receiptChannel', 'receivedOn');
+    }
+    if (saved.containsDeceasedPerson) {
+      after.data.containsDeceasedPerson = true;
+      after.allow.push('containsDeceasedPerson');
     }
     await recordAudit(
       {
@@ -530,28 +539,54 @@ export async function listRequestsForApplication(
     .orderBy(desc(evidenceRequests.createdAt));
 }
 
-/** Record an administrative classification on a piece of evidence. */
+/** Record an administrative classification and/or deceased-person warning on evidence. */
 export async function classifyEvidence(
   evidenceId: string,
   rawInput: ClassifyEvidenceInput,
 ): Promise<EvidenceRow> {
   const ctx = requireTenantContext();
   requirePermission(subjectFromContext(ctx), 'evidence:classify');
+  if (!EVIDENCE_UUID_PATTERN.test(evidenceId)) {
+    throw new AuthorizationError('POLICY_DENIED');
+  }
 
   const input = classifyEvidenceSchema.parse(rawInput);
-  const existing = await loadEvidence(evidenceId);
-  if (!existing) throw new AuthorizationError('POLICY_DENIED');
-
   const scope = currentScope();
   return scope.db.transaction(async (tx) => {
+    const lockedRows = await tx
+      .select()
+      .from(evidence)
+      .where(
+        scope.where(
+          evidence.organisationId,
+          eq(evidence.id, evidenceId),
+          isNull(evidence.deletedAt),
+        ),
+      )
+      .for('update');
+    const existing = scope.assertOwned(lockedRows[0]);
+    if (!existing) throw new AuthorizationError('POLICY_DENIED');
+
+    const patch: EvidencePatch = {};
+    if (input.classification !== undefined) {
+      patch.classification = input.classification;
+      patch.classifiedByUserId = ctx.userId;
+      patch.classifiedAt = new Date();
+    }
+    if (input.containsDeceasedPerson !== undefined) {
+      patch.containsDeceasedPerson = input.containsDeceasedPerson;
+    }
+
     const updated = await tx
       .update(evidence)
-      .set({
-        classification: input.classification,
-        classifiedByUserId: ctx.userId,
-        classifiedAt: new Date(),
-      })
-      .where(scope.where(evidence.organisationId, eq(evidence.id, evidenceId)))
+      .set(patch)
+      .where(
+        scope.where(
+          evidence.organisationId,
+          eq(evidence.id, evidenceId),
+          isNull(evidence.deletedAt),
+        ),
+      )
       .returning();
     const row = expectRow(updated[0], 'evidence');
 
@@ -562,12 +597,18 @@ export async function classifyEvidence(
         resourceId: evidenceId,
         result: 'success',
         before: {
-          data: { classification: existing.classification },
-          allow: ['classification'],
+          data: {
+            classification: existing.classification,
+            containsDeceasedPerson: existing.containsDeceasedPerson,
+          },
+          allow: ['classification', 'containsDeceasedPerson'],
         },
         after: {
-          data: { classification: row.classification },
-          allow: ['classification'],
+          data: {
+            classification: row.classification,
+            containsDeceasedPerson: row.containsDeceasedPerson,
+          },
+          allow: ['classification', 'containsDeceasedPerson'],
         },
       },
       tx,

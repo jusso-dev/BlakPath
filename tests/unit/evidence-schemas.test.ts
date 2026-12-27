@@ -87,10 +87,22 @@ describe('requestUploadSchema', () => {
 });
 
 describe('classifyEvidenceSchema / requestEvidenceSchema', () => {
-  it('classification requires a non-empty, bounded label', () => {
+  it('classification requires a non-empty, bounded label or a cultural-safety flag', () => {
     expect(classifyEvidenceSchema.safeParse({ classification: '' }).success).toBe(false);
+    expect(classifyEvidenceSchema.safeParse({}).success).toBe(false);
     expect(
       classifyEvidenceSchema.safeParse({ classification: 'Birth certificate' }).success,
+    ).toBe(true);
+    expect(
+      classifyEvidenceSchema.safeParse({ containsDeceasedPerson: true }).success,
+    ).toBe(true);
+    expect(
+      requestUploadSchema.parse({
+        fileName: 'family-photo.jpg',
+        contentType: 'image/jpeg',
+        sizeBytes: 2048,
+        containsDeceasedPerson: true,
+      }).containsDeceasedPerson,
     ).toBe(true);
   });
 
