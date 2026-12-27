@@ -27,6 +27,7 @@ const CANARY = {
   rationale: 'rationale-canary-text',
   webhookSecret: 'whsec-canary-not-for-logs',
   wording: 'consent-wording-canary',
+  consentNotes: 'consent-notes-canary',
   mailRecipient: 'mail-canary@example.test',
   mailSubject: 'mail-subject-canary',
   mailText: 'mail-text-canary',
@@ -177,6 +178,7 @@ integration('inventoried columns are tenant ciphertext', () => {
       subjectUserId: userId,
       purpose: 'evidence-handling',
       wordingSnapshot: CANARY.wording,
+      notes: CANARY.consentNotes,
     });
     await runtime.fields.insertSealedCorrespondence({
       organisationId,
@@ -307,6 +309,8 @@ integration('inventoried columns are tenant ciphertext', () => {
       select secret from webhook_endpoints where organisation_id = ${organisationId}
       union all
       select wording_snapshot from consent_records where organisation_id = ${organisationId}
+      union all
+      select notes from consent_records where organisation_id = ${organisationId}
       union all
       select recipient from correspondence_messages where organisation_id = ${organisationId}
       union all

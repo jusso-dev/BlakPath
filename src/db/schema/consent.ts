@@ -57,6 +57,7 @@ export const consentRecords = pgTable(
     grantedAt: timestamp('granted_at', { withTimezone: true }).notNull().defaultNow(),
     expiresAt: timestamp('expires_at', { withTimezone: true }),
     revokedAt: timestamp('revoked_at', { withTimezone: true }),
+    /** Sealed under the tenant key: free text that can name people. */
     notes: text('notes'),
     /** Version identifier of the organisation consent wording in force at grant time. */
     wordingVersion: text('wording_version'),
