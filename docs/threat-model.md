@@ -43,7 +43,7 @@ flowchart TB
   end
 
   subgraph data["Data tier"]
-    pg[("PostgreSQL<br/>RLS + tenant scoping")]
+    pg[("PostgreSQL<br/>tenant-scoped queries")]
     redis[("Redis<br/>queues / cache")]
     s3[("Object storage<br/>evidence + quarantine")]
   end
@@ -115,7 +115,8 @@ plaintext in memory while it handles a request. See
 - **Threat:** leaking evidence, genealogy or decisions — especially across
   tenants.
 - **Mitigations:** layered tenant isolation (application scoping + `assertOwned`
-  - `NOT NULL` FKs + composite indexes + **RLS backstop**); per-tenant
+  - `NOT NULL` FKs + composite indexes; database Row-Level Security is planned
+    under #72 and **not in place**, see `docs/tenant-isolation.md`); per-tenant
     object-storage namespaces and short-lived presigned URLs; **per-tenant
     envelope encryption (AES-256-GCM)** under that organisation's KMS key,
     for the inventoried columns and objects only (other tenant columns are

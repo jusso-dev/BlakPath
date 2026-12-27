@@ -19,10 +19,10 @@ export const primaryId = () =>
 export const refId = (name: string) => uuid(name);
 
 /**
- * Every tenant-owned table MUST include this column. Isolation is enforced in
- * the data-access layer (see src/db/tenant-db.ts) and, defence-in-depth, by
- * row-level security policies. A composite index leading with this column is
- * expected on every tenant table.
+ * Every tenant-owned table MUST include this column. Isolation is enforced only
+ * in the data-access layer (see src/db/tenant-db.ts). The database has no
+ * row-level security policies yet; they are planned under #72. A composite
+ * index leading with this column is expected on every tenant table.
  */
 export const organisationId = () => uuid('organisation_id').notNull();
 
