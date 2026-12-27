@@ -34,5 +34,6 @@ export * from './encryption-backfill';
 export * from './sso';
 export * from './scim';
 export * from './consent';
+export * from './rights-requests';
 export * from './preferences';
 export * from './audit';

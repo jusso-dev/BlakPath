@@ -75,6 +75,7 @@ test('organisation selection and core staff journeys meet automated WCAG checks'
   await auditRoute(page, '/reports', 'Reports');
   await auditRoute(page, '/imports', 'Imports');
   await auditRoute(page, '/consents', 'Consents');
+  await auditRoute(page, '/rights-requests', 'Rights requests');
   await auditRoute(page, '/representatives', 'Representatives');
   await auditRoute(page, '/settings/api-keys', 'API keys');
   await auditRoute(page, '/settings/webhooks', 'Webhooks');

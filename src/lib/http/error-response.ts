@@ -84,6 +84,16 @@ const BY_NAME: Record<string, { status: number; code: string; error: string }> =
     code: 'INVALID_TRANSITION',
     error: 'Invalid transition',
   },
+  RightsRequestWorkflowError: {
+    status: 409,
+    code: 'INVALID_TRANSITION',
+    error: 'Invalid transition',
+  },
+  RightsRequestDueDateError: {
+    status: 400,
+    code: 'DUE_DATE_NOT_LATER',
+    error: 'Choose a date after the current due date that has not already passed.',
+  },
   ExternalReferenceConflictError: {
     status: 409,
     code: 'EXTERNAL_REFERENCE_CONFLICT',

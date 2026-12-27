@@ -158,6 +158,10 @@ export type AuditAction =
   | 'consent.updated'
   | 'consent.withdrawn'
   | 'consent.expired'
+  // Rights requests: a person's privacy request, moved only by staff.
+  | 'rights_request.recorded'
+  | 'rights_request.status_changed'
+  | 'rights_request.extended'
   // Representative access (consent-backed).
   | 'representative.requested'
   | 'representative.activated'
@@ -330,6 +334,7 @@ export type ResourceType =
   | 'record'
   | 'family_link'
   | 'consent'
+  | 'rights_request'
   | 'representative_authorisation'
   | 'representative_authorisation'
   | 'workflow'

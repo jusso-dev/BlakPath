@@ -55,6 +55,7 @@ const MODULES = {
   'representatives/service': () => import('@/domains/representatives/service'),
   'retention/service': () => import('@/domains/retention/service'),
   'reviews/service': () => import('@/domains/reviews/service'),
+  'rights-requests/service': () => import('@/domains/rights-requests/service'),
   'roles/service': () => import('@/domains/roles/service'),
   'scim/credentials': () => import('@/domains/scim/credentials'),
   'sso/service': () => import('@/domains/sso/service'),
@@ -244,6 +245,7 @@ const RECORDS = [
   'sentLetter',
   'consent',
   'consentToWithdraw',
+  'rightsRequest',
   'clientConsent',
   'representative',
   'linkToApprove',
@@ -806,6 +808,19 @@ async function seedTenant(label: 'a' | 'b'): Promise<Tenant> {
     representativeUserId: actorUserId,
     purpose: `Representation ${canary}`,
     consentRecordId: ids.consent,
+  });
+
+  // Rights requests. Names and notes are legacy plaintext, like the rest.
+  await db.insert(s.rightsRequests).values({
+    ...own,
+    id: ids.rightsRequest,
+    requestType: 'access',
+    clientId: ids.client,
+    requesterContact: `Contact ${canary}`,
+    notes: `Request ${canary}`,
+    receivedOn: '2026-12-01',
+    dueOn: '2026-12-31',
+    originalDueOn: '2026-12-31',
   });
 
   // Work board and calendar.
@@ -1630,6 +1645,51 @@ const CASES: readonly TenantCase[] = [
       ),
   },
 
+  // Rights requests. Updates are refused before the version token is compared.
+  {
+    fn: 'rights-requests/service.getRightsRequest',
+    run: (t) => domain('rights-requests/service').getRightsRequest(t.rightsRequest),
+  },
+  {
+    fn: 'rights-requests/service.createRightsRequest',
+    via: 'case',
+    run: (t) =>
+      domain('rights-requests/service').createRightsRequest({
+        requestType: 'access',
+        receivedOn: '2026-12-01',
+        applicationId: t.intakeCase,
+      }),
+  },
+  {
+    fn: 'rights-requests/service.createRightsRequest',
+    via: 'client',
+    run: (t) =>
+      domain('rights-requests/service').createRightsRequest({
+        requestType: 'access',
+        receivedOn: '2026-12-01',
+        clientId: t.client,
+      }),
+  },
+  {
+    fn: 'rights-requests/service.transitionRightsRequest',
+    run: (t) =>
+      domain('rights-requests/service').transitionRightsRequest(t.rightsRequest, {
+        version: 'stale',
+        to: 'in_progress',
+      }),
+    control: 'passes-tenancy',
+  },
+  {
+    fn: 'rights-requests/service.extendRightsRequest',
+    run: (t) =>
+      domain('rights-requests/service').extendRightsRequest(t.rightsRequest, {
+        version: 'stale',
+        dueOn: '2099-01-01',
+        reason: 'large_search',
+      }),
+    control: 'passes-tenancy',
+  },
+
   // Consent
   {
     fn: 'consent/service.listConsents',
@@ -2283,6 +2343,14 @@ const TENANT_WIDE_READS: ReadonlyArray<{
     run: () => domain('notifications/service').listNotifications(100),
   },
   {
+    fn: 'rights-requests/service.listRightsRequests',
+    run: () => domain('rights-requests/service').listRightsRequests(),
+  },
+  {
+    fn: 'rights-requests/service.listRightsRequestClients',
+    run: () => domain('rights-requests/service').listRightsRequestClients(),
+  },
+  {
     fn: 'organisation-settings/service.getOrganisationSettings',
     run: () => domain('organisation-settings/service').getOrganisationSettings(),
   },
@@ -2438,7 +2506,7 @@ const TENANT_WIDE_WRITES: ReadonlyArray<{
 ];
 
 /** Raise these with new cases. A lower number means coverage was lost. */
-const EXPECTED_COVERAGE = { withForeignIds: 143, reads: 39, writes: 9, total: 189 };
+const EXPECTED_COVERAGE = { withForeignIds: 147, reads: 41, writes: 9, total: 195 };
 
 /* ---------------------------------------------------------------------------
  * Harness

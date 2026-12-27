@@ -393,6 +393,13 @@
       "when": 1798368961164,
       "tag": "0055_governance_records_survive_user_delete",
       "breakpoints": true
+    },
+    {
+      "idx": 56,
+      "version": "7",
+      "when": 1798370899028,
+      "tag": "0056_rights_requests",
+      "breakpoints": true
     }
   ]
 }

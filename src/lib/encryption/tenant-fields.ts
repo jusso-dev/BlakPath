@@ -707,6 +707,48 @@ export async function openCorrespondenceItemRows<
   );
 }
 
+const RIGHTS_REQUEST_COLUMNS = {
+  requesterName: 'requester_name',
+  requesterContact: 'requester_contact',
+  notes: 'notes',
+  extensionNote: 'extension_note',
+  outcomeNote: 'outcome_note',
+} as const;
+
+export type RightsRequestTextKey = keyof typeof RIGHTS_REQUEST_COLUMNS;
+
+/** Requester details and free text on a `rights_requests` row. */
+export async function sealRightsRequestText(
+  organisationId: string,
+  rowId: string,
+  values: Partial<Record<RightsRequestTextKey, string | null>>,
+): Promise<Partial<Record<RightsRequestTextKey, string | null>>> {
+  const scope = await scopeFor(organisationId);
+  return sealColumns(scope, 'rights_requests', RIGHTS_REQUEST_COLUMNS, rowId, values);
+}
+
+export async function openRightsRequestRows<
+  T extends { id: string } & Record<RightsRequestTextKey, string | null>,
+>(organisationId: string, rows: readonly T[]): Promise<T[]> {
+  return mapRows(organisationId, rows, (scope, row) =>
+    openColumns(scope, 'rights_requests', RIGHTS_REQUEST_COLUMNS, row),
+  );
+}
+
+/** The register list needs the name only, so contacts and notes stay sealed. */
+export async function openRightsRequestNames<
+  T extends { id: string; requesterName: string | null },
+>(organisationId: string, rows: readonly T[]): Promise<T[]> {
+  return mapRows(organisationId, rows, (scope, row) =>
+    openColumns(
+      scope,
+      'rights_requests',
+      { requesterName: RIGHTS_REQUEST_COLUMNS.requesterName },
+      row,
+    ),
+  );
+}
+
 /**
  * Replacement text for an existing `correspondence_messages` row (retention
  * anonymise). Recipient, subject and text body are required columns, so the

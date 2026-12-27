@@ -49,6 +49,7 @@ export const RETENTION_RESOURCE_TYPES = [
   'record',
   'family_link',
   'consent',
+  'rights_request',
   'representative_authorisation',
   'workflow',
   'assignment',

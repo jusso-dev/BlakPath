@@ -13,6 +13,7 @@ import {
   formResponses,
   membershipInvitations,
   organisationSettings,
+  rightsRequests,
   webhookEndpoints,
 } from '@/db/schema';
 import { recordAudit } from '@/domains/audit/service';
@@ -50,6 +51,7 @@ const ORDER = [
   'consent_records',
   'membership_invitations',
   'form_invitations',
+  'rights_requests',
 ] as const;
 
 type BackfillTable = (typeof ORDER)[number];
@@ -688,6 +690,66 @@ async function backfillFormInvitations(
   return { count, lastId: rows.at(-1)?.id ?? null, full: rows.length === BATCH };
 }
 
+async function backfillRightsRequests(
+  organisationId: string,
+  afterId: string | null,
+  scope: EncryptionScope,
+): Promise<Step> {
+  const tenant = tenantScope(organisationId);
+  const columns = {
+    requesterName: 'requester_name',
+    requesterContact: 'requester_contact',
+    notes: 'notes',
+    extensionNote: 'extension_note',
+    outcomeNote: 'outcome_note',
+  } as const;
+  const keys = Object.keys(columns) as (keyof typeof columns)[];
+  const rows = await tenant.db
+    .select({
+      id: rightsRequests.id,
+      requesterName: rightsRequests.requesterName,
+      requesterContact: rightsRequests.requesterContact,
+      notes: rightsRequests.notes,
+      extensionNote: rightsRequests.extensionNote,
+      outcomeNote: rightsRequests.outcomeNote,
+    })
+    .from(rightsRequests)
+    .where(
+      tenant.where(
+        rightsRequests.organisationId,
+        afterId ? gt(rightsRequests.id, afterId) : undefined,
+      ),
+    )
+    .orderBy(asc(rightsRequests.id))
+    .limit(BATCH);
+  let count = 0;
+  for (const row of rows) {
+    const patch: Partial<Record<keyof typeof columns, string>> = {};
+    for (const key of keys) {
+      const stored = row[key];
+      if (stored == null || isTenantCiphertext(stored)) continue;
+      const saved = await resaveText(
+        scope,
+        bind('rights_requests', columns[key], row.id),
+        stored,
+      );
+      if (saved.changed && saved.value !== null) patch[key] = saved.value;
+    }
+    if (Object.keys(patch).length === 0) continue;
+    await tenant.db
+      .update(rightsRequests)
+      .set(patch)
+      .where(
+        and(
+          eq(rightsRequests.organisationId, organisationId),
+          eq(rightsRequests.id, row.id),
+        ),
+      );
+    count += 1;
+  }
+  return { count, lastId: rows.at(-1)?.id ?? null, full: rows.length === BATCH };
+}
+
 async function runStep(
   table: BackfillTable,
   organisationId: string,
@@ -717,6 +779,8 @@ async function runStep(
       return backfillMembershipInvitations(organisationId, afterId, scope);
     case 'form_invitations':
       return backfillFormInvitations(organisationId, afterId, scope);
+    case 'rights_requests':
+      return backfillRightsRequests(organisationId, afterId, scope);
     default: {
       const unreachable: never = table;
       return unreachable;

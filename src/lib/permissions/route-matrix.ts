@@ -176,6 +176,9 @@ const SUBJECT_BUNDLE_READ = [
   'correspondence:send',
 ] as const satisfies readonly Permission[];
 
+/** Rights-request register: the same people who may release a subject bundle. */
+const RIGHTS_REQUEST = SUBJECT_BUNDLE_READ;
+
 const CORRESPONDENCE_TEMPLATE_READ = [
   'correspondence:manage-templates',
   'correspondence:send',
@@ -874,6 +877,22 @@ export const ROUTE_MATRIX: readonly RouteMatrixEntry[] = [
   route('POST', '/api/reviews/[id]/comments', anyOf(['review:create']), {
     body: { body: 'Matrix comment' },
   }),
+  route('GET', '/api/rights-requests', anyOf(RIGHTS_REQUEST), {
+    allowRole: 'intake-officer',
+    allowProbe: true,
+  }),
+  route('POST', '/api/rights-requests', anyOf(RIGHTS_REQUEST), {
+    allowRole: 'intake-officer',
+    allowProbe: true,
+    body: {
+      requestType: 'access',
+      receivedOn: '2026-10-01',
+      requesterName: 'Matrix Requester',
+    },
+  }),
+  route('GET', '/api/rights-requests/[id]', anyOf(RIGHTS_REQUEST)),
+  route('POST', '/api/rights-requests/[id]/extend', anyOf(RIGHTS_REQUEST)),
+  route('POST', '/api/rights-requests/[id]/transition', anyOf(RIGHTS_REQUEST)),
   route('GET', '/api/scim/credentials', anyOf(['tenant:configure']), {
     allowRole: 'organisation-admin',
     allowProbe: true,

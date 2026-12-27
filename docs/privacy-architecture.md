@@ -138,6 +138,8 @@ Inventoried columns:
   stored only as a SHA-256 hash; the delivered email (with the live link) is a
   `correspondence_messages` row referenced by `message_id`
 - `consent_records.wording_snapshot` (the wording copied at grant time)
+- `rights_requests.requester_name`, `requester_contact`, `notes`,
+  `extension_note`, `outcome_note`
 - `membership_invitations.token_seal` and `form_invitations.token_seal` (the
   bearer token held until the invitation email is sent; JSONB envelope)
 
@@ -233,6 +235,35 @@ Consent is treated as a first-class, recorded fact, not an implicit assumption:
 - The **consent ledger** (later phase) will record what was consented to, by
   whom, when, the wording shown, and any withdrawal — as an append-only history
   so consent state is always explainable and auditable.
+
+## Rights requests
+
+Staff log and track privacy requests at `/rights-requests`
+(`src/domains/rights-requests`, table `rights_requests`): access (APP 12),
+correction (APP 13), complaints and withdrawal of consent.
+
+- **People move every request.** Received, in progress, then completed, refused
+  or withdrawn. The last three are final. A refusal needs a coded reason. No job,
+  timer or rule changes a status, and nothing here decides a request.
+- **Due dates are a default target, not a statement of law.** The due date starts
+  30 calendar days after the date received. APP 12 sets 30 days for agencies and
+  "a reasonable period" for organisations, so each organisation must check which
+  applies. Dates are civil dates, so daylight saving cannot move them. Staff can
+  extend an open request with a coded reason; the first due date is kept.
+- **Linked to a record, or a name.** A request links to a case, a person record,
+  or both, in the same organisation. The person logging it must be able to read
+  that record. A name is recorded only when there is neither. Names, contact
+  details and notes are sealed under the tenant key.
+- **One update wins.** Each change carries the version the person saw and is
+  written only if the row still has that version.
+- **Audit.** Logging, each status change and each extension are audited in the
+  same transaction, with codes, dates and record ids only.
+- **What it does not do.** Completing a request does not export, correct or erase
+  information, or withdraw a consent. Staff do that on the case, person or
+  Consents page. The register sends no email or reminder.
+- **Disposal.** The request is deleted with the case or person record it is
+  linked to. An open request does not stop a retention policy from acting on
+  that case; place a legal hold if the case must be kept.
 
 ## Public certificate checks
 
