@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { QUEUE_WAIT_MS } from '@/lib/queues/requeue';
+import * as queue from './helpers/fake-queue';
 
 /**
  * Database proof for human-sent correspondence (#99). Skipped unless
@@ -12,44 +14,9 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 const integration =
   process.env.RUN_INTEGRATION === 'true' ? describe.sequential : describe.skip;
 
-interface FakeJob {
-  data: Record<string, string>;
-  state: 'waiting' | 'completed' | 'failed';
-  finishedOn?: number;
-}
-
-/** Like BullMQ: a finished job keeps its id, and adding that id again does nothing. */
-const queue = vi.hoisted(() => {
-  const jobs = new Map<string, FakeJob>();
-  return {
-    jobs,
-    addJob: vi.fn(
-      async (
-        _queue: string,
-        _name: string,
-        data: Record<string, string>,
-        options: { jobId: string },
-      ): Promise<string> => {
-        if (!jobs.has(options.jobId)) jobs.set(options.jobId, { data, state: 'waiting' });
-        return options.jobId;
-      },
-    ),
-    getJob: async (id: string) => {
-      const job = jobs.get(id);
-      return (
-        job && {
-          finishedOn: job.finishedOn,
-          getState: async () => job.state,
-          remove: async () => void jobs.delete(id),
-        }
-      );
-    },
-  };
-});
 vi.mock('@/lib/queues', async (importOriginal) => ({
   ...(await importOriginal<object>()),
-  addJob: queue.addJob,
-  getQueue: () => ({ getJob: queue.getJob }),
+  ...(await import('./helpers/fake-queue')).fakeQueue,
 }));
 
 const mailer = vi.hoisted(() => ({
@@ -297,20 +264,10 @@ integration('correspondence', () => {
     }
 
     /** One worker pass over a queued job, using the real email processor. */
-    async function work(id: string) {
-      const job = queue.jobs.get(id);
-      if (job?.state !== 'waiting') throw new Error('Expected a waiting job.');
-      try {
-        await runtime.worker.PROCESSORS.email(
-          { id, name: 'letter', queueName: 'email', data: job.data } as never,
-          runtime.logger,
-        );
-        job.state = 'completed';
-      } catch {
-        job.state = 'failed';
-      }
-      job.finishedOn = Date.now();
-    }
+    const work = (id: string) =>
+      queue.runJob(id, (job) =>
+        runtime.worker.PROCESSORS.email(job as never, runtime.logger),
+      );
 
     async function awaiting(messageId: string) {
       const { correspondenceMessages } = runtime.schema;
@@ -352,6 +309,7 @@ integration('correspondence', () => {
       // A sweep that read the row just before delivery can still queue it.
       const data = { organisationId, correlationId: randomUUID() };
       queue.jobs.set(messageId, {
+        name: 'letter',
         data: { ...data, letterMessageId: messageId },
         state: 'waiting',
       });
@@ -381,8 +339,8 @@ integration('correspondence', () => {
       const started = Date.now();
       const stuck = await sendLetter();
       const waited = Date.now() - started;
-      expect(waited).toBeGreaterThanOrEqual(runtime.delivery.QUEUE_WAIT_MS - 50);
-      expect(waited).toBeLessThan(runtime.delivery.QUEUE_WAIT_MS * 2);
+      expect(waited).toBeGreaterThanOrEqual(QUEUE_WAIT_MS - 50);
+      expect(waited).toBeLessThan(QUEUE_WAIT_MS * 2);
       expect(await awaiting(stuck.messageId)).toBe(true);
     }, 30_000);
 

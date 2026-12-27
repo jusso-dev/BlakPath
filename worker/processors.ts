@@ -15,6 +15,7 @@ import {
   deliverInvitationEmail,
   invitationKindFromJobName,
 } from '@/lib/email/invitation-delivery';
+import { sweepWaitingInvitations } from '@/lib/email/invitation-sweep';
 import { sendEmail } from '@/lib/email/mailer';
 import { openCorrespondence } from '@/lib/encryption/tenant-fields';
 import {
@@ -341,7 +342,7 @@ const encryptionBackfillProcessor: ProcessorFn = async (job, logger) => {
  * requests for the tenant. Both paths record in-app notices and queue an email
  * copy only when the member has asked for one. Each source is idempotent: a
  * calendar reminder is marked sent, and an evidence request is claimed once.
- * It also queues case letters whose email is still waiting. One failing does not
+ * It also queues case letters and invitations whose email is still waiting. One failing does not
  * stop the others, and the job still fails so BullMQ retries it.
  */
 const reminderProcessor: ProcessorFn = async (job) => {
@@ -354,6 +355,7 @@ const reminderProcessor: ProcessorFn = async (job) => {
     processReminderSweep,
     processOverdueEvidenceSweep,
     sweepWaitingLetters,
+    sweepWaitingInvitations,
   ]) {
     try {
       await sweep({ organisationId, correlationId });

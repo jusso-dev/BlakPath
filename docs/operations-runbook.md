@@ -65,6 +65,16 @@ incident ticket.
 SELECT count(*) FROM correspondence_messages WHERE awaiting_delivery;
 ```
 
+### Invitation emails
+
+- A staff or form invitation keeps its sealed link on the row until its email is
+  sent, so a pending invitation that still has `token_seal` has not been emailed.
+- The same `reminder` sweep queues these after 5 minutes and logs
+  `queued invitations left waiting`. One that failed all its attempts is tried
+  again hourly until it expires.
+- It skips cancelled and expired invitations, closed forms, forms the person has
+  already opened, and forms on a case whose communications are paused.
+
 ## `audit_integrity_failure`
 
 1. Treat this as a security incident. Preserve database snapshots and relevant
