@@ -82,7 +82,8 @@ Platform operators must use MFA unconditionally.
 - Adding, suspending, reinstating or removing someone, by an administrator or by
   directory sync, withdraws their unused invitations to that organisation. An
   invitation cannot change a current member's role, lift a suspension, or undo a
-  removal made after it was sent. Inviting a removed person again still works.
+  removal made after it was sent. Inviting a removed person again still works, and
+  directory sync repeating the earlier removal does not cancel that invitation.
 - Access changes in one organisation run one at a time, so two administrators
   cannot remove each other at the same moment and leave nobody in charge.
 

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { and, eq } from 'drizzle-orm';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import type * as TenantFields from '@/lib/encryption/tenant-fields';
 import type { TenantContext } from '@/lib/tenancy/context';
 
 /**
@@ -15,6 +16,25 @@ vi.mock('@/lib/email/queue', async (importOriginal) => ({
   ...(await importOriginal<object>()),
   queueInvitationEmail: vi.fn(async () => undefined),
 }));
+
+/** Runs once between a resend reading the invitation and updating it. */
+const hooks = vi.hoisted(() => ({
+  beforeSeal: null as (() => Promise<unknown>) | null,
+}));
+vi.mock('@/lib/encryption/tenant-fields', async (importOriginal) => {
+  const original = await importOriginal<typeof TenantFields>();
+  return {
+    ...original,
+    sealInvitationToken: async (
+      ...args: Parameters<typeof original.sealInvitationToken>
+    ) => {
+      const run = hooks.beforeSeal;
+      hooks.beforeSeal = null;
+      await run?.();
+      return original.sealInvitationToken(...args);
+    },
+  };
+});
 
 const DENIED = { code: 'POLICY_DENIED' };
 
@@ -287,17 +307,41 @@ integration('membership access changes', () => {
     }
   });
 
-  it('does not report a resend for an invitation that was just withdrawn', async () => {
+  it('keeps a newer invitation when directory sync repeats an earlier removal', async () => {
+    const auth = {
+      organisationId,
+      credentialId: randomUUID(),
+      allowOrganisationAdmin: false,
+    };
+    const someone = await member('returning', officerRoleId);
+    await runtime.scim.revokeScimUser(auth, organisationId, someone.email);
+    const { invitation, token } = await invite(someone.email, officerRoleId);
+
+    await runtime.scim.revokeScimUser(auth, organisationId, someone.email);
+    await runtime.scim.setScimUserActive(auth, organisationId, someone.email, false);
+    expect(await invitationStatus(invitation.id)).toBe('pending');
+    await accept(someone, token);
+    expect(await access(someone.userId)).toMatchObject({ status: 'active' });
+  });
+
+  it('refuses a resend when the invitation is withdrawn part-way through', async () => {
     const someone = await person('resend-race');
     const { invitation } = await invite(someone.email, officerRoleId);
-    const [resent, withdrawn] = await Promise.allSettled([
+    hooks.beforeSeal = () =>
+      as(admin, () => runtime.memberships.revokeMembershipInvitation(invitation.id));
+    await expect(
       as(admin, () => runtime.memberships.resendMembershipInvitation(invitation.id)),
-      as(admin, () => runtime.memberships.revokeMembershipInvitation(invitation.id)),
-    ]);
-    expect(withdrawn.status).toBe('fulfilled');
+    ).rejects.toMatchObject(DENIED);
     expect(await invitationStatus(invitation.id)).toBe('revoked');
-    if (resent.status === 'fulfilled') {
-      await expect(accept(someone, resent.value.token)).rejects.toMatchObject(DENIED);
-    }
+  });
+
+  it('withdraws a link that was resent first', async () => {
+    const someone = await person('resend-first');
+    const { invitation } = await invite(someone.email, officerRoleId);
+    const resent = await as(admin, () =>
+      runtime.memberships.resendMembershipInvitation(invitation.id),
+    );
+    await as(admin, () => runtime.memberships.revokeMembershipInvitation(invitation.id));
+    await expect(accept(someone, resent.token)).rejects.toMatchObject(DENIED);
   });
 });

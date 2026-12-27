@@ -476,8 +476,10 @@ export async function setScimUserActive(
         .update(memberships)
         .set({ status: nextStatus })
         .where(eq(memberships.id, membership.id));
+      // Only on a real change. A repeated request must not cancel an invitation
+      // an administrator has sent since.
+      await withdrawPendingInvitations(tx, auth.organisationId, userId, SCIM_ACTOR);
     }
-    await withdrawPendingInvitations(tx, auth.organisationId, userId, SCIM_ACTOR);
     const revokedSessionIds = active ? [] : await deleteUserSessions(tx, userId);
     await auditSessionRevokes(tx, auth.organisationId, revokedSessionIds);
     if (changed) {
@@ -529,8 +531,10 @@ export async function revokeScimUser(
         .update(memberships)
         .set({ status: 'revoked' })
         .where(eq(memberships.id, membership.id));
+      // Only on a real change. A repeated request must not cancel an invitation
+      // an administrator has sent since.
+      await withdrawPendingInvitations(tx, auth.organisationId, userId, SCIM_ACTOR);
     }
-    await withdrawPendingInvitations(tx, auth.organisationId, userId, SCIM_ACTOR);
     const revokedSessionIds = await deleteUserSessions(tx, userId);
     await auditSessionRevokes(tx, auth.organisationId, revokedSessionIds);
     if (membership.status !== 'revoked') {
