@@ -358,15 +358,17 @@ describe('EKS Pod Identity roles', () => {
     // Every prefix the app stores tenant files under (see objectKey callers).
     for (const prefix of [
       '${EvidenceBucketArn}/${OrganisationId}/applications/*/evidence/*',
+      '${EvidenceBucketArn}/${OrganisationId}/forms/*/evidence/*',
       '${EvidenceBucketArn}/${OrganisationId}/certificates/*',
       '${EvidenceBucketArn}/${OrganisationId}/certificate-logos/*',
       '${EvidenceBucketArn}/${OrganisationId}/correspondence/*',
       '${EvidenceBucketArn}/${OrganisationId}/exports/*',
       '${QuarantineBucketArn}/${OrganisationId}/applications/*/evidence/*',
+      '${QuarantineBucketArn}/${OrganisationId}/forms/*/evidence/*',
     ]) {
       expect(copy).toContain(`!Sub '${prefix}'`);
     }
-    expect(resources).toHaveLength(6);
+    expect(resources).toHaveLength(8);
   });
 
   it('attaches mail send to the web and worker roles from one address', () => {

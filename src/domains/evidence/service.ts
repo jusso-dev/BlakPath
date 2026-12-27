@@ -221,9 +221,18 @@ export async function completeUpload(evidenceId: string): Promise<EvidenceRow> {
     const updated = await tx
       .update(evidence)
       .set({ status: 'quarantined' })
-      .where(scope.where(evidence.organisationId, eq(evidence.id, evidenceId)))
+      .where(
+        scope.where(
+          evidence.organisationId,
+          eq(evidence.id, evidenceId),
+          // A concurrent complete may already have been scanned. Moving that
+          // row back would withdraw a clean file or reopen an infected one.
+          eq(evidence.status, 'pending'),
+        ),
+      )
       .returning();
-    const saved = expectRow(updated[0], 'evidence');
+    const saved = updated[0];
+    if (!saved) return null;
 
     const after: { data: Record<string, unknown>; allow: string[] } = {
       data: { applicationId: saved.applicationId },
@@ -260,6 +269,8 @@ export async function completeUpload(evidenceId: string): Promise<EvidenceRow> {
     );
     return saved;
   });
+  // The other call moved it on, and has queued the scan.
+  if (!row) return (await loadEvidence(evidenceId)) ?? existing;
 
   // Enqueue only after the quarantine and its audit have committed. A lost
   // enqueue is redriven by the stuck-scan sweeper.
