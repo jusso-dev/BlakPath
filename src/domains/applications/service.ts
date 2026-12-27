@@ -3,6 +3,7 @@ import {
   desc,
   eq,
   exists,
+  inArray,
   isNull,
   notInArray,
   or,
@@ -61,12 +62,14 @@ import { canReadApplication, readsAllApplications } from './policies';
 import {
   addNoteSchema,
   assignApplicationSchema,
+  bulkAssignApplicationsSchema,
   createApplicationSchema,
   listApplicationsSchema,
   transitionApplicationSchema,
   updateIntakeSchema,
   type AddNoteInput,
   type AssignApplicationInput,
+  type BulkAssignApplicationsInput,
   type CreateApplicationInput,
   type ListApplicationsInput,
   type TransitionApplicationInput,
@@ -147,6 +150,14 @@ export interface ApplicationListResult {
   readonly limit: number;
   readonly offset: number;
   readonly nextCursor: string | null;
+}
+
+export interface BulkAssignResult {
+  readonly succeeded: readonly string[];
+  readonly skipped: ReadonlyArray<{
+    readonly id: string;
+    readonly reason: 'unavailable';
+  }>;
 }
 
 /** Roles that do not hold a case. Kept out of the assignee filter. */
@@ -677,6 +688,131 @@ export async function assignApplication(
   });
 
   return assignment;
+}
+
+/**
+ * Bulk-assign (or reassign) up to 50 applications to one active organisation
+ * worker. Administrative batch helper only — never decides or transitions cases.
+ * Each assigned case receives its own assignment row and audit entry.
+ */
+export async function bulkAssignApplications(
+  rawInput: BulkAssignApplicationsInput,
+): Promise<BulkAssignResult> {
+  const ctx = requireTenantContext();
+  requirePermission(subjectFromContext(ctx), 'application:assign');
+
+  const input = bulkAssignApplicationsSchema.parse(rawInput);
+  await assertActiveAssignee(input.assigneeUserId);
+
+  const uniqueIds = [...new Set(input.applicationIds)];
+  const scope = currentScope();
+  const ownedRows = await scope.db
+    .select({ id: applications.id, organisationId: applications.organisationId })
+    .from(applications)
+    .where(
+      liveApplication(
+        scope.where(applications.organisationId, inArray(applications.id, uniqueIds)),
+      ),
+    );
+  const foundSet = new Set<string>();
+  for (const row of ownedRows) {
+    const owned = scope.assertOwned(row);
+    if (owned) foundSet.add(owned.id);
+  }
+
+  const foundIds = uniqueIds.filter((id) => foundSet.has(id));
+  const skipped = uniqueIds
+    .filter((id) => !foundSet.has(id))
+    .map((id) => ({ id, reason: 'unavailable' as const }));
+
+  if (foundIds.length === 0) {
+    return { succeeded: [], skipped };
+  }
+
+  const priorRows = await scope.db
+    .select({ applicationId: applicationAssignments.applicationId })
+    .from(applicationAssignments)
+    .where(
+      scope.where(
+        applicationAssignments.organisationId,
+        inArray(applicationAssignments.applicationId, foundIds),
+        eq(applicationAssignments.status, 'active'),
+      ),
+    );
+  const priorSet = new Set(priorRows.map((row) => row.applicationId));
+
+  await scope.db.transaction(async (tx) => {
+    await tx
+      .update(applicationAssignments)
+      .set({ status: 'released', releasedAt: new Date() })
+      .where(
+        and(
+          eq(applicationAssignments.organisationId, scope.organisationId),
+          inArray(applicationAssignments.applicationId, foundIds),
+          eq(applicationAssignments.status, 'active'),
+        ),
+      );
+
+    const insertedAssignments = await tx
+      .insert(applicationAssignments)
+      .values(
+        foundIds.map((applicationId) =>
+          scope.insertValues({
+            applicationId,
+            assigneeUserId: input.assigneeUserId,
+            assignedByUserId: ctx.userId,
+            roleContext: input.roleContext ?? null,
+            status: 'active' as const,
+          }),
+        ),
+      )
+      .returning();
+
+    await tx
+      .update(applications)
+      .set({ currentAssigneeUserId: input.assigneeUserId })
+      .where(
+        and(
+          eq(applications.organisationId, scope.organisationId),
+          inArray(applications.id, foundIds),
+        ),
+      );
+
+    for (const assignment of insertedAssignments) {
+      const isReassignment = priorSet.has(assignment.applicationId);
+      await recordAudit(
+        {
+          action: isReassignment ? 'assignment.reassigned' : 'assignment.assigned',
+          resourceType: 'assignment',
+          resourceId: assignment.id,
+          result: 'success',
+          after: {
+            data: {
+              applicationId: assignment.applicationId,
+              assigneeUserId: input.assigneeUserId,
+            },
+            allow: ['applicationId', 'assigneeUserId'],
+          },
+        },
+        tx,
+      );
+    }
+  });
+
+  for (const applicationId of foundIds) {
+    await notifyWorkflowEvent({
+      organisationId: ctx.organisationId,
+      correlationId: ctx.correlationId,
+      event: {
+        kind: 'assignment',
+        applicationId,
+        assigneeUserId: input.assigneeUserId,
+        actorUserId: ctx.userId,
+      },
+    });
+  }
+
+  return { succeeded: foundIds, skipped };
 }
 
 /** An applicant-only actor tried to move a matter they are not named on. */

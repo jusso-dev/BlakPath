@@ -267,6 +267,9 @@ export const ROUTE_MATRIX: readonly RouteMatrixEntry[] = [
     allowProbe: true,
     body: { applicantName: 'Matrix Applicant' },
   }),
+  route('POST', '/api/applications/bulk/assign', anyOf(['application:assign']), {
+    body: { applicationIds: [FAKE_ID], assigneeUserId: FAKE_ID },
+  }),
   route('PATCH', '/api/applications/[id]', anyOf(APPLICATION_PATCH), {
     body: { operation: 'assign_self' },
   }),
@@ -545,6 +548,9 @@ export const ROUTE_MATRIX: readonly RouteMatrixEntry[] = [
   route('GET', '/api/meetings/[id]', anyOf(MEETING_READ)),
   route('GET', '/api/meetings/[id]/agenda', anyOf(MEETING_READ)),
   route('POST', '/api/meetings/[id]/agenda', anyOf(['meeting:agenda-manage'])),
+  route('POST', '/api/meetings/[id]/agenda/bulk', anyOf(['meeting:agenda-manage']), {
+    body: { applicationIds: [FAKE_ID] },
+  }),
   route('DELETE', '/api/meetings/[id]/agenda/[itemId]', anyOf(['meeting:agenda-manage'])),
   route('GET', '/api/meetings/[id]/attendance', anyOf(MEETING_READ)),
   // Agenda managers record anyone; a member may attest only their own attendance.

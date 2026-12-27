@@ -60,6 +60,14 @@ export const assignApplicationSchema = z.object({
 });
 export type AssignApplicationInput = z.input<typeof assignApplicationSchema>;
 
+/** Assign (or reassign) multiple applications to a single active worker. */
+export const bulkAssignApplicationsSchema = z.object({
+  applicationIds: z.array(z.uuid()).min(1).max(50),
+  assigneeUserId: z.uuid(),
+  roleContext: z.string().trim().min(1).max(100).optional(),
+});
+export type BulkAssignApplicationsInput = z.input<typeof bulkAssignApplicationsSchema>;
+
 /** Apply a workflow transition. */
 export const transitionApplicationSchema = z.object({
   note: z.string().trim().max(2000).optional(),

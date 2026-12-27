@@ -5,6 +5,7 @@ import {
   type RegisterAssignee,
   type RegisterClient,
   type RegisterExportRequest,
+  type RegisterMeeting,
   type RegisterParticipant,
 } from '@/components/applications/application-register';
 import { ForbiddenNotice } from '@/components/errors/forbidden-notice';
@@ -15,8 +16,9 @@ import {
   listRegisterAssignees,
 } from '@/domains/applications';
 import { listApplicationsSchema } from '@/domains/applications/schemas';
+import { listMeetings } from '@/domains/meetings';
 import { listExports, readStoredExportFilters } from '@/domains/reporting';
-import { listClients } from '@/domains/teams';
+import { listActiveStaff, listClients } from '@/domains/teams';
 import {
   isTenantKeyUnavailable,
   TENANT_KEY_UNAVAILABLE_MESSAGE,
@@ -53,9 +55,12 @@ export default async function ApplicationsPage({
   let participants: RegisterParticipant[] = [];
   let clients: RegisterClient[] = [];
   let assignees: RegisterAssignee[] = [];
+  let meetings: RegisterMeeting[] = [];
   let exports: RegisterExportRequest[] = [];
   let canCreate = false;
   let canExport = false;
+  let canAssign = false;
+  let canManageAgenda = false;
   let currentUserId = '';
   let nextCursor: string | null = null;
   let forbidden = false;
@@ -65,26 +70,44 @@ export default async function ApplicationsPage({
     const loaded = await withRequestTenant(async (ctx) => {
       const mayCreate = ctx.permissions.has('application:create');
       const mayExport = ctx.permissions.has('report:export');
+      const mayAssign = ctx.permissions.has('application:assign');
+      const mayManageAgenda = ctx.permissions.has('meeting:agenda-manage');
       const mayListAssignees = ctx.permissions.has('application:read-any');
       const mayListClients =
         ctx.permissions.has('client:read-any') ||
         ctx.permissions.has('client:read-assigned');
-      const [listed, linkedApplicants, assigneeRows, exportRows, clientRows] =
-        await Promise.all([
-          listApplications(parsed.data),
-          mayCreate ? listApplicationParticipants() : Promise.resolve([]),
-          mayListAssignees ? listRegisterAssignees() : Promise.resolve([]),
-          mayExport ? listExports() : Promise.resolve([]),
-          mayCreate && mayListClients ? listClients() : Promise.resolve([]),
-        ]);
+      const [
+        listed,
+        linkedApplicants,
+        assigneeRows,
+        exportRows,
+        clientRows,
+        meetingRows,
+      ] = await Promise.all([
+        listApplications(parsed.data),
+        mayCreate ? listApplicationParticipants() : Promise.resolve([]),
+        mayListAssignees
+          ? listRegisterAssignees()
+          : mayAssign
+            ? listActiveStaff().then((rows) =>
+                rows.map((r) => ({ userId: r.userId, name: r.name })),
+              )
+            : Promise.resolve([]),
+        mayExport ? listExports() : Promise.resolve([]),
+        mayCreate && mayListClients ? listClients() : Promise.resolve([]),
+        mayManageAgenda ? listMeetings() : Promise.resolve([]),
+      ]);
       return {
         listed,
         linkedApplicants,
         assigneeRows,
         exportRows,
         clientRows,
+        meetingRows,
         mayCreate,
         mayExport,
+        mayAssign,
+        mayManageAgenda,
         userId: ctx.userId,
       };
     });
@@ -94,8 +117,17 @@ export default async function ApplicationsPage({
       id: client.id,
       displayName: client.displayName,
     }));
+    meetings = loaded.meetingRows
+      .filter((meeting) => meeting.status !== 'cancelled')
+      .map((meeting) => ({
+        id: meeting.id,
+        title: meeting.title,
+        scheduledStart: meeting.scheduledStart.toISOString(),
+      }));
     canCreate = loaded.mayCreate;
     canExport = loaded.mayExport;
+    canAssign = loaded.mayAssign;
+    canManageAgenda = loaded.mayManageAgenda;
     currentUserId = loaded.userId;
     nextCursor = loaded.listed.nextCursor;
     applications = loaded.listed.items.map((application) => ({
@@ -165,6 +197,7 @@ export default async function ApplicationsPage({
         participants={participants}
         clients={clients}
         assignees={assignees}
+        meetings={meetings}
         exports={exports}
         statuses={APPLICATION_STATUSES}
         filters={{
@@ -177,6 +210,8 @@ export default async function ApplicationsPage({
         currentUserId={currentUserId}
         canCreate={canCreate}
         canExport={canExport}
+        canAssign={canAssign}
+        canManageAgenda={canManageAgenda}
       />
     </div>
   );

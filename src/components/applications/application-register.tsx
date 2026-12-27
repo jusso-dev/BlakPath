@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { StepUpDialog, useStepUp } from '@/components/auth/step-up-dialog';
 import { staffDownload, staffJson } from '@/components/staff-tools/request';
@@ -35,6 +35,12 @@ export interface RegisterClient {
 export interface RegisterAssignee {
   userId: string;
   name: string;
+}
+
+export interface RegisterMeeting {
+  id: string;
+  title: string;
+  scheduledStart: string;
 }
 
 export interface RegisterFilters {
@@ -74,6 +80,7 @@ export function ApplicationRegister({
   participants,
   clients,
   assignees,
+  meetings = [],
   exports,
   statuses,
   filters,
@@ -81,11 +88,14 @@ export function ApplicationRegister({
   currentUserId,
   canCreate,
   canExport,
+  canAssign = false,
+  canManageAgenda = false,
 }: {
   applications: RegisterApplication[];
   participants: RegisterParticipant[];
   clients: RegisterClient[];
   assignees: RegisterAssignee[];
+  meetings?: RegisterMeeting[] | undefined;
   exports: RegisterExportRequest[];
   statuses: readonly string[];
   filters: RegisterFilters;
@@ -93,6 +103,8 @@ export function ApplicationRegister({
   currentUserId: string;
   canCreate: boolean;
   canExport: boolean;
+  canAssign?: boolean | undefined;
+  canManageAgenda?: boolean | undefined;
 }) {
   const router = useRouter();
   const [name, setName] = useState('');
@@ -106,6 +118,12 @@ export function ApplicationRegister({
   const [exportBusy, setExportBusy] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
   const [exportMessage, setExportMessage] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [bulkAssigneeId, setBulkAssigneeId] = useState('');
+  const [bulkMeetingId, setBulkMeetingId] = useState('');
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkError, setBulkError] = useState<string | null>(null);
+  const [bulkMessage, setBulkMessage] = useState<string | null>(null);
 
   const assigneeOptions =
     assignees.length > 0
@@ -117,6 +135,132 @@ export function ApplicationRegister({
   const hasFilters = Boolean(
     filters.q || filters.status || filters.assignee || filters.cursor,
   );
+  const canBulkAct = (canAssign || canManageAgenda) && filtered.length > 0;
+  const visibleIdSet = useMemo(() => new Set(filtered.map((a) => a.id)), [filtered]);
+  const selectedVisibleIds = useMemo(
+    () => selectedIds.filter((id) => visibleIdSet.has(id)),
+    [selectedIds, visibleIdSet],
+  );
+  const selectedVisibleSet = useMemo(
+    () => new Set(selectedVisibleIds),
+    [selectedVisibleIds],
+  );
+  const allVisibleSelected =
+    filtered.length > 0 && selectedVisibleIds.length === filtered.length;
+
+  function toggleRowSelection(id: string) {
+    setSelectedIds((current) => {
+      const cleaned = current.filter((item) => visibleIdSet.has(item));
+      return cleaned.includes(id)
+        ? cleaned.filter((item) => item !== id)
+        : [...cleaned, id];
+    });
+  }
+
+  function toggleAllVisible() {
+    if (allVisibleSelected) {
+      setSelectedIds([]);
+      return;
+    }
+    setSelectedIds(filtered.map((item) => item.id));
+  }
+
+  async function onBulkAssign() {
+    if (bulkBusy || selectedVisibleIds.length === 0) return;
+    if (!bulkAssigneeId) {
+      setBulkError('Choose a staff member to assign the selected cases to.');
+      return;
+    }
+    setBulkBusy(true);
+    setBulkError(null);
+    setBulkMessage(null);
+    try {
+      const response = await fetch('/api/applications/bulk/assign', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          applicationIds: selectedVisibleIds,
+          assigneeUserId: bulkAssigneeId,
+        }),
+      });
+      if (!response.ok) {
+        setBulkError(
+          response.status === 403
+            ? 'You do not have permission to assign applications.'
+            : 'We could not assign those applications. Please try again.',
+        );
+        return;
+      }
+      const data = (await response.json()) as {
+        succeeded: string[];
+        skipped: Array<{ id: string; reason: string }>;
+      };
+      const done = data.succeeded.length;
+      const skipped = data.skipped.length;
+      setSelectedIds([]);
+      setBulkMessage(
+        skipped > 0
+          ? `Assigned ${done} ${done === 1 ? 'application' : 'applications'}; ${skipped} unavailable.`
+          : `Assigned ${done} ${done === 1 ? 'application' : 'applications'}.`,
+      );
+      router.refresh();
+    } catch {
+      setBulkError(
+        'We could not assign those applications. Check your connection and try again.',
+      );
+    } finally {
+      setBulkBusy(false);
+    }
+  }
+
+  async function onBulkAddToAgenda() {
+    if (bulkBusy || selectedVisibleIds.length === 0) return;
+    if (!bulkMeetingId) {
+      setBulkError('Choose a committee meeting to add the selected cases to.');
+      return;
+    }
+    setBulkBusy(true);
+    setBulkError(null);
+    setBulkMessage(null);
+    try {
+      const response = await fetch(`/api/meetings/${bulkMeetingId}/agenda/bulk`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ applicationIds: selectedVisibleIds }),
+      });
+      if (!response.ok) {
+        setBulkError(
+          response.status === 403
+            ? 'You do not have permission to update that meeting agenda.'
+            : 'We could not add those applications to the agenda. Please try again.',
+        );
+        return;
+      }
+      const data = (await response.json()) as {
+        succeeded: string[];
+        skipped: Array<{ id: string; reason: 'already_on_agenda' | 'unavailable' }>;
+      };
+      const done = data.succeeded.length;
+      const already = data.skipped.filter((s) => s.reason === 'already_on_agenda').length;
+      const unavailable = data.skipped.filter((s) => s.reason === 'unavailable').length;
+      const notes: string[] = [];
+      if (already > 0) notes.push(`${already} already on agenda`);
+      if (unavailable > 0) notes.push(`${unavailable} unavailable`);
+      setSelectedIds([]);
+      setBulkMessage(
+        notes.length > 0
+          ? `Added ${done} ${done === 1 ? 'application' : 'applications'} to the meeting agenda (${notes.join(', ')}).`
+          : `Added ${done} ${done === 1 ? 'application' : 'applications'} to the meeting agenda.`,
+      );
+      router.refresh();
+    } catch {
+      setBulkError(
+        'We could not add those applications to the agenda. Check your connection and try again.',
+      );
+    } finally {
+      setBulkBusy(false);
+    }
+  }
 
   async function create(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -384,6 +528,132 @@ export function ApplicationRegister({
           </div>
         </div>
 
+        {bulkError ? (
+          <Alert tone="destructive" role="alert" title="Bulk action did not complete">
+            {bulkError}
+          </Alert>
+        ) : null}
+        {bulkMessage ? (
+          <Alert role="status" title="Bulk action completed">
+            {bulkMessage}
+          </Alert>
+        ) : null}
+
+        {canBulkAct ? (
+          <div className="border-border bg-surface-muted/40 flex flex-col gap-3 rounded-lg border p-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <label className="inline-flex items-center gap-2 text-sm font-medium">
+                <input
+                  type="checkbox"
+                  checked={allVisibleSelected}
+                  disabled={!hydrated || bulkBusy}
+                  onChange={toggleAllVisible}
+                  className="border-input text-primary focus-visible:ring-ring size-4 rounded"
+                />
+                Select all visible ({filtered.length})
+              </label>
+              {selectedVisibleIds.length > 0 ? (
+                <div className="flex items-center gap-3 text-sm">
+                  <span className="font-medium">
+                    {selectedVisibleIds.length} selected
+                  </span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    disabled={bulkBusy}
+                    onClick={() => setSelectedIds([])}
+                  >
+                    Clear selection
+                  </Button>
+                </div>
+              ) : null}
+            </div>
+
+            {selectedVisibleIds.length > 0 ? (
+              <div
+                role="region"
+                aria-label="Bulk actions"
+                className="border-border flex flex-col gap-3 border-t pt-3"
+              >
+                <div className="flex flex-wrap items-end gap-4">
+                  {canAssign ? (
+                    <div className="flex flex-wrap items-end gap-2">
+                      <div className="grid gap-1">
+                        <Label htmlFor="bulk-assign-worker">Assign selected to</Label>
+                        <select
+                          id="bulk-assign-worker"
+                          value={bulkAssigneeId}
+                          disabled={!hydrated || bulkBusy}
+                          onChange={(event) => setBulkAssigneeId(event.target.value)}
+                          className="border-input bg-surface h-9 rounded-md border px-3 text-sm"
+                        >
+                          <option value="">Choose staff member…</option>
+                          {assigneeOptions.map((person) => (
+                            <option key={person.userId} value={person.userId}>
+                              {person.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="secondary"
+                        disabled={!hydrated || bulkBusy}
+                        onClick={() => void onBulkAssign()}
+                      >
+                        {bulkBusy ? 'Working…' : 'Assign selected'}
+                      </Button>
+                    </div>
+                  ) : null}
+
+                  {canManageAgenda ? (
+                    <div className="flex flex-wrap items-end gap-2">
+                      <div className="grid gap-1">
+                        <Label htmlFor="bulk-agenda-meeting">
+                          Add selected to meeting agenda
+                        </Label>
+                        <select
+                          id="bulk-agenda-meeting"
+                          value={bulkMeetingId}
+                          disabled={!hydrated || bulkBusy || meetings.length === 0}
+                          onChange={(event) => setBulkMeetingId(event.target.value)}
+                          className="border-input bg-surface h-9 rounded-md border px-3 text-sm"
+                        >
+                          <option value="">
+                            {meetings.length === 0
+                              ? 'No scheduled meetings'
+                              : 'Choose meeting…'}
+                          </option>
+                          {meetings.map((meeting) => (
+                            <option key={meeting.id} value={meeting.id}>
+                              {meeting.title} ({meeting.scheduledStart.slice(0, 10)})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="secondary"
+                        disabled={!hydrated || bulkBusy || meetings.length === 0}
+                        onClick={() => void onBulkAddToAgenda()}
+                      >
+                        {bulkBusy ? 'Working…' : 'Add to agenda'}
+                      </Button>
+                    </div>
+                  ) : null}
+                </div>
+                <p className="text-muted-foreground text-xs">
+                  Bulk actions only assign staff or schedule committee review. Decisions
+                  remain individual recorded human acts.
+                </p>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
         {filtered.length === 0 ? (
           <Card>
             <CardContent className="text-muted-foreground py-8 text-sm">
@@ -395,10 +665,22 @@ export function ApplicationRegister({
         ) : (
           <ul className="border-border divide-border divide-y overflow-hidden rounded-lg border">
             {filtered.map((application) => (
-              <li key={application.id}>
+              <li key={application.id} className="flex items-stretch">
+                {canBulkAct ? (
+                  <div className="flex items-center pl-4">
+                    <input
+                      type="checkbox"
+                      aria-label={`Select ${application.applicantName} (${application.reference})`}
+                      checked={selectedVisibleSet.has(application.id)}
+                      disabled={!hydrated || bulkBusy}
+                      onChange={() => toggleRowSelection(application.id)}
+                      className="border-input text-primary focus-visible:ring-ring size-4 rounded"
+                    />
+                  </div>
+                ) : null}
                 <Link
                   href={`/applications/${application.id}`}
-                  className="hover:bg-surface-muted focus-visible:ring-ring flex flex-col gap-2 px-4 py-4 transition-colors focus-visible:ring-2 focus-visible:outline-none focus-visible:ring-inset sm:flex-row sm:items-center sm:justify-between"
+                  className="hover:bg-surface-muted focus-visible:ring-ring flex flex-1 flex-col gap-2 px-4 py-4 transition-colors focus-visible:ring-2 focus-visible:outline-none focus-visible:ring-inset sm:flex-row sm:items-center sm:justify-between"
                 >
                   <span>
                     <span className="block font-semibold">

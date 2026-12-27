@@ -25,6 +25,13 @@ export const addAgendaItemSchema = z.object({
 });
 export type AddAgendaItemInput = z.input<typeof addAgendaItemSchema>;
 
+/** Add multiple applications to a committee meeting agenda. */
+export const bulkAddAgendaItemsSchema = z.object({
+  applicationIds: z.array(z.uuid()).min(1).max(50),
+  notes: z.string().trim().max(2000).optional(),
+});
+export type BulkAddAgendaItemsInput = z.input<typeof bulkAddAgendaItemsSchema>;
+
 /** Declare a conflict of interest against an application (optionally a meeting). */
 export const declareConflictSchema = z.object({
   applicationId: z.uuid(),
