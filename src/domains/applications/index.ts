@@ -26,11 +26,19 @@ export {
 } from './workflow';
 
 export {
+  COMMUNICATION_PAUSE_LABELS,
+  COMMUNICATION_PAUSE_REASONS,
+  communicationPauseLabel,
+  type CommunicationPauseReason,
+} from './communications-pause';
+
+export {
   addNoteSchema,
   assignApplicationSchema,
   bulkAssignApplicationsSchema,
   createApplicationSchema,
   listApplicationsSchema,
+  pauseCommunicationsSchema,
   transitionApplicationSchema,
   updateIntakeSchema,
   type AddNoteInput,
@@ -38,6 +46,7 @@ export {
   type BulkAssignApplicationsInput,
   type CreateApplicationInput,
   type ListApplicationsInput,
+  type PauseCommunicationsInput,
   type TransitionApplicationInput,
   type UpdateIntakeInput,
 } from './schemas';
@@ -63,7 +72,9 @@ export {
   listApplicationParticipants,
   listApplications,
   listRegisterAssignees,
+  pauseApplicationCommunications,
   recordApplicationTransitionAudit,
+  resumeApplicationCommunications,
   transitionApplication,
   updateIntake,
   type AppliedApplicationTransition,

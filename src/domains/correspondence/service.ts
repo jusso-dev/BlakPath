@@ -716,6 +716,7 @@ function factsFor(input: {
   kind: CorrespondenceKind;
   status: 'draft' | 'sent';
   channel: CorrespondenceChannel;
+  communicationsPaused?: boolean | undefined;
   decision: DecisionFacts | null;
   evidence: EvidenceFacts | null;
   certificate: CertificateFacts | null;
@@ -732,6 +733,7 @@ function factsFor(input: {
     kind: input.kind,
     status: input.status,
     channel: input.channel,
+    communicationsPaused: input.communicationsPaused,
     decisionStatus: input.decision?.status ?? null,
     certificateStatus: input.certificate?.status ?? null,
     evidenceDueAt: input.evidence?.dueAt ?? null,
@@ -808,6 +810,7 @@ export async function sendCorrespondence(
       kind: existing.kind as CorrespondenceKind,
       status: existing.status as 'draft' | 'sent',
       channel: existing.channel as CorrespondenceChannel,
+      communicationsPaused: application.communicationsPausedAt != null,
       decision,
       evidence,
       certificate,
@@ -967,6 +970,10 @@ export async function sendEvidenceRequestNotice(
 ): Promise<CorrespondenceItemRow> {
   requirePermission(subjectFromContext(requireTenantContext()), 'correspondence:send');
   const input = notifyEvidenceRequestSchema.parse(rawInput);
+  const { application } = await getApplication(applicationId);
+  if (application.communicationsPausedAt != null) {
+    throw new CorrespondenceError('communications_paused');
+  }
   const { item } = await draftCorrespondence(applicationId, {
     kind: 'evidence_request',
     channel: input.channel,

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { COMMUNICATION_PAUSE_REASONS } from './communications-pause';
 import { decodeApplicationCursor } from './cursor';
 import { APPLICATION_STATUSES } from './workflow';
 
@@ -113,3 +114,9 @@ export const addNoteSchema = z.object({
   visibility: z.enum(['staff', 'shared']).default('staff'),
 });
 export type AddNoteInput = z.input<typeof addNoteSchema>;
+
+/** Pause outbound communications and reminders on an application. */
+export const pauseCommunicationsSchema = z.object({
+  reason: z.enum(COMMUNICATION_PAUSE_REASONS).default('sorry_business'),
+});
+export type PauseCommunicationsInput = z.input<typeof pauseCommunicationsSchema>;

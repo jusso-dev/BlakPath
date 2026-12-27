@@ -90,6 +90,19 @@ export const applications = pgTable(
     withdrawnReason: text('withdrawn_reason'),
     closedAt: timestamp('closed_at', { withTimezone: true }),
     /**
+     * Set when outbound communications and automated reminders are paused on
+     * this case (for example, during Sorry Business). Never decides or scores
+     * Aboriginality; only holds back letters, emails, and reminders until an
+     * authorised person resumes them.
+     */
+    communicationsPausedAt: timestamp('communications_paused_at', { withTimezone: true }),
+    communicationsPausedByUserId: refId('communications_paused_by_user_id').references(
+      () => users.id,
+      { onDelete: 'set null' },
+    ),
+    /** Fixed coded category (`sorry_business` | `family_request` | `administrative_hold`). */
+    communicationsPauseReason: text('communications_pause_reason'),
+    /**
      * Set when retention has anonymised this row. The sweep skips a non-null
      * value so a later run does not rewrite or re-audit the same matter.
      */

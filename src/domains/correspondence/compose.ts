@@ -245,6 +245,7 @@ export function emailFromIntake(intake: unknown): string | null {
 
 export type SendBlock =
   | 'not_draft'
+  | 'communications_paused'
   | 'decision_not_finalised'
   | 'certificate_not_issued'
   | 'certificate_not_revoked'
@@ -257,6 +258,8 @@ export interface SendFacts {
   readonly kind: CorrespondenceKind;
   readonly status: CorrespondenceStatus;
   readonly channel: CorrespondenceChannel;
+  /** True when outbound communications are paused on the case (e.g. Sorry Business). */
+  readonly communicationsPaused?: boolean | undefined;
   /** Decision lifecycle. Outcome letters require `finalised`. */
   readonly decisionStatus: string | null;
   /** Certificate lifecycle. Issuing requires `signed`; revocation requires `revoked`. */
@@ -275,6 +278,7 @@ export interface SendFacts {
  */
 export function sendBlock(facts: SendFacts): SendBlock | null {
   if (facts.status !== 'draft') return 'not_draft';
+  if (facts.communicationsPaused) return 'communications_paused';
   if (facts.kind === 'outcome') {
     if (!facts.hasRelatedRecord) return 'related_record_required';
     if (facts.decisionStatus !== 'finalised') return 'decision_not_finalised';

@@ -5,6 +5,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApplicationCaseWorkspace } from '@/components/applications/application-case-workspace';
 import { FamilyLinksPanel } from '@/components/applications/family-links-panel';
+import { CorrespondencePanel } from '@/components/correspondence/correspondence-panel';
 import { PrintButton } from '@/components/ui/print-button';
 
 vi.mock('next/navigation', () => ({
@@ -108,5 +109,80 @@ describe('case and meeting print support', () => {
       name: 'Show recorded name for Grandmother',
     });
     expect(revealButton.className).toContain('print:hidden');
+  });
+
+  it('shows the Sorry Business pause warning in workspace and print, and disables correspondence send buttons', () => {
+    render(
+      <>
+        <ApplicationCaseWorkspace
+          applicationId="app-1"
+          applicantName="Djalu Marika"
+          priority="normal"
+          status="in_review"
+          communicationsPausedAt="2026-11-01T00:00:00.000Z"
+          communicationsPauseReason="sorry_business"
+          assignedToCurrentUser={false}
+          availableActions={[]}
+          evidence={[]}
+          evidenceRequests={[]}
+          history={[]}
+          notes={[]}
+          permissions={{
+            updateIntake: true,
+            assign: false,
+            requestEvidence: false,
+            downloadEvidence: false,
+            addNote: false,
+            uploadEvidence: false,
+            classifyEvidence: false,
+            uploadOnBehalf: false,
+          }}
+        />
+        <CorrespondencePanel
+          applicationId="app-1"
+          allowedKinds={['general', 'evidence_request']}
+          canManageTemplates={false}
+          communicationsPaused
+          communicationsPauseReason="sorry_business"
+          letters={[
+            {
+              id: 'letter-1',
+              kind: 'general',
+              channel: 'email',
+              status: 'draft',
+              subject: 'Draft update',
+              body: null,
+              emailText: null,
+              sentAt: null,
+              createdAt: '2026-11-01T00:00:00.000Z',
+              recipientEmail: 'applicant@example.test',
+            },
+          ]}
+          templates={[]}
+          decisions={[]}
+          evidenceRequests={[
+            {
+              id: 'req-1',
+              description: 'Community statement',
+              status: 'open',
+              dueAt: '2026-12-01T00:00:00.000Z',
+            },
+          ]}
+          certificates={[]}
+        />
+      </>,
+    );
+
+    expect(screen.getByText('Communications paused — Sorry Business')).toBeTruthy();
+    const resumeButton = screen.getByRole('button', { name: 'Resume communications' });
+    expect(resumeButton.className).toContain('print:hidden');
+    expect(screen.getByText('Sending paused — Sorry Business')).toBeTruthy();
+    expect(
+      (screen.getByRole('button', { name: 'Send' }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(
+      (screen.getByRole('button', { name: 'Notify applicant' }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
   });
 });

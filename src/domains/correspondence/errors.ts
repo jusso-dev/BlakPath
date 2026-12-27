@@ -18,6 +18,8 @@ export type CorrespondenceErrorCode =
 
 const MESSAGES: Record<CorrespondenceErrorCode, string> = {
   not_draft: 'This letter has already been sent.',
+  communications_paused:
+    'Outbound communications are paused on this case (for example, during Sorry Business). Resume communications before sending.',
   decision_not_finalised:
     'An outcome letter cannot be sent until an authorised person has finalised the decision.',
   certificate_not_issued:

@@ -330,9 +330,13 @@ describe('certificate re-issue', () => {
 });
 
 describe('redeliverDelivery', () => {
+  const ENDPOINT_ID = '00000000-0000-4000-8000-000000000301';
+  const OTHER_ENDPOINT_ID = '00000000-0000-4000-8000-000000000399';
+  const DELIVERY_ID = '00000000-0000-4000-8000-000000000401';
+
   it('requires tenant:configure', async () => {
     const { redeliverDelivery } = await import('@/domains/webhooks');
-    await expect(redeliverDelivery('endpoint-1', 'delivery-1')).rejects.toMatchObject({
+    await expect(redeliverDelivery(ENDPOINT_ID, DELIVERY_ID)).rejects.toMatchObject({
       code: 'PERMISSION_DENIED',
     });
     expect(state.requeued).toEqual([]);
@@ -341,8 +345,8 @@ describe('redeliverDelivery', () => {
   it('refuses a delivery that is still pending (or not on this endpoint)', async () => {
     const { redeliverDelivery } = await import('@/domains/webhooks');
     state.permissions = new Set(['tenant:configure']);
-    state.results.push([{ id: 'endpoint-1' }], []);
-    await expect(redeliverDelivery('endpoint-1', 'delivery-1')).rejects.toMatchObject({
+    state.results.push([{ id: ENDPOINT_ID }], []);
+    await expect(redeliverDelivery(ENDPOINT_ID, DELIVERY_ID)).rejects.toMatchObject({
       code: 'POLICY_DENIED',
     });
     expect(state.audits).toEqual([]);
@@ -353,19 +357,21 @@ describe('redeliverDelivery', () => {
     const { redeliverDelivery } = await import('@/domains/webhooks');
     state.permissions = new Set(['tenant:configure']);
     state.results.push([]);
-    await expect(redeliverDelivery('endpoint-x', 'delivery-1')).rejects.toMatchObject({
-      code: 'POLICY_DENIED',
-    });
+    await expect(redeliverDelivery(OTHER_ENDPOINT_ID, DELIVERY_ID)).rejects.toMatchObject(
+      {
+        code: 'POLICY_DENIED',
+      },
+    );
   });
 
   it('resets, audits and re-queues a settled delivery', async () => {
     const { redeliverDelivery } = await import('@/domains/webhooks');
     state.permissions = new Set(['tenant:configure']);
     state.results.push(
-      [{ id: 'endpoint-1' }],
+      [{ id: ENDPOINT_ID }],
       [
         {
-          id: 'delivery-1',
+          id: DELIVERY_ID,
           status: 'pending',
           attempts: 0,
           event: 'certificate.revoked',
@@ -373,14 +379,14 @@ describe('redeliverDelivery', () => {
       ],
     );
 
-    const row = await redeliverDelivery('endpoint-1', 'delivery-1');
+    const row = await redeliverDelivery(ENDPOINT_ID, DELIVERY_ID);
 
     expect(row.status).toBe('pending');
     expect(state.audits).toEqual([
       expect.objectContaining({
         action: 'integration.redelivery_requested',
         resourceType: 'integration',
-        resourceId: 'endpoint-1',
+        resourceId: ENDPOINT_ID,
         result: 'success',
       }),
     ]);
@@ -388,7 +394,7 @@ describe('redeliverDelivery', () => {
     expect(state.auditTx).toEqual([state.tx]);
     expect(state.tx).not.toBeNull();
     expect(state.requeued).toEqual([
-      { organisationId: 'org-a', deliveryId: 'delivery-1', correlationId: 'corr-1' },
+      { organisationId: 'org-a', deliveryId: DELIVERY_ID, correlationId: 'corr-1' },
     ]);
   });
 });

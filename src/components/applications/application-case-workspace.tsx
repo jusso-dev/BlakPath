@@ -19,6 +19,12 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import {
+  COMMUNICATION_PAUSE_LABELS,
+  COMMUNICATION_PAUSE_REASONS,
+  communicationPauseLabel,
+  type CommunicationPauseReason,
+} from '@/domains/applications/communications-pause';
+import {
   inferUploadContentType,
   UPLOAD_ACCEPT,
   uploadProblem,
@@ -93,6 +99,8 @@ export interface ApplicationCaseWorkspaceProps {
   applicantName: string;
   priority: string;
   status: string;
+  communicationsPausedAt?: string | null | undefined;
+  communicationsPauseReason?: string | null | undefined;
   assignedToCurrentUser: boolean;
   /** Linked client record; omitted when the viewer cannot link clients. */
   clientId?: string | null;
@@ -217,6 +225,10 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
   const [classifications, setClassifications] = useState<Record<string, string>>({});
   const [clientId, setClientId] = useState(props.clientId ?? '');
   const [assigneeUserId, setAssigneeUserId] = useState('');
+  const [pauseReason, setPauseReason] =
+    useState<CommunicationPauseReason>('sorry_business');
+  const canPauseCommunications =
+    props.permissions.updateIntake || props.permissions.assign;
 
   function chooseFiles(files: FileList | null) {
     const chosen = Array.from(files ?? []);
@@ -439,6 +451,37 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
           </Alert>
         ) : null}
         {message ? <Alert tone="success">{message}</Alert> : null}
+
+        {props.communicationsPausedAt ? (
+          <Alert
+            tone="warning"
+            title={`Communications paused — ${communicationPauseLabel(props.communicationsPauseReason)}`}
+          >
+            <p>
+              Outbound letters, emails, and automated reminders are paused on this case
+              (since {displayDate(props.communicationsPausedAt)}). Staff can still record
+              internal notes and draft letters without contacting the applicant or family.
+            </p>
+            {canPauseCommunications ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="mt-3 print:hidden"
+                disabled={!hydrated || busy !== null}
+                onClick={() =>
+                  void mutate(
+                    'resume-comms',
+                    { operation: 'resume_communications' },
+                    'Outbound communications resumed for this case.',
+                  )
+                }
+              >
+                {busy === 'resume-comms' ? 'Resuming…' : 'Resume communications'}
+              </Button>
+            ) : null}
+          </Alert>
+        ) : null}
 
         <section
           aria-labelledby="case-overview-heading"
@@ -1081,6 +1124,52 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
               {busy === 'transition' ? 'Recording…' : 'Record next step'}
             </Button>
           </form>
+        ) : null}
+
+        {!props.communicationsPausedAt && canPauseCommunications ? (
+          <section className="print:hidden">
+            <h2 className="text-sm font-semibold">Cultural safety — pause contact</h2>
+            <p className="text-muted-foreground mt-1 text-xs">
+              Pause outbound letters, emails, and automated reminders (for example, during
+              Sorry Business). Internal work can continue.
+            </p>
+            <form
+              className="mt-3 grid gap-2"
+              aria-label="Pause outbound communications"
+              onSubmit={async (event) => {
+                event.preventDefault();
+                await mutate(
+                  'pause-comms',
+                  { operation: 'pause_communications', reason: pauseReason },
+                  'Outbound communications paused for this case.',
+                );
+              }}
+            >
+              <Label htmlFor="case-pause-reason">Reason for pause</Label>
+              <select
+                id="case-pause-reason"
+                value={pauseReason}
+                disabled={!hydrated || busy !== null}
+                onChange={(event) =>
+                  setPauseReason(event.target.value as CommunicationPauseReason)
+                }
+                className="border-input bg-surface h-10 rounded-md border px-3 text-sm"
+              >
+                {COMMUNICATION_PAUSE_REASONS.map((reason) => (
+                  <option key={reason} value={reason}>
+                    {COMMUNICATION_PAUSE_LABELS[reason]}
+                  </option>
+                ))}
+              </select>
+              <Button
+                type="submit"
+                variant="outline"
+                disabled={!hydrated || busy !== null}
+              >
+                {busy === 'pause-comms' ? 'Pausing…' : 'Pause communications'}
+              </Button>
+            </form>
+          </section>
         ) : null}
 
         <section>

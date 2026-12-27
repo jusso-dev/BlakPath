@@ -8,6 +8,7 @@ import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { communicationPauseLabel } from '@/domains/applications/communications-pause';
 import { withStepUp } from '@/lib/auth/step-up-flow';
 import { useHydrated } from '@/lib/hooks/use-hydrated';
 
@@ -70,6 +71,8 @@ export function CorrespondencePanel({
   applicationId,
   allowedKinds,
   canManageTemplates,
+  communicationsPaused = false,
+  communicationsPauseReason = null,
   letters,
   templates,
   decisions,
@@ -79,6 +82,8 @@ export function CorrespondencePanel({
   applicationId: string;
   allowedKinds: string[];
   canManageTemplates: boolean;
+  communicationsPaused?: boolean | undefined;
+  communicationsPauseReason?: string | null | undefined;
   letters: CorrespondenceLetter[];
   templates: CorrespondenceTemplateOption[];
   decisions: CorrespondenceDecisionOption[];
@@ -221,6 +226,16 @@ export function CorrespondencePanel({
         ) : null}
       </div>
 
+      {communicationsPaused ? (
+        <Alert
+          tone="warning"
+          title={`Sending paused — ${communicationPauseLabel(communicationsPauseReason)}`}
+        >
+          Outbound letters and emails cannot be sent while communications are paused on
+          this case. You can still prepare drafts to send after communications resume.
+        </Alert>
+      ) : null}
+
       {error ? (
         <Alert tone="destructive" role="alert">
           {error}
@@ -341,7 +356,7 @@ export function CorrespondencePanel({
           <div className="mt-4">
             <Button
               type="button"
-              disabled={locked}
+              disabled={locked || communicationsPaused}
               onClick={() => void send(preview.draftId)}
             >
               {busy === `send:${preview.draftId}` ? 'Sending…' : 'Send'}
@@ -376,7 +391,12 @@ export function CorrespondencePanel({
                     type="button"
                     variant="outline"
                     size="sm"
-                    disabled={locked || !request.dueAt || request.status !== 'open'}
+                    disabled={
+                      locked ||
+                      communicationsPaused ||
+                      !request.dueAt ||
+                      request.status !== 'open'
+                    }
                     onClick={() => notify(request.id, channel)}
                   >
                     {busy === `notify:${request.id}` ? 'Sending…' : 'Notify applicant'}
@@ -416,7 +436,7 @@ export function CorrespondencePanel({
                     <Button
                       type="button"
                       size="sm"
-                      disabled={locked}
+                      disabled={locked || communicationsPaused}
                       onClick={() => send(letter.id)}
                     >
                       {busy === `send:${letter.id}` ? 'Sending…' : 'Send'}

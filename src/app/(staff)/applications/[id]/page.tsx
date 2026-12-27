@@ -184,6 +184,9 @@ export default async function ApplicationDetailPage({
           applicantName: application.applicantName,
           priority: application.priority,
           status: application.status,
+          communicationsPausedAt:
+            application.communicationsPausedAt?.toISOString() ?? null,
+          communicationsPauseReason: application.communicationsPauseReason ?? null,
           assignedToCurrentUser: application.currentAssigneeUserId === ctx.userId,
           clientId: application.clientId,
           clients: clients.map((client) => ({
@@ -329,6 +332,8 @@ export default async function ApplicationDetailPage({
         correspondence: {
           allowedKinds: [...allowedKinds],
           canManageTemplates,
+          communicationsPaused: application.communicationsPausedAt != null,
+          communicationsPauseReason: application.communicationsPauseReason ?? null,
           letters: letters.map((letter) => ({
             id: letter.id,
             kind: letter.kind,
