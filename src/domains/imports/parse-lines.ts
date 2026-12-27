@@ -14,6 +14,9 @@
 const PRIORITIES = ['low', 'normal', 'high'] as const;
 type Priority = (typeof PRIORITIES)[number];
 
+/** Match `externalReferenceSchema` — reject ASCII control characters (tabs, newlines, NUL). */
+const EXTERNAL_REF_CONTROL_CHARS = /[\u0000-\u001F\u007F]/;
+
 export const IMPORT_BATCH_SIZE = 100;
 export const MAX_IMPORT_CSV_ROWS = 5_000;
 
@@ -114,6 +117,103 @@ function detectHeaderMapping(cells: string[]): Record<ColumnRole, number> | null
   };
 }
 
+/**
+ * Split RFC 4180 CSV text into logical records while keeping line breaks that
+ * occur inside quoted fields intact, and preserving the 1-based physical line
+ * number where each record begins. Comment lines starting with `#` outside
+ * quotes are skipped cleanly without entering quote mode.
+ */
+function splitCsvRecords(text: string): Array<{ line: number; text: string }> {
+  const records: Array<{ line: number; text: string }> = [];
+  let current = '';
+  let recordStartLine = 1;
+  let physicalLine = 1;
+  let inQuotes = false;
+  let i = 0;
+
+  while (i < text.length) {
+    // At the start of a new logical record, skip blank or `#`-comment physical lines.
+    if (!inQuotes && current.length === 0) {
+      let lineEnd = i;
+      while (lineEnd < text.length && text[lineEnd] !== '\n' && text[lineEnd] !== '\r') {
+        lineEnd += 1;
+      }
+      const lineTrimmed = text.slice(i, lineEnd).trim();
+      if (lineTrimmed.length === 0 || lineTrimmed.startsWith('#')) {
+        i = lineEnd;
+        if (text[i] === '\r' && text[i + 1] === '\n') i += 2;
+        else if (text[i] === '\r' || text[i] === '\n') i += 1;
+        physicalLine += 1;
+        recordStartLine = physicalLine;
+        continue;
+      }
+      recordStartLine = physicalLine;
+    }
+
+    const ch = text[i]!;
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          current += '""';
+          i += 2;
+          continue;
+        }
+        inQuotes = false;
+        current += ch;
+        i += 1;
+        continue;
+      }
+      if (ch === '\r' && text[i + 1] === '\n') {
+        current += '\n';
+        physicalLine += 1;
+        i += 2;
+        continue;
+      }
+      if (ch === '\r' || ch === '\n') {
+        current += '\n';
+        physicalLine += 1;
+        i += 1;
+        continue;
+      }
+      current += ch;
+      i += 1;
+      continue;
+    }
+
+    if (ch === '\r' && text[i + 1] === '\n') {
+      records.push({ line: recordStartLine, text: current });
+      current = '';
+      physicalLine += 1;
+      recordStartLine = physicalLine;
+      i += 2;
+      continue;
+    }
+    if (ch === '\r' || ch === '\n') {
+      records.push({ line: recordStartLine, text: current });
+      current = '';
+      physicalLine += 1;
+      recordStartLine = physicalLine;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      // Only enter quoted-field mode at the beginning of a cell (matching parseCsvLine).
+      const lastComma = current.lastIndexOf(',');
+      const cellPrefix = lastComma === -1 ? current : current.slice(lastComma + 1);
+      if (cellPrefix.trim().length === 0) {
+        inQuotes = true;
+      }
+    }
+    current += ch;
+    i += 1;
+  }
+
+  if (current.length > 0) {
+    records.push({ line: recordStartLine, text: current });
+  }
+  return records;
+}
+
 export function parseApplicationImportLines(
   rawText: string,
   options?: ParseApplicationImportOptions,
@@ -125,7 +225,7 @@ export function parseApplicationImportLines(
   const text = rawText.startsWith('\uFEFF') ? rawText.slice(1) : rawText;
   const rows: ImportLineRow[] = [];
   const errors: ImportLineError[] = [];
-  const lines = text.split(/\r?\n/);
+  const records = splitCsvRecords(text);
   let headerChecked = false;
   let columns: Record<ColumnRole, number> = {
     name: 0,
@@ -133,11 +233,9 @@ export function parseApplicationImportLines(
     externalReference: 2,
   };
 
-  for (let index = 0; index < lines.length; index += 1) {
-    const lineNumber = index + 1;
-    const rawLine = lines[index] ?? '';
-    const trimmed = rawLine.trim();
-    if (trimmed.length === 0 || trimmed.startsWith('#')) continue;
+  for (const record of records) {
+    const lineNumber = record.line;
+    const rawLine = record.text;
 
     const { cells, unclosedQuote } = parseCsvLine(rawLine);
     if (unclosedQuote) {
@@ -195,6 +293,14 @@ export function parseApplicationImportLines(
       errors.push({
         line: lineNumber,
         message: 'External reference must be 120 characters or fewer.',
+      });
+      continue;
+    }
+
+    if (EXTERNAL_REF_CONTROL_CHARS.test(externalReference)) {
+      errors.push({
+        line: lineNumber,
+        message: 'External reference cannot contain control characters.',
       });
       continue;
     }

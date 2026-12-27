@@ -841,6 +841,12 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
                                 ...current,
                                 [item.id]: '',
                               }));
+                              setDeceasedFlags((current) => {
+                                if (!(item.id in current)) return current;
+                                const next = { ...current };
+                                delete next[item.id];
+                                return next;
+                              });
                               setMessage(
                                 classification
                                   ? `Classification recorded for ${item.fileName}.`

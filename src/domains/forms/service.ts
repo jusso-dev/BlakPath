@@ -536,6 +536,21 @@ export function hashConsentWording(wording: {
     .digest('hex');
 }
 
+/**
+ * Raised when the respondent acknowledged an older collection-notice version
+ * or digest than the organisation currently publishes.
+ */
+export class FormNoticeStaleError extends Error {
+  readonly code = 'STALE_PRIVACY_NOTICE' as const;
+
+  constructor() {
+    super(
+      'The collection notice was updated while you were completing this form. Review and acknowledge the updated notice before submitting.',
+    );
+    this.name = 'FormNoticeStaleError';
+  }
+}
+
 export interface PublicForm {
   formId: string;
   title: string;
@@ -801,15 +816,17 @@ export async function submitPublicResponse(
     const expectedSha256 = hashConsentWording(consent);
     const expectedVersion = consent.version ?? null;
     const ackParsed = noticeAcknowledgementSchema.safeParse(rawNoticeAcknowledgement);
-    if (
-      !ackParsed.success ||
-      ackParsed.data.sha256 !== expectedSha256 ||
-      (ackParsed.data.version ?? null) !== expectedVersion
-    ) {
+    if (!ackParsed.success) {
       throw new AuthorizationError(
         'POLICY_DENIED',
         'Acknowledge the current collection notice before submitting.',
       );
+    }
+    if (
+      ackParsed.data.sha256 !== expectedSha256 ||
+      (ackParsed.data.version ?? null) !== expectedVersion
+    ) {
+      throw new FormNoticeStaleError();
     }
     noticeAcknowledgedAt = new Date();
     noticeVersion = expectedVersion;

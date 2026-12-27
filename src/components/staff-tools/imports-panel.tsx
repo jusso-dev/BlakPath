@@ -74,16 +74,21 @@ export function ImportsPanel() {
 
         const totalBatches = Math.ceil(parsed.rows.length / IMPORT_BATCH_SIZE);
         setBusy(true);
+        let total = 0;
+        let created = 0;
+        let skipped = 0;
+        let sawSkipped = false;
+        let completedRows = 0;
+        let currentBatch = 0;
+        let currentOffset = 0;
+        const failures: ImportResponse['failures'] = [];
         try {
-          let total = 0;
-          let created = 0;
-          let skipped = 0;
-          let sawSkipped = false;
           const seenDryRunRefs = new Set<string>();
-          const failures: ImportResponse['failures'] = [];
 
           for (let batch = 0; batch < totalBatches; batch += 1) {
+            currentBatch = batch;
             const offset = batch * IMPORT_BATCH_SIZE;
+            currentOffset = offset;
             const rawChunk = parsed.rows.slice(offset, offset + IMPORT_BATCH_SIZE);
             const chunk = dryRun
               ? rawChunk.filter((row) => {
@@ -98,7 +103,10 @@ export function ImportsPanel() {
                   return true;
                 })
               : rawChunk;
-            if (chunk.length === 0) continue;
+            if (chunk.length === 0) {
+              completedRows = offset + rawChunk.length;
+              continue;
+            }
             if (totalBatches > 1) {
               setProgress(
                 `${dryRun ? 'Checking' : 'Importing'} batch ${batch + 1} of ${totalBatches}…`,
@@ -121,6 +129,7 @@ export function ImportsPanel() {
             for (const failure of response.failures) {
               failures.push({ index: offset + failure.index, error: failure.error });
             }
+            completedRows = offset + rawChunk.length;
           }
 
           setResult({
@@ -131,7 +140,26 @@ export function ImportsPanel() {
             failures,
           });
         } catch (caught) {
-          setError(caught instanceof Error ? caught.message : 'That could not be saved.');
+          const baseMessage =
+            caught instanceof Error ? caught.message : 'That could not be saved.';
+          if (completedRows > 0) {
+            const batchEnd = Math.min(
+              currentOffset + IMPORT_BATCH_SIZE,
+              parsed.rows.length,
+            );
+            setResult({
+              dryRun,
+              total,
+              created,
+              ...(sawSkipped ? { skipped } : {}),
+              failures,
+            });
+            setError(
+              `Stopped at batch ${currentBatch + 1} of ${totalBatches} (rows ${currentOffset + 1}–${batchEnd}): ${baseMessage} Rows 1–${completedRows} were already processed — remove completed rows or include external references before retrying.`,
+            );
+          } else {
+            setError(baseMessage);
+          }
         } finally {
           setBusy(false);
           setProgress(null);

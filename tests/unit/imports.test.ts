@@ -6,8 +6,17 @@ const apps = vi.hoisted(() => ({
 }));
 const audit = vi.hoisted(() => ({ recordAudit: vi.fn(async () => undefined) }));
 
+class MockExternalReferenceConflictError extends Error {
+  readonly code = 'EXTERNAL_REFERENCE_CONFLICT' as const;
+  constructor(cause?: unknown) {
+    super('An application with this external reference already exists.', { cause });
+    this.name = 'ExternalReferenceConflictError';
+  }
+}
+
 vi.mock('@/domains/applications/service', () => ({
   createApplication: apps.createApplication,
+  ExternalReferenceConflictError: MockExternalReferenceConflictError,
 }));
 
 vi.mock('@/domains/audit/service', () => ({
@@ -174,5 +183,47 @@ describe('application import', () => {
       failures: [],
     });
     expect(apps.createApplication).toHaveBeenCalledTimes(2);
+  });
+
+  it('skips only applications_org_external_ref_unique collisions and keeps unrelated 23505 failures', async () => {
+    apps.createApplication
+      .mockRejectedValueOnce(new MockExternalReferenceConflictError())
+      .mockRejectedValueOnce(
+        Object.assign(new Error('duplicate key'), {
+          code: '23505',
+          constraint_name: 'applications_org_external_ref_unique',
+        }),
+      )
+      .mockRejectedValueOnce(
+        Object.assign(new Error('duplicate generated ref'), {
+          code: '23505',
+          constraint_name: 'applications_org_reference_bidx_unique',
+        }),
+      )
+      .mockRejectedValueOnce(
+        Object.assign(new Error('unnamed unique'), { code: '23505' }),
+      );
+
+    const result = await runWithTenantContext(tenantContext(['application:create']), () =>
+      runApplicationImport({
+        rows: [
+          { applicantName: 'Conflict Error', externalReference: 'EXT-1' },
+          { applicantName: 'Postgres Constraint Name', externalReference: 'EXT-2' },
+          { applicantName: 'Generated Ref Collision', externalReference: 'EXT-3' },
+          { applicantName: 'Unnamed Unique Collision', externalReference: 'EXT-4' },
+        ],
+      }),
+    );
+
+    expect(result).toEqual({
+      dryRun: false,
+      total: 4,
+      created: 0,
+      skipped: 2,
+      failures: [
+        { index: 2, error: 'Could not import this row.' },
+        { index: 3, error: 'Could not import this row.' },
+      ],
+    });
   });
 });

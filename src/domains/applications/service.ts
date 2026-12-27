@@ -1,5 +1,6 @@
 import {
   and,
+  asc,
   desc,
   eq,
   exists,
@@ -160,6 +161,37 @@ export interface BulkAssignResult {
     readonly id: string;
     readonly reason: 'unavailable';
   }>;
+}
+
+/** Raised when a tenant-scoped `externalReference` already exists on a live case. */
+export class ExternalReferenceConflictError extends Error {
+  readonly code = 'EXTERNAL_REFERENCE_CONFLICT' as const;
+
+  constructor(cause?: unknown) {
+    super('An application with this external reference already exists.', { cause });
+    this.name = 'ExternalReferenceConflictError';
+  }
+}
+
+function isExternalRefUniqueConstraintError(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current && typeof current === 'object'; depth += 1) {
+    const record = current as {
+      code?: unknown;
+      constraint?: unknown;
+      constraint_name?: unknown;
+      cause?: unknown;
+    };
+    const constraint = record.constraint_name ?? record.constraint;
+    if (
+      record.code === '23505' &&
+      constraint === 'applications_org_external_ref_unique'
+    ) {
+      return true;
+    }
+    current = record.cause;
+  }
+  return false;
 }
 
 /** Roles that do not hold a case. Kept out of the assignee filter. */
@@ -478,54 +510,62 @@ export async function createApplication(
     throw new Error('Applicant fields were not sealed');
   }
 
-  const stored = await scope.db.transaction(async (tx) => {
-    const inserted = await tx
-      .insert(applications)
-      .values(
+  let stored: ApplicationRow;
+  try {
+    stored = await scope.db.transaction(async (tx) => {
+      const inserted = await tx
+        .insert(applications)
+        .values(
+          scope.insertValues({
+            id,
+            reference,
+            externalReference: applicantOnly ? null : (input.externalReference ?? null),
+            applicantName,
+            applicantUserId: applicantOnly ? ctx.userId : (input.applicantUserId ?? null),
+            clientId,
+            priority: applicantOnly ? 'normal' : input.priority,
+            intake: sealed.intake ?? null,
+            referenceBidx,
+            applicantNameBidx,
+            applicantNameTokenBidx,
+            createdByUserId: ctx.userId,
+            status: 'draft',
+          }),
+        )
+        .returning();
+      const created = expectRow(inserted[0], 'application');
+
+      await tx.insert(applicationStatusHistory).values(
         scope.insertValues({
-          id,
-          reference,
-          externalReference: applicantOnly ? null : (input.externalReference ?? null),
-          applicantName,
-          applicantUserId: applicantOnly ? ctx.userId : (input.applicantUserId ?? null),
-          clientId,
-          priority: applicantOnly ? 'normal' : input.priority,
-          intake: sealed.intake ?? null,
-          referenceBidx,
-          applicantNameBidx,
-          applicantNameTokenBidx,
-          createdByUserId: ctx.userId,
-          status: 'draft',
+          applicationId: id,
+          fromStatus: null,
+          toStatus: 'draft',
+          action: 'create',
+          actorUserId: ctx.userId,
         }),
-      )
-      .returning();
-    const created = expectRow(inserted[0], 'application');
+      );
 
-    await tx.insert(applicationStatusHistory).values(
-      scope.insertValues({
-        applicationId: id,
-        fromStatus: null,
-        toStatus: 'draft',
-        action: 'create',
-        actorUserId: ctx.userId,
-      }),
-    );
-
-    await recordAudit(
-      {
-        action: 'application.created',
-        resourceType: 'application',
-        resourceId: id,
-        result: 'success',
-        after: {
-          data: { reference, status: 'draft', priority: created.priority, clientId },
-          allow: ['reference', 'status', 'priority', 'clientId'],
+      await recordAudit(
+        {
+          action: 'application.created',
+          resourceType: 'application',
+          resourceId: id,
+          result: 'success',
+          after: {
+            data: { reference, status: 'draft', priority: created.priority, clientId },
+            allow: ['reference', 'status', 'priority', 'clientId'],
+          },
         },
-      },
-      tx,
-    );
-    return created;
-  });
+        tx,
+      );
+      return created;
+    });
+  } catch (error) {
+    if (isExternalRefUniqueConstraintError(error)) {
+      throw new ExternalReferenceConflictError(error);
+    }
+    throw error;
+  }
   const [row] = await openApplicationRows(scope.organisationId, [stored]);
   return expectRow(row, 'application');
 }
@@ -625,12 +665,23 @@ export async function assignApplication(
   await assertActiveAssignee(input.assigneeUserId);
 
   const scope = currentScope();
-  const priorAssignees = await activeAssigneeIds(id);
-  const isReassignment = priorAssignees.length > 0;
 
   const assignment = await scope.db.transaction(async (tx) => {
+    // Serialize concurrent assignments on the application row so READ COMMITTED
+    // callers cannot leave two active assignment rows for the same case.
+    const locked = await tx
+      .select({ id: applications.id })
+      .from(applications)
+      .where(
+        liveApplication(
+          scope.where(applications.organisationId, eq(applications.id, id)),
+        ),
+      )
+      .for('update');
+    if (locked.length === 0) throw new AuthorizationError('POLICY_DENIED');
+
     // Release any current active assignments — history is preserved, not edited.
-    await tx
+    const released = await tx
       .update(applicationAssignments)
       .set({ status: 'released', releasedAt: new Date() })
       .where(
@@ -639,7 +690,9 @@ export async function assignApplication(
           eq(applicationAssignments.applicationId, id),
           eq(applicationAssignments.status, 'active'),
         ),
-      );
+      )
+      .returning({ id: applicationAssignments.id });
+    const isReassignment = released.length > 0;
 
     const insertedAssignment = await tx
       .insert(applicationAssignments)
@@ -712,43 +765,36 @@ export async function bulkAssignApplications(
 
   const uniqueIds = [...new Set(input.applicationIds)];
   const scope = currentScope();
-  const ownedRows = await scope.db
-    .select({ id: applications.id, organisationId: applications.organisationId })
-    .from(applications)
-    .where(
-      liveApplication(
-        scope.where(applications.organisationId, inArray(applications.id, uniqueIds)),
-      ),
-    );
-  const foundSet = new Set<string>();
-  for (const row of ownedRows) {
-    const owned = scope.assertOwned(row);
-    if (owned) foundSet.add(owned.id);
-  }
 
-  const foundIds = uniqueIds.filter((id) => foundSet.has(id));
-  const skipped = uniqueIds
-    .filter((id) => !foundSet.has(id))
-    .map((id) => ({ id, reason: 'unavailable' as const }));
+  const { foundIds, skipped } = await scope.db.transaction(async (tx) => {
+    // Lock target applications in deterministic id order to serialize
+    // concurrent assignments without deadlocking overlapping batches.
+    const lockedRows = await tx
+      .select({ id: applications.id, organisationId: applications.organisationId })
+      .from(applications)
+      .where(
+        liveApplication(
+          scope.where(applications.organisationId, inArray(applications.id, uniqueIds)),
+        ),
+      )
+      .orderBy(asc(applications.id))
+      .for('update');
+    const foundSet = new Set<string>();
+    for (const row of lockedRows) {
+      const owned = scope.assertOwned(row);
+      if (owned) foundSet.add(owned.id);
+    }
 
-  if (foundIds.length === 0) {
-    return { succeeded: [], skipped };
-  }
+    const foundIds = uniqueIds.filter((id) => foundSet.has(id));
+    const skipped = uniqueIds
+      .filter((id) => !foundSet.has(id))
+      .map((id) => ({ id, reason: 'unavailable' as const }));
 
-  const priorRows = await scope.db
-    .select({ applicationId: applicationAssignments.applicationId })
-    .from(applicationAssignments)
-    .where(
-      scope.where(
-        applicationAssignments.organisationId,
-        inArray(applicationAssignments.applicationId, foundIds),
-        eq(applicationAssignments.status, 'active'),
-      ),
-    );
-  const priorSet = new Set(priorRows.map((row) => row.applicationId));
+    if (foundIds.length === 0) {
+      return { foundIds, skipped };
+    }
 
-  await scope.db.transaction(async (tx) => {
-    await tx
+    const released = await tx
       .update(applicationAssignments)
       .set({ status: 'released', releasedAt: new Date() })
       .where(
@@ -757,7 +803,9 @@ export async function bulkAssignApplications(
           inArray(applicationAssignments.applicationId, foundIds),
           eq(applicationAssignments.status, 'active'),
         ),
-      );
+      )
+      .returning({ applicationId: applicationAssignments.applicationId });
+    const priorSet = new Set(released.map((row) => row.applicationId));
 
     const insertedAssignments = await tx
       .insert(applicationAssignments)
@@ -803,6 +851,8 @@ export async function bulkAssignApplications(
         tx,
       );
     }
+
+    return { foundIds, skipped };
   });
 
   for (const applicationId of foundIds) {

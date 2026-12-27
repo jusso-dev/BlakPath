@@ -11,8 +11,8 @@ import { Field, type FieldRenderProps } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
+import { CONCURRENCY_CONFLICT_MESSAGE } from '@/lib/concurrency/error';
 import { useHydrated } from '@/lib/hooks/use-hydrated';
-import { readConflictMessage } from '@/lib/http/conflict-message';
 import { cn } from '@/lib/utils';
 
 /**
@@ -204,6 +204,7 @@ export function PublicFormRenderer({ token, form }: { token: string; form: Publi
   const [invalidKeys, setInvalidKeys] = useState<ReadonlySet<string>>(new Set());
   const [noticeAcknowledged, setNoticeAcknowledged] = useState(false);
   const [noticeInvalid, setNoticeInvalid] = useState(false);
+  const [noticeStale, setNoticeStale] = useState(false);
   const [draftExpiresAt, setDraftExpiresAt] = useState<string | null>(
     () => form.draft?.expiresAt ?? null,
   );
@@ -353,9 +354,20 @@ export function PublicFormRenderer({ token, form }: { token: string; form: Publi
         return;
       }
 
-      const conflict = await readConflictMessage(res);
-      if (conflict) {
-        setSubmit({ status: 'error', message: conflict });
+      if (res.status === 409) {
+        const data = (await res.json().catch(() => null)) as {
+          error?: unknown;
+          code?: unknown;
+        } | null;
+        if (data?.code === 'STALE_PRIVACY_NOTICE') {
+          setNoticeAcknowledged(false);
+          setNoticeStale(true);
+        }
+        const message =
+          typeof data?.error === 'string' && data.error.trim().length > 0
+            ? data.error
+            : CONCURRENCY_CONFLICT_MESSAGE;
+        setSubmit({ status: 'error', message });
         requestAnimationFrame(() => errorRef.current?.focus());
         return;
       }
@@ -496,14 +508,35 @@ export function PublicFormRenderer({ token, form }: { token: string; form: Publi
           ) : null}
 
           {submit.status === 'error' ? (
-            <p
-              ref={errorRef}
-              role="alert"
-              tabIndex={-1}
-              className="text-destructive text-sm font-medium focus:outline-none"
-            >
-              {submit.message}
-            </p>
+            <div className="flex flex-col gap-2">
+              <p
+                ref={errorRef}
+                role="alert"
+                tabIndex={-1}
+                className="text-destructive text-sm font-medium focus:outline-none"
+              >
+                {submit.message}
+              </p>
+              {noticeStale ? (
+                <div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={!hydrated || isSubmitting || uploadBusy}
+                    onClick={() => {
+                      void (async () => {
+                        dirty.current = true;
+                        await persistDraft();
+                        window.location.reload();
+                      })();
+                    }}
+                  >
+                    Save draft and reload updated notice
+                  </Button>
+                </div>
+              ) : null}
+            </div>
           ) : null}
 
           {draftError ? (

@@ -20,6 +20,7 @@ export {
 } from './schemas';
 
 export {
+  FormNoticeStaleError,
   FormResponseLinkError,
   FormTokenError,
   attachResponseToCase,

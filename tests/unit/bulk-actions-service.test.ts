@@ -139,11 +139,10 @@ describe('bulkAssignApplications', () => {
 
   it('assigns owned applications, audits each in transaction, notifies, and skips unavailable ids', async () => {
     // 1. assertActiveAssignee -> active member
-    // 2. owned applications lookup -> APP_1 & APP_2 found (APP_MISSING omitted)
-    // 3. prior active assignments -> APP_2 was already assigned (reassignment)
-    // 4. release active assignments (update) -> []
-    // 5. insert new assignments -> 2 rows
-    // 6. update applications.currentAssigneeUserId -> []
+    // 2. tx: lock owned applications FOR UPDATE -> APP_1 & APP_2 found (APP_MISSING omitted)
+    // 3. tx: release prior active assignments RETURNING -> APP_2 was already assigned (reassignment)
+    // 4. tx: insert new assignments -> 2 rows
+    // 5. tx: update applications.currentAssigneeUserId -> []
     script.results.push(
       [{ id: 'mem-1' }],
       [
@@ -151,7 +150,6 @@ describe('bulkAssignApplications', () => {
         { id: APP_2, organisationId: ORG_ID },
       ],
       [{ applicationId: APP_2 }],
-      [],
       [
         { id: 'asgn-1', applicationId: APP_1, assigneeUserId: ASSIGNEE_ID },
         { id: 'asgn-2', applicationId: APP_2, assigneeUserId: ASSIGNEE_ID },

@@ -1,7 +1,10 @@
 import { inArray, isNull } from 'drizzle-orm';
 import { z, ZodError } from 'zod';
 import { applications } from '@/db/schema';
-import { createApplication } from '@/domains/applications/service';
+import {
+  ExternalReferenceConflictError,
+  createApplication,
+} from '@/domains/applications/service';
 import { createApplicationSchema } from '@/domains/applications/schemas';
 import { recordAudit } from '@/domains/audit/service';
 import { requireTenantContext } from '@/lib/tenancy/context';
@@ -44,14 +47,21 @@ function clientSafeRowError(error: unknown): string {
 }
 
 function isExternalRefUniqueViolation(error: unknown): boolean {
+  if (error instanceof ExternalReferenceConflictError) return true;
   let current: unknown = error;
   for (let depth = 0; depth < 4 && current && typeof current === 'object'; depth += 1) {
-    const record = current as { code?: unknown; constraint?: unknown; cause?: unknown };
-    if (record.code === '23505') {
-      return (
-        record.constraint === undefined ||
-        record.constraint === 'applications_org_external_ref_unique'
-      );
+    const record = current as {
+      code?: unknown;
+      constraint?: unknown;
+      constraint_name?: unknown;
+      cause?: unknown;
+    };
+    const constraint = record.constraint_name ?? record.constraint;
+    if (
+      record.code === '23505' &&
+      constraint === 'applications_org_external_ref_unique'
+    ) {
+      return true;
     }
     current = record.cause;
   }

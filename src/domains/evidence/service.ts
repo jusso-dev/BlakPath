@@ -552,6 +552,14 @@ export async function classifyEvidence(
 
   const input = classifyEvidenceSchema.parse(rawInput);
   const scope = currentScope();
+  const preflight = await loadEvidence(evidenceId);
+  if (!preflight) throw new AuthorizationError('POLICY_DENIED');
+  if (preflight.applicationId) {
+    // Enforce parent-application readability before allowing classification or
+    // cultural-safety flag changes or returning evidence metadata.
+    await getApplication(preflight.applicationId);
+  }
+
   return scope.db.transaction(async (tx) => {
     const lockedRows = await tx
       .select()
@@ -566,6 +574,9 @@ export async function classifyEvidence(
       .for('update');
     const existing = scope.assertOwned(lockedRows[0]);
     if (!existing) throw new AuthorizationError('POLICY_DENIED');
+    if (existing.applicationId && existing.applicationId !== preflight.applicationId) {
+      await getApplication(existing.applicationId);
+    }
 
     const patch: EvidencePatch = {};
     if (input.classification !== undefined) {

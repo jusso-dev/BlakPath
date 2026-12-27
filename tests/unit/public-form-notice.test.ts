@@ -59,10 +59,12 @@ vi.mock('@/lib/encryption/tenant-fields', () => ({
 }));
 
 import {
+  FormNoticeStaleError,
   getPublicForm,
   hashConsentWording,
   submitPublicResponse,
 } from '@/domains/forms/service';
+import { errorResponse } from '@/lib/http/error-response';
 
 const INVITATION = {
   id: '00000000-0000-4000-8000-000000000701',
@@ -133,7 +135,7 @@ describe('public form APP 5 collection notice acknowledgement (#40)', () => {
     ).rejects.toBeInstanceOf(AuthorizationError);
     expect(script.writes).toEqual([]);
 
-    // Stale/mismatched SHA-256 hash
+    // Stale/mismatched SHA-256 hash raises distinct FormNoticeStaleError (HTTP 409)
     script.reset();
     script.results.push([INVITATION], [FORM], [{ status: 'active' }]);
     await expect(
@@ -142,8 +144,14 @@ describe('public form APP 5 collection notice acknowledgement (#40)', () => {
         version: CONSENT.version,
         sha256: '0'.repeat(64),
       }),
-    ).rejects.toBeInstanceOf(AuthorizationError);
+    ).rejects.toBeInstanceOf(FormNoticeStaleError);
     expect(script.writes).toEqual([]);
+
+    const staleResponse = errorResponse(new FormNoticeStaleError());
+    expect(staleResponse.status).toBe(409);
+    await expect(staleResponse.json()).resolves.toMatchObject({
+      code: 'STALE_PRIVACY_NOTICE',
+    });
   });
 
   it('records notice version, SHA-256 hash, and timestamp on formResponses and audit when acknowledged', async () => {

@@ -97,4 +97,32 @@ describe('parseApplicationImportLines', () => {
     const unclosed = parseApplicationImportLines('"Marika, Djalu, high');
     expect(unclosed.errors[0]?.message).toMatch(/closing quote/);
   });
+
+  it('supports RFC 4180 quoted line breaks, comments with quotes, and rejects control chars in externalReference', () => {
+    const csv = [
+      '# O\'Brien\'s "draft" comment line',
+      '"Ada\r\nJones",normal,LEGACY-001',
+      'Bea Smith,normal,LEGACY\t002',
+      'Cara Lee,urgent,LEGACY-003',
+    ].join('\r\n');
+
+    const parsed = parseApplicationImportLines(csv);
+    expect(parsed.rows).toEqual([
+      {
+        applicantName: 'Ada\nJones',
+        priority: 'normal',
+        externalReference: 'LEGACY-001',
+      },
+    ]);
+    expect(parsed.errors).toEqual([
+      {
+        line: 4,
+        message: 'External reference cannot contain control characters.',
+      },
+      {
+        line: 5,
+        message: 'Priority must be low, normal or high.',
+      },
+    ]);
+  });
 });

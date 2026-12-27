@@ -62,6 +62,7 @@ export {
 } from './policies';
 
 export {
+  ExternalReferenceConflictError,
   addNote,
   applyApplicationTransition,
   assignApplication,

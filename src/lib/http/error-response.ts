@@ -84,6 +84,11 @@ const BY_NAME: Record<string, { status: number; code: string; error: string }> =
     code: 'INVALID_TRANSITION',
     error: 'Invalid transition',
   },
+  ExternalReferenceConflictError: {
+    status: 409,
+    code: 'EXTERNAL_REFERENCE_CONFLICT',
+    error: 'An application with this external reference already exists.',
+  },
   // A legal hold named a record that is not in this organisation.
   RetentionTargetError: {
     status: 404,
@@ -126,6 +131,12 @@ const BY_NAME: Record<string, { status: number; code: string; error: string }> =
     status: 409,
     code: 'FORM_RESPONSE_ALREADY_LINKED',
     error: 'This response is already linked to a case.',
+  },
+  FormNoticeStaleError: {
+    status: 409,
+    code: 'STALE_PRIVACY_NOTICE',
+    error:
+      'The collection notice was updated while you were completing this form. Save your draft and reload the page to review and acknowledge the updated notice.',
   },
   // Platform-operator lifecycle & feature-flag routes only; tenant routes never throw these.
   OrganisationNotFoundError: { status: 404, code: 'NOT_FOUND', error: 'Not found' },
