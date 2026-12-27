@@ -25,10 +25,7 @@ import {
 import { markEmailed, renderNotificationEmail } from '@/domains/notifications';
 import { wantsNotificationEmail } from '@/domains/notifications/workflow';
 import { formatEventTime } from '@/domains/calendar/format';
-import {
-  processOrganisationKeyRewrap,
-  resumeKeyReplacement,
-} from '@/domains/organisation-keys/rewrap-job';
+import { processOrganisationKeyRewrap } from '@/domains/organisation-keys/rewrap-job';
 import { isPlatformAuditJob, processAuditVerifyJob } from './audit-verify';
 import { acceptTenantJob } from './tenant-job';
 
@@ -341,25 +338,6 @@ const encryptionBackfillProcessor: ProcessorFn = async (job, logger) => {
 };
 
 /**
- * Run every task even if one fails, then fail the job so BullMQ retries it. Each
- * task is safe to repeat.
- */
-async function runEach(
-  tasks: ReadonlyArray<(tenant: TenantJob) => Promise<unknown>>,
-  tenant: TenantJob,
-): Promise<void> {
-  const errors: unknown[] = [];
-  for (const task of tasks) {
-    try {
-      await task(tenant);
-    } catch (err) {
-      errors.push(err);
-    }
-  }
-  if (errors.length > 0) throw errors[0];
-}
-
-/**
  * Reminder processor. Dispatches due calendar reminders and overdue evidence
  * requests for the tenant. Both paths record in-app notices and queue an email
  * copy only when the member has asked for one. Each source is idempotent: a
@@ -372,30 +350,31 @@ const reminderProcessor: ProcessorFn = async (job) => {
   const { processReminderSweep } = await import('@/domains/calendar/service');
   const { processOverdueEvidenceSweep } =
     await import('@/domains/notifications/dispatch');
-  await runEach(
-    [
-      processReminderSweep,
-      processOverdueEvidenceSweep,
-      sweepWaitingLetters,
-      sweepWaitingInvitations,
-    ],
-    { organisationId, correlationId },
-  );
+  const errors: unknown[] = [];
+  for (const sweep of [
+    processReminderSweep,
+    processOverdueEvidenceSweep,
+    sweepWaitingLetters,
+    sweepWaitingInvitations,
+  ]) {
+    try {
+      await sweep({ organisationId, correlationId });
+    } catch (err) {
+      errors.push(err);
+    }
+  }
+  if (errors.length > 0) throw errors[0];
 };
 
 /**
  * Key health. Describes the tenant CMK and decrypts the stored canary.
  * A state change notifies tenant admins and on-call. This does not read
- * records and does not decide anything about a person. It also restarts a key
- * replacement whose job was lost or gave up.
+ * records and does not decide anything about a person.
  */
 const keyHealthProcessor: ProcessorFn = async (job) => {
   const { organisationId, correlationId } = job.data;
   const { checkTenantKeyHealth } = await import('@/domains/organisation-keys/health');
-  await runEach([checkTenantKeyHealth, resumeKeyReplacement], {
-    organisationId,
-    correlationId,
-  });
+  await checkTenantKeyHealth({ organisationId, correlationId });
 };
 
 /**

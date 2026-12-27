@@ -234,8 +234,7 @@ describe('key replacement re-wrap', () => {
       objectCursor: null,
       lastError: null,
     };
-    const audit = vi.fn(async () => undefined);
-    const clearPreviousKey = vi.fn(async () => undefined);
+    const finish = vi.fn(async (_row: PersistedRewrap) => undefined);
     let objectItem: RewrapObjectItem = {
       id: 'obj-1',
       bucket: 'evidence',
@@ -251,9 +250,8 @@ describe('key replacement re-wrap', () => {
         save: async (row) => {
           stored = row;
         },
-        clearPreviousKey,
+        finish,
         provider,
-        audit,
         fields: {
           list: async (afterId) => (afterId ? [] : [fieldItem]),
           save: async (next) => {
@@ -272,16 +270,17 @@ describe('key replacement re-wrap', () => {
     });
 
     expect(done?.phase).toBe('done');
-    expect(stored.status).toBe('completed');
-    expect(clearPreviousKey).toHaveBeenCalledWith(ORG);
-    expect(audit).toHaveBeenCalledTimes(1);
+    expect(finish).toHaveBeenCalledTimes(1);
+    expect(finish).toHaveBeenCalledWith(
+      expect.objectContaining({ id: stored.id, status: 'completed', phase: 'done' }),
+    );
     expect(parseKid(fieldItem.envelope.kid).arn).toBe(TO);
     expect(objectItem.kmsKeyArn).toBe(TO);
   });
 
   describe('before the previous key is cleared', () => {
     /** A finished walk, then `counts` as the number of fields still on the old key. */
-    async function finish(counts: number[]) {
+    async function settle(counts: number[]) {
       const row: PersistedRewrap = {
         id: 'rewrap-1',
         organisationId: ORG,
@@ -300,16 +299,15 @@ describe('key replacement re-wrap', () => {
         lastError: null,
       };
       const list = vi.fn(async (_afterId: string | null) => []);
-      const clearPreviousKey = vi.fn(async () => undefined);
+      const finish = vi.fn(async () => undefined);
       const run = processOrganisationKeyRewrap({
         organisationId: ORG,
         rewrapId: row.id,
         deps: {
           load: async () => row,
           save: async () => undefined,
-          clearPreviousKey,
+          finish,
           provider: new LocalKeyProvider(randomBytes(32)),
-          audit: async () => undefined,
           fields: {
             list,
             save: async () => undefined,
@@ -318,20 +316,20 @@ describe('key replacement re-wrap', () => {
           objects: { list: async () => [], copyInPlace: async () => undefined },
         },
       });
-      return { run, list, clearPreviousKey };
+      return { run, list, finish };
     }
 
     it('walks the fields again from the start when some are left', async () => {
-      const { run, list, clearPreviousKey } = await finish([2, 0]);
+      const { run, list, finish } = await settle([2, 0]);
       await run;
       expect(list).toHaveBeenCalledWith(null, expect.any(Number));
-      expect(clearPreviousKey).toHaveBeenCalledOnce();
+      expect(finish).toHaveBeenCalledOnce();
     });
 
     it('keeps the previous key when fields stay on it', async () => {
-      const { run, clearPreviousKey } = await finish([1]);
+      const { run, finish } = await settle([1]);
       await expect(run).rejects.toThrow('still wrapped by the key being replaced');
-      expect(clearPreviousKey).not.toHaveBeenCalled();
+      expect(finish).not.toHaveBeenCalled();
     });
   });
 

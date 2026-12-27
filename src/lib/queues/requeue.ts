@@ -12,14 +12,23 @@ export const FAILED_RETRY_MS = 60 * 60 * 1000;
 /**
  * Make way for a job to be added again. A finished job keeps its id, and adding
  * the same id does nothing, so it is removed first. Returns false when the job
- * will still run, or failed too recently to try again.
+ * will still run, or failed too recently to try again. Rejects if Redis does not
+ * answer in time.
  */
-export async function clearFinishedJob(
+export function clearFinishedJob(
   name: QueueName,
   jobId: string,
   now: Date,
 ): Promise<boolean> {
-  const job = await withinDeadline(getQueue(name).getJob(jobId), QUEUE_WAIT_MS);
+  return withinDeadline(clearIfFinished(name, jobId, now), QUEUE_WAIT_MS);
+}
+
+async function clearIfFinished(
+  name: QueueName,
+  jobId: string,
+  now: Date,
+): Promise<boolean> {
+  const job = await getQueue(name).getJob(jobId);
   if (!job) return true;
   const state = await job.getState();
   if (state === 'failed') {

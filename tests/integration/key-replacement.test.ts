@@ -206,12 +206,10 @@ integration('organisation key replacement', () => {
         kmsKeyArn: NEXT_ARN,
         correlationId: randomUUID(),
       });
-    const resume = (organisationId: string, minutesFromNow = 0) =>
-      runtime.keys.resumeKeyReplacement({
-        organisationId,
-        correlationId: randomUUID(),
-        now: new Date(Date.now() + minutesFromNow * 60_000),
-      });
+    const resume = async (rewrapId: string, minutesFromNow = 0) => {
+      const now = new Date(Date.now() + minutesFromNow * 60_000);
+      return (await runtime.keys.resumeKeyReplacements(now)).includes(rewrapId);
+    };
     const work = (id: string) =>
       queue.runJob(id, async ({ data }) => {
         await runtime.keys.processOrganisationKeyRewrap({
@@ -222,20 +220,28 @@ integration('organisation key replacement', () => {
     const previousKey = async (organisationId: string) =>
       (await runtime.keys.getOrganisationKey(organisationId))?.previousKmsKeyArn;
 
-    it('starts a replacement the queue missed', async () => {
-      const ids = await seed();
-      queue.addJob.mockRejectedValueOnce(new Error('queue down'));
-      const { rewrapId } = await replace(ids.organisationId);
-      expect(queue.jobs.size).toBe(0);
+    it.each(['active', 'onboarding'] as const)(
+      'starts a replacement the queue missed for an %s organisation',
+      async (status) => {
+        const { organisations: table } = runtime.schema;
+        const ids = await seed();
+        await runtime.db
+          .update(table)
+          .set({ status })
+          .where(eq(table.id, ids.organisationId));
+        queue.addJob.mockRejectedValueOnce(new Error('queue down'));
+        const { rewrapId } = await replace(ids.organisationId);
+        expect(queue.jobs.size).toBe(0);
 
-      expect(await resume(ids.organisationId)).toBe(true);
-      // Its job is waiting now, so it is not queued twice.
-      expect(await resume(ids.organisationId)).toBe(false);
-      await work(`key-rewrap-${rewrapId}`);
-      expect(await previousKey(ids.organisationId)).toBeNull();
-      expect(await openAll(ids)).toEqual(expected);
-      expect(await resume(ids.organisationId)).toBe(false);
-    });
+        expect(await resume(rewrapId)).toBe(true);
+        // Its job is waiting now, so it is not queued twice.
+        expect(await resume(rewrapId)).toBe(false);
+        await work(`key-rewrap-${rewrapId}`);
+        expect(await previousKey(ids.organisationId)).toBeNull();
+        expect(await openAll(ids)).toEqual(expected);
+        expect(await resume(rewrapId)).toBe(false);
+      },
+    );
 
     it('tries again an hour after every attempt failed', async () => {
       const ids = await seed();
@@ -244,20 +250,53 @@ integration('organisation key replacement', () => {
       await queue.runJob(id, async () => {
         throw new Error('KMS unavailable');
       });
-      expect(await resume(ids.organisationId, 30)).toBe(false);
+      expect(await resume(rewrapId, 30)).toBe(false);
       expect(await previousKey(ids.organisationId)).not.toBeNull();
-      expect(await resume(ids.organisationId, 61)).toBe(true);
+      expect(await resume(rewrapId, 61)).toBe(true);
       await work(id);
       expect(await previousKey(ids.organisationId)).toBeNull();
     });
 
-    it('does nothing for an organisation that is not replacing its key', async () => {
-      const replacing = await seed();
-      const other = await seed();
+    it('leaves a suspended organisation alone', async () => {
+      const { organisations: table } = runtime.schema;
+      const ids = await seed();
       queue.addJob.mockRejectedValueOnce(new Error('queue down'));
-      await replace(replacing.organisationId);
-      expect(await resume(other.organisationId)).toBe(false);
-      expect(queue.jobs.size).toBe(0);
+      const { rewrapId } = await replace(ids.organisationId);
+      await runtime.db
+        .update(table)
+        .set({ status: 'suspended' })
+        .where(eq(table.id, ids.organisationId));
+      expect(await resume(rewrapId)).toBe(false);
+    });
+
+    it('never drops the key a newer replacement still needs', async () => {
+      const { db, schema, keys } = runtime;
+      const { organisationKeyRewraps } = schema;
+      const ids = await seed();
+      const first = await replace(ids.organisationId);
+      await work(`key-rewrap-${first.rewrapId}`);
+      // As if the first had stopped after clearing its key, before completing.
+      await db
+        .update(organisationKeyRewraps)
+        .set({ status: 'running', finishedAt: null })
+        .where(eq(organisationKeyRewraps.id, first.rewrapId));
+      await keys.replaceOrganisationKey({
+        organisationId: ids.organisationId,
+        kmsKeyArn: NEXT_ARN.replace(/1$/, '2'),
+        correlationId: randomUUID(),
+      });
+
+      await keys.processOrganisationKeyRewrap({
+        organisationId: ids.organisationId,
+        rewrapId: first.rewrapId,
+      });
+      expect(await previousKey(ids.organisationId)).toBe(NEXT_ARN);
+      expect(await openAll(ids)).toEqual(expected);
+      const [row] = await db
+        .select({ status: organisationKeyRewraps.status })
+        .from(organisationKeyRewraps)
+        .where(eq(organisationKeyRewraps.id, first.rewrapId));
+      expect(row?.status).toBe('completed');
     });
   });
 
