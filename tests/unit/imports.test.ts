@@ -14,8 +14,22 @@ vi.mock('@/domains/audit/service', () => ({
   recordAudit: audit.recordAudit,
 }));
 
+const existingRefRows = vi.hoisted(() => ({
+  rows: [] as { externalReference: string | null }[],
+}));
+
 vi.mock('@/db/tenant-db', () => ({
-  currentScope: () => ({ organisationId: 'org-1' }),
+  currentScope: () => ({
+    organisationId: 'org-1',
+    where: (_col: unknown, ...extra: unknown[]) => extra,
+    db: {
+      select: () => ({
+        from: () => ({
+          where: async () => existingRefRows.rows,
+        }),
+      }),
+    },
+  }),
 }));
 
 const { runApplicationImport } = await import('@/domains/imports');
@@ -29,6 +43,7 @@ beforeEach(() => {
   apps.createApplication.mockReset();
   apps.createApplication.mockResolvedValue({ id: 'app-1' });
   audit.recordAudit.mockClear();
+  existingRefRows.rows = [];
 });
 
 describe('application import', () => {
@@ -106,5 +121,58 @@ describe('application import', () => {
         reason: 'import.committed',
       }),
     );
+  });
+
+  it('skips already-imported and duplicate externalReference rows idempotently in dry-run and commit', async () => {
+    existingRefRows.rows = [{ externalReference: 'LEGACY-001' }];
+
+    const dry = await runWithTenantContext(tenantContext(['application:create']), () =>
+      runApplicationImport({
+        dryRun: true,
+        rows: [
+          { applicantName: 'Existing Person', externalReference: 'LEGACY-001' },
+          { applicantName: 'New Person', externalReference: 'LEGACY-002' },
+          { applicantName: 'Duplicate In Batch', externalReference: 'LEGACY-002' },
+        ],
+      }),
+    );
+    expect(dry).toEqual({
+      dryRun: true,
+      total: 3,
+      created: 0,
+      skipped: 2,
+      failures: [],
+    });
+    expect(apps.createApplication).not.toHaveBeenCalled();
+
+    // Commit skips DB duplicate, creates first occurrence, skips in-batch duplicate,
+    // and treats a concurrent unique-index collision (23505) as an idempotent skip.
+    apps.createApplication.mockResolvedValueOnce({ id: 'app-2' }).mockRejectedValueOnce(
+      Object.assign(new Error('duplicate key'), {
+        code: '23505',
+        constraint: 'applications_org_external_ref_unique',
+      }),
+    );
+
+    const committed = await runWithTenantContext(
+      tenantContext(['application:create']),
+      () =>
+        runApplicationImport({
+          rows: [
+            { applicantName: 'Existing Person', externalReference: 'LEGACY-001' },
+            { applicantName: 'New Person', externalReference: 'LEGACY-002' },
+            { applicantName: 'Duplicate In Batch', externalReference: 'LEGACY-002' },
+            { applicantName: 'Concurrent Person', externalReference: 'LEGACY-003' },
+          ],
+        }),
+    );
+    expect(committed).toEqual({
+      dryRun: false,
+      total: 4,
+      created: 1,
+      skipped: 3,
+      failures: [],
+    });
+    expect(apps.createApplication).toHaveBeenCalledTimes(2);
   });
 });

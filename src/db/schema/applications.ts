@@ -1,4 +1,4 @@
-import { relations } from 'drizzle-orm';
+import { relations, sql } from 'drizzle-orm';
 import { index, jsonb, pgTable, text, timestamp, uniqueIndex } from 'drizzle-orm/pg-core';
 import {
   organisationId as organisationIdCol,
@@ -51,6 +51,11 @@ export const applications = pgTable(
     reference: text('reference').notNull(),
     /** HMAC of the normalised reference under the tenant blind-index key. */
     referenceBidx: text('reference_bidx'),
+    /**
+     * Optional legacy/external identifier supplied during bulk migration so
+     * re-running an import skips already-imported records idempotently.
+     */
+    externalReference: text('external_reference'),
     /**
      * The applicant's account, when they have one. Null while an application is
      * started on someone's behalf before an account is linked.
@@ -116,6 +121,11 @@ export const applications = pgTable(
       table.organisationId,
       table.referenceBidx,
     ),
+    uniqueIndex('applications_org_external_ref_unique')
+      .on(table.organisationId, table.externalReference)
+      .where(
+        sql`(${table.externalReference} is not null and ${table.deletedAt} is null)`,
+      ),
     index('applications_org_name_bidx_idx').on(
       table.organisationId,
       table.applicantNameBidx,

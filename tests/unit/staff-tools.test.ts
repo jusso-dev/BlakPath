@@ -70,4 +70,31 @@ describe('parseApplicationImportLines', () => {
     );
     expect(tooMany.errors.some((error) => error.message.includes('100'))).toBe(true);
   });
+
+  it('parses RFC 4180 quoted CSV names, UTF-8 BOM, reordered headers, and external references', () => {
+    const csv = [
+      '\uFEFFExternal Reference, Name, Priority',
+      'LEGACY-001, "Marika, Djalu", high',
+      'LEGACY-002, "Auntie ""Nanna"" Rose", normal',
+      "LEGACY-003, Galiwin'ku Applicant,",
+    ].join('\r\n');
+    const parsed = parseApplicationImportLines(csv, { maxRows: 5_000 });
+    expect(parsed.errors).toEqual([]);
+    expect(parsed.rows).toEqual([
+      {
+        applicantName: 'Marika, Djalu',
+        priority: 'high',
+        externalReference: 'LEGACY-001',
+      },
+      {
+        applicantName: 'Auntie "Nanna" Rose',
+        priority: 'normal',
+        externalReference: 'LEGACY-002',
+      },
+      { applicantName: "Galiwin'ku Applicant", externalReference: 'LEGACY-003' },
+    ]);
+
+    const unclosed = parseApplicationImportLines('"Marika, Djalu, high');
+    expect(unclosed.errors[0]?.message).toMatch(/closing quote/);
+  });
 });

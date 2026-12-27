@@ -10,6 +10,7 @@ import { PublicFormRenderer } from '@/components/forms/public-form-renderer';
 import { MeetingWorkspace } from '@/components/meetings/meeting-workspace';
 import { StartApplicationForm } from '@/components/portal/start-application-form';
 import { OrganisationSettingsEditor } from '@/components/settings/organisation-settings-editor';
+import { ImportsPanel } from '@/components/staff-tools/imports-panel';
 import { SiteFooter } from '@/components/site-footer';
 import AccessibilityPage from '@/app/accessibility/page';
 import PrivacyPage from '@/app/privacy/page';
@@ -509,12 +510,13 @@ describe('WCAG 2.2 AA acceptance & keyboard interaction coverage (#19)', () => {
     await expectNoWcagViolations(settingsContainer);
   });
 
-  it('public policy pages (Privacy, Terms, Accessibility, Support) and SiteFooter pass WCAG 2.2 AA', async () => {
+  it('public policy pages (Privacy, Terms, Accessibility, Support), ImportsPanel, and SiteFooter pass WCAG 2.2 AA', async () => {
     for (const element of [
       <PrivacyPage key="privacy" />,
       <TermsPage key="terms" />,
       <AccessibilityPage key="accessibility" />,
       <SupportPage key="support" />,
+      <ImportsPanel key="imports" />,
       <SiteFooter key="footer" />,
     ]) {
       const { container } = render(element);

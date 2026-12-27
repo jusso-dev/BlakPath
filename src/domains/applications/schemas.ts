@@ -20,6 +20,16 @@ const intakeSchema = z.record(z.string(), z.unknown());
 /** Applicant's name as given — required, trimmed, bounded. */
 const applicantNameSchema = z.string().trim().min(1).max(200);
 
+/** Optional external/legacy identifier for idempotent migration imports. */
+const externalReferenceSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(120)
+  .refine((value) => !/[\x00-\x1f\x7f]/.test(value), {
+    message: 'External reference cannot contain control characters.',
+  });
+
 /** Start a new application. */
 export const createApplicationSchema = z.object({
   applicantName: applicantNameSchema,
@@ -29,6 +39,8 @@ export const createApplicationSchema = z.object({
   clientId: z.uuid().optional(),
   priority: z.enum(APPLICATION_PRIORITIES).default('normal'),
   intake: intakeSchema.optional(),
+  /** Optional legacy identifier for idempotent bulk imports. */
+  externalReference: externalReferenceSchema.optional(),
 });
 export type CreateApplicationInput = z.input<typeof createApplicationSchema>;
 

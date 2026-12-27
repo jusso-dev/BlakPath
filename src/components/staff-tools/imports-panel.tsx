@@ -3,25 +3,51 @@
 import { useState } from 'react';
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
-import { parseApplicationImportLines } from '@/domains/imports/parse-lines';
+import {
+  IMPORT_BATCH_SIZE,
+  MAX_IMPORT_CSV_ROWS,
+  parseApplicationImportLines,
+} from '@/domains/imports/parse-lines';
 import { staffJson } from '@/components/staff-tools/request';
 
 interface ImportResponse {
   dryRun: boolean;
   total: number;
   created: number;
+  skipped?: number;
   failures: { index: number; error: string }[];
 }
 
 export function ImportsPanel() {
   const [text, setText] = useState('');
+  const [fileName, setFileName] = useState<string | null>(null);
   const [dryRun, setDryRun] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [lineErrors, setLineErrors] = useState<readonly string[]>([]);
   const [result, setResult] = useState<ImportResponse | null>(null);
+
+  async function onChooseFile(file: File | null) {
+    if (!file) return;
+    setError(null);
+    setLineErrors([]);
+    setResult(null);
+    if (file.size > 2 * 1024 * 1024) {
+      setError('Upload a CSV or text file of 2 MB or smaller.');
+      return;
+    }
+    try {
+      const content = await file.text();
+      setText(content);
+      setFileName(file.name);
+    } catch {
+      setError('That file could not be read. Check the file and try again.');
+    }
+  }
 
   return (
     <form
@@ -31,7 +57,10 @@ export function ImportsPanel() {
         setError(null);
         setLineErrors([]);
         setResult(null);
-        const parsed = parseApplicationImportLines(text);
+        setProgress(null);
+        const parsed = parseApplicationImportLines(text, {
+          maxRows: MAX_IMPORT_CSV_ROWS,
+        });
         if (parsed.errors.length > 0 || parsed.rows.length === 0) {
           setLineErrors(
             parsed.rows.length === 0 && parsed.errors.length === 0
@@ -42,36 +71,108 @@ export function ImportsPanel() {
           );
           return;
         }
+
+        const totalBatches = Math.ceil(parsed.rows.length / IMPORT_BATCH_SIZE);
         setBusy(true);
         try {
-          const response = await staffJson<ImportResponse>(
-            '/api/imports/applications',
-            'POST',
-            {
-              rows: parsed.rows,
-              dryRun,
-            },
-          );
-          setResult(response);
+          let total = 0;
+          let created = 0;
+          let skipped = 0;
+          let sawSkipped = false;
+          const seenDryRunRefs = new Set<string>();
+          const failures: ImportResponse['failures'] = [];
+
+          for (let batch = 0; batch < totalBatches; batch += 1) {
+            const offset = batch * IMPORT_BATCH_SIZE;
+            const rawChunk = parsed.rows.slice(offset, offset + IMPORT_BATCH_SIZE);
+            const chunk = dryRun
+              ? rawChunk.filter((row) => {
+                  if (!row.externalReference) return true;
+                  sawSkipped = true;
+                  if (seenDryRunRefs.has(row.externalReference)) {
+                    skipped += 1;
+                    total += 1;
+                    return false;
+                  }
+                  seenDryRunRefs.add(row.externalReference);
+                  return true;
+                })
+              : rawChunk;
+            if (chunk.length === 0) continue;
+            if (totalBatches > 1) {
+              setProgress(
+                `${dryRun ? 'Checking' : 'Importing'} batch ${batch + 1} of ${totalBatches}…`,
+              );
+            }
+            const response = await staffJson<ImportResponse>(
+              '/api/imports/applications',
+              'POST',
+              {
+                rows: chunk,
+                dryRun,
+              },
+            );
+            total += response.total;
+            created += response.created;
+            if (typeof response.skipped === 'number') {
+              sawSkipped = true;
+              skipped += response.skipped;
+            }
+            for (const failure of response.failures) {
+              failures.push({ index: offset + failure.index, error: failure.error });
+            }
+          }
+
+          setResult({
+            dryRun,
+            total,
+            created,
+            ...(sawSkipped ? { skipped } : {}),
+            failures,
+          });
         } catch (caught) {
           setError(caught instanceof Error ? caught.message : 'That could not be saved.');
         } finally {
           setBusy(false);
+          setProgress(null);
         }
       }}
     >
       <div className="grid gap-2">
+        <Label htmlFor="import-csv-file">Upload CSV or text file (optional)</Label>
+        <p id="import-csv-file-help" className="text-muted-foreground text-sm">
+          Accepts UTF-8 CSV or plain text up to 5,000 rows (processed in 100-row batches).
+          Optional columns: Name, Priority, External reference. Supplying an external
+          reference prevents duplicates if you re-run the same file.
+        </p>
+        <Input
+          id="import-csv-file"
+          type="file"
+          accept=".csv,.txt,text/csv,text/plain"
+          aria-describedby="import-csv-file-help"
+          disabled={busy}
+          onChange={(event) => void onChooseFile(event.target.files?.[0] ?? null)}
+        />
+        {fileName ? (
+          <p className="text-muted-foreground text-xs" role="status">
+            Loaded {fileName}. Review the rows below and run a dry-run check first.
+          </p>
+        ) : null}
+      </div>
+
+      <div className="grid gap-2">
         <Label htmlFor="import-lines">Applications to import</Label>
         <p id="import-lines-help" className="text-muted-foreground text-sm">
-          One person per line. Add a priority after a comma: low, normal or high. Lines
-          starting with # are ignored. Imported applications start as drafts. Nothing is
-          decided.
+          One person per line: Name, optional priority (low, normal or high), and optional
+          external reference. Wrap names containing commas in quotes. Lines starting with
+          # are ignored. Imported applications start as drafts. Nothing is decided.
         </p>
         <Textarea
           id="import-lines"
           aria-describedby="import-lines-help"
           value={text}
           rows={8}
+          disabled={busy}
           onChange={(event) => setText(event.target.value)}
           required
         />
@@ -81,12 +182,17 @@ export function ImportsPanel() {
           type="checkbox"
           className="mt-1 size-4"
           checked={dryRun}
+          disabled={busy}
           onChange={(event) => setDryRun(event.target.checked)}
         />
         <span>Check only, do not create applications</span>
       </label>
       <Button type="submit" disabled={busy}>
-        {busy ? 'Working…' : dryRun ? 'Check import' : 'Import applications'}
+        {busy
+          ? (progress ?? 'Working…')
+          : dryRun
+            ? 'Check import'
+            : 'Import applications'}
       </Button>
       {lineErrors.length > 0 ? (
         <Alert role="alert" tone="destructive" title="Import needs another look">
@@ -105,8 +211,8 @@ export function ImportsPanel() {
       {result ? (
         <Alert tone={result.failures.length > 0 ? 'warning' : 'success'}>
           {result.dryRun
-            ? `Check finished. ${result.total - result.failures.length} of ${result.total} names are valid. Nothing was created.`
-            : `Created ${result.created} of ${result.total} applications as drafts.`}
+            ? `Check finished. ${result.total - result.failures.length - (result.skipped ?? 0)} of ${result.total} names are ready to import${result.skipped ? ` (${result.skipped} already imported or duplicate external references will be skipped)` : ''}. Nothing was created.`
+            : `Created ${result.created} of ${result.total} applications as drafts${result.skipped ? ` (${result.skipped} skipped as already imported)` : ''}.`}
           {result.failures.length > 0 ? (
             <ul className="mt-2 list-disc pl-5">
               {result.failures.map((failure) => (

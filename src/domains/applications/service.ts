@@ -485,6 +485,7 @@ export async function createApplication(
         scope.insertValues({
           id,
           reference,
+          externalReference: applicantOnly ? null : (input.externalReference ?? null),
           applicantName,
           applicantUserId: applicantOnly ? ctx.userId : (input.applicantUserId ?? null),
           clientId,
