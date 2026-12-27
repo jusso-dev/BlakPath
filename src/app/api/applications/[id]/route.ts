@@ -19,6 +19,13 @@ const mutationSchema = z.discriminatedUnion('operation', [
     applicantName: z.string().trim().min(1).max(200).optional(),
     priority: z.enum(['low', 'normal', 'high']).optional(),
     clientId: z.uuid().optional(),
+    expected: z
+      .object({
+        applicantName: z.string().max(200).optional(),
+        priority: z.enum(['low', 'normal', 'high']).optional(),
+        clientId: z.uuid().nullable().optional(),
+      })
+      .optional(),
   }),
   z.object({ operation: z.literal('assign_self') }),
   z.object({
@@ -69,6 +76,7 @@ export const PATCH = tenantHandler(async function PATCH(
           applicantName: input.applicantName,
           priority: input.priority,
           clientId: input.clientId,
+          expected: input.expected,
         });
       case 'assign_self':
         return assignApplication(id, {
