@@ -14,7 +14,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -64,6 +64,8 @@ interface EventDetailsPayload {
 
 export interface CalendarEventDetailProps {
   eventId: string;
+  /** Changes whenever the parent calendar updates this event (e.g. reschedule). */
+  eventRevision?: string | undefined;
   canUpdate: boolean;
   canDelete: boolean;
   currentUserId?: string | undefined;
@@ -160,6 +162,7 @@ function buildRrule(freq: 'none' | 'DAILY' | 'WEEKLY', count: string): string | 
 
 export function CalendarEventDetail({
   eventId,
+  eventRevision,
   canUpdate,
   canDelete,
   currentUserId,
@@ -180,6 +183,8 @@ export function CalendarEventDetail({
   const [editTitle, setEditTitle] = useState('');
   const [editStart, setEditStart] = useState('');
   const [editEnd, setEditEnd] = useState('');
+  const [initialEditStart, setInitialEditStart] = useState('');
+  const [initialEditEnd, setInitialEditEnd] = useState('');
   const [editAllDay, setEditAllDay] = useState(false);
   const [editLocation, setEditLocation] = useState('');
   const [editResource, setEditResource] = useState('');
@@ -189,6 +194,7 @@ export function CalendarEventDetail({
   );
   const [editFreq, setEditFreq] = useState<'none' | 'DAILY' | 'WEEKLY'>('none');
   const [editCount, setEditCount] = useState('4');
+  const [editRecurrenceDirty, setEditRecurrenceDirty] = useState(false);
 
   // Attendee form state
   const [attendeeMode, setAttendeeMode] = useState<'staff' | 'email'>('email');
@@ -202,11 +208,16 @@ export function CalendarEventDetail({
 
   // Delete confirmation
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const lastSavedRevision = useRef<string | undefined>(undefined);
 
   function hydrateEditForm(event: CalendarDetailEvent) {
+    const startInput = toLocalDateTimeInput(event.startAt);
+    const endInput = toLocalDateTimeInput(event.endAt);
     setEditTitle(event.title);
-    setEditStart(toLocalDateTimeInput(event.startAt));
-    setEditEnd(toLocalDateTimeInput(event.endAt));
+    setEditStart(startInput);
+    setEditEnd(endInput);
+    setInitialEditStart(startInput);
+    setInitialEditEnd(endInput);
     setEditAllDay(event.allDay);
     setEditLocation(event.location ?? '');
     setEditResource(event.resource ?? '');
@@ -224,9 +235,14 @@ export function CalendarEventDetail({
       setEditFreq('none');
       setEditCount('4');
     }
+    setEditRecurrenceDirty(false);
   }
 
   useEffect(() => {
+    if (eventRevision && lastSavedRevision.current === eventRevision) {
+      lastSavedRevision.current = undefined;
+      return;
+    }
     let active = true;
     async function load() {
       try {
@@ -241,6 +257,7 @@ export function CalendarEventDetail({
         if (!active) return;
         setDetails(payload);
         hydrateEditForm(payload.event);
+        setEditing(false);
         setLoadError(null);
       } catch {
         if (!active) return;
@@ -253,14 +270,31 @@ export function CalendarEventDetail({
     return () => {
       active = false;
     };
-  }, [eventId]);
+  }, [eventId, eventRevision]);
 
-  async function refreshDetails() {
+  async function refreshDetails(): Promise<boolean> {
     const response = await fetch(`/api/calendar/events/${eventId}`);
-    if (!response.ok) return;
+    if (!response.ok) return false;
     const payload = (await response.json()) as EventDetailsPayload;
     setDetails(payload);
-    hydrateEditForm(payload.event);
+    return true;
+  }
+
+  async function reloadAfterMutation(successText: string) {
+    try {
+      const ok = await refreshDetails();
+      if (!ok) {
+        setStatusMessage(
+          `${successText} Could not refresh details; reopen to view the latest list.`,
+        );
+        return;
+      }
+      setStatusMessage(successText);
+    } catch {
+      setStatusMessage(
+        `${successText} Could not refresh details; reopen to view the latest list.`,
+      );
+    }
   }
 
   async function onSaveEdit(event: FormEvent) {
@@ -273,20 +307,29 @@ export function CalendarEventDetail({
     setActionError(null);
     setStatusMessage(null);
     try {
+      const patchBody: Record<string, unknown> = {
+        title: editTitle.trim(),
+        allDay: editAllDay,
+        location: editLocation.trim() ? editLocation.trim() : null,
+        resource: editResource.trim() ? editResource.trim() : null,
+        description: editDescription.trim() ? editDescription.trim() : null,
+        status: editStatus,
+      };
+      // Preserve server timestamp precision (seconds/milliseconds) unless edited.
+      if (editStart !== initialEditStart) {
+        patchBody.startAt = new Date(editStart).toISOString();
+      }
+      if (editEnd !== initialEditEnd) {
+        patchBody.endAt = editEnd ? new Date(editEnd).toISOString() : null;
+      }
+      // Preserve existing RRULE (including UNTIL boundaries) unless recurrence changed.
+      if (editRecurrenceDirty) {
+        patchBody.rrule = buildRrule(editFreq, editCount);
+      }
       const response = await fetch(`/api/calendar/events/${eventId}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          title: editTitle.trim(),
-          startAt: new Date(editStart).toISOString(),
-          endAt: editEnd ? new Date(editEnd).toISOString() : null,
-          allDay: editAllDay,
-          location: editLocation.trim() ? editLocation.trim() : null,
-          resource: editResource.trim() ? editResource.trim() : null,
-          description: editDescription.trim() ? editDescription.trim() : null,
-          status: editStatus,
-          rrule: buildRrule(editFreq, editCount),
-        }),
+        body: JSON.stringify(patchBody),
       });
       if (response.status === 409) {
         const data = (await response.json()) as { conflicts?: { title: string }[] };
@@ -306,6 +349,7 @@ export function CalendarEventDetail({
         event: CalendarDetailEvent;
         conflicts?: unknown[];
       };
+      lastSavedRevision.current = `${saved.event.startAt}|${saved.event.endAt ?? ''}|${saved.event.status}`;
       setDetails((prev) => (prev ? { ...prev, event: saved.event } : prev));
       hydrateEditForm(saved.event);
       setEditing(false);
@@ -386,13 +430,13 @@ export function CalendarEventDetail({
       setAttendeeUserId('');
       setAttendeeEmail('');
       setAttendeeName('');
-      setStatusMessage('Attendee added.');
-      await refreshDetails();
     } catch {
       setActionError('Could not add attendee.');
-    } finally {
       setBusy(null);
+      return;
     }
+    await reloadAfterMutation('Attendee added.');
+    setBusy(null);
   }
 
   async function onRespondAttendee(attendeeId: string, responseStatus: string) {
@@ -407,15 +451,16 @@ export function CalendarEventDetail({
       });
       if (!response.ok) {
         setActionError('Could not update attendance response.');
+        setBusy(null);
         return;
       }
-      setStatusMessage('Attendance response saved.');
-      await refreshDetails();
     } catch {
       setActionError('Could not update attendance response.');
-    } finally {
       setBusy(null);
+      return;
     }
+    await reloadAfterMutation('Attendance response saved.');
+    setBusy(null);
   }
 
   async function onRemoveAttendee(attendeeId: string) {
@@ -428,15 +473,16 @@ export function CalendarEventDetail({
       });
       if (!response.ok) {
         setActionError('Could not remove attendee.');
+        setBusy(null);
         return;
       }
-      setStatusMessage('Attendee removed.');
-      await refreshDetails();
     } catch {
       setActionError('Could not remove attendee.');
-    } finally {
       setBusy(null);
+      return;
     }
+    await reloadAfterMutation('Attendee removed.');
+    setBusy(null);
   }
 
   async function onSendInvites() {
@@ -481,15 +527,16 @@ export function CalendarEventDetail({
       });
       if (!response.ok) {
         setActionError('Could not add reminder.');
+        setBusy(null);
         return;
       }
-      setStatusMessage('Reminder added.');
-      await refreshDetails();
     } catch {
       setActionError('Could not add reminder.');
-    } finally {
       setBusy(null);
+      return;
     }
+    await reloadAfterMutation('Reminder added.');
+    setBusy(null);
   }
 
   async function onRemoveReminder(reminderId: string) {
@@ -503,15 +550,16 @@ export function CalendarEventDetail({
       );
       if (!response.ok) {
         setActionError('Could not remove reminder.');
+        setBusy(null);
         return;
       }
-      setStatusMessage('Reminder removed.');
-      await refreshDetails();
     } catch {
       setActionError('Could not remove reminder.');
-    } finally {
       setBusy(null);
+      return;
     }
+    await reloadAfterMutation('Reminder removed.');
+    setBusy(null);
   }
 
   const staffById = new Map(staffOptions.map((s) => [s.userId, s]));
@@ -617,7 +665,10 @@ export function CalendarEventDetail({
                   type="button"
                   size="sm"
                   variant="outline"
-                  onClick={() => setEditing((v) => !v)}
+                  onClick={() => {
+                    if (!editing && details) hydrateEditForm(details.event);
+                    setEditing((v) => !v);
+                  }}
                 >
                   {editing ? 'Cancel edit' : 'Edit event'}
                 </Button>
@@ -753,9 +804,10 @@ export function CalendarEventDetail({
                     id="edit-cal-recurrence"
                     className="border-input bg-surface rounded border px-2 py-1.5 text-sm"
                     value={editFreq}
-                    onChange={(e) =>
-                      setEditFreq(e.target.value as 'none' | 'DAILY' | 'WEEKLY')
-                    }
+                    onChange={(e) => {
+                      setEditFreq(e.target.value as 'none' | 'DAILY' | 'WEEKLY');
+                      setEditRecurrenceDirty(true);
+                    }}
                   >
                     <option value="none">Does not repeat</option>
                     <option value="DAILY">Daily</option>
@@ -774,7 +826,10 @@ export function CalendarEventDetail({
                       max={365}
                       className="border-input bg-surface rounded border px-2 py-1.5 text-sm"
                       value={editCount}
-                      onChange={(e) => setEditCount(e.target.value)}
+                      onChange={(e) => {
+                        setEditCount(e.target.value);
+                        setEditRecurrenceDirty(true);
+                      }}
                     />
                   </div>
                 ) : null}

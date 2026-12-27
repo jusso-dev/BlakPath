@@ -225,9 +225,17 @@ export function MeetingCalendar({
   const [mode, setMode] = useState<CalendarView>('month');
   const [weekAnchor, setWeekAnchor] = useState<Date>(now);
   const [dayAnchor, setDayAnchor] = useState<Date>(now);
-  const [createdEvents, setCreatedEvents] = useState<CalendarEvent[]>([]);
-  const [updatedEvents, setUpdatedEvents] = useState<Record<string, CalendarEvent>>({});
-  const [deletedEventIds, setDeletedEventIds] = useState<string[]>([]);
+  const [overlay, setOverlay] = useState<{
+    serverRef: CalendarEvent[];
+    created: CalendarEvent[];
+    updated: Record<string, CalendarEvent>;
+    deleted: string[];
+  }>(() => ({
+    serverRef: calendarEvents,
+    created: [],
+    updated: {},
+    deleted: [],
+  }));
   const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
   const [pending, startTransition] = useTransition();
   const [importMessage, setImportMessage] = useState<string | null>(null);
@@ -248,22 +256,54 @@ export function MeetingCalendar({
   const [dragId, setDragId] = useState<string | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
 
-  // Merge server props with any optimistic creations/updates/deletions until
-  // `router.refresh()` replaces the server payload.
+  // Merge server props with local mutations only for the current server prop
+  // snapshot; once `router.refresh()` delivers a new `calendarEvents` prop,
+  // retired local overrides yield to the authoritative server payload.
   const localCalendarEvents = useMemo(() => {
-    const deleted = new Set(deletedEventIds);
+    const active = overlay.serverRef === calendarEvents ? overlay : null;
+    const deleted = new Set(active?.deleted ?? []);
     const byId = new Map<string, CalendarEvent>();
     for (const item of calendarEvents) {
       if (!deleted.has(item.id)) byId.set(item.id, item);
     }
-    for (const item of createdEvents) {
+    for (const item of active?.created ?? []) {
       if (!deleted.has(item.id)) byId.set(item.id, item);
     }
-    for (const [id, item] of Object.entries(updatedEvents)) {
+    for (const [id, item] of Object.entries(active?.updated ?? {})) {
       if (!deleted.has(id)) byId.set(id, item);
     }
     return [...byId.values()];
-  }, [calendarEvents, createdEvents, updatedEvents, deletedEventIds]);
+  }, [calendarEvents, overlay]);
+
+  function recordCreated(item: CalendarEvent) {
+    setOverlay((prev) => {
+      const base =
+        prev.serverRef === calendarEvents
+          ? prev
+          : { serverRef: calendarEvents, created: [], updated: {}, deleted: [] };
+      return { ...base, created: [...base.created, item] };
+    });
+  }
+
+  function recordUpdated(item: CalendarEvent) {
+    setOverlay((prev) => {
+      const base =
+        prev.serverRef === calendarEvents
+          ? prev
+          : { serverRef: calendarEvents, created: [], updated: {}, deleted: [] };
+      return { ...base, updated: { ...base.updated, [item.id]: item } };
+    });
+  }
+
+  function recordDeleted(id: string) {
+    setOverlay((prev) => {
+      const base =
+        prev.serverRef === calendarEvents
+          ? prev
+          : { serverRef: calendarEvents, created: [], updated: {}, deleted: [] };
+      return { ...base, deleted: [...base.deleted, id] };
+    });
+  }
 
   // Time-dependent display (today highlights, local-zone times) must only
   // render on client. Server/client clock or zone skew otherwise causes
@@ -278,12 +318,28 @@ export function MeetingCalendar({
     () => [...events, ...localCalendarEvents],
     [events, localCalendarEvents],
   );
-  // Only general calendar events are movable via the events API; committee
-  // meetings live in the meetings domain.
-  const movableIds = useMemo(
-    () => new Set(localCalendarEvents.map((e) => e.id)),
-    [localCalendarEvents],
+  // Only single (non-recurring) general calendar events are draggable/movable
+  // via the quick-move path, and only when the viewer can update events.
+  // Recurring series are edited from the detail panel so occurrence identity
+  // is never overwritten silently.
+  const movableEvents = useMemo(
+    () => (canUpdateEvent ? localCalendarEvents.filter((e) => !e.rrule) : []),
+    [canUpdateEvent, localCalendarEvents],
   );
+  const movableIds = useMemo(
+    () => new Set(movableEvents.map((e) => e.id)),
+    [movableEvents],
+  );
+  const selectedCalendarEvent = useMemo(
+    () =>
+      selectedEventId
+        ? localCalendarEvents.find((e) => e.id === selectedEventId)
+        : undefined,
+    [localCalendarEvents, selectedEventId],
+  );
+  const selectedEventRevision = selectedCalendarEvent
+    ? `${selectedCalendarEvent.start}|${selectedCalendarEvent.end ?? ''}|${selectedCalendarEvent.status}`
+    : undefined;
 
   const grid = useMemo(() => monthGrid(view.year, view.month), [view]);
   const week = useMemo(() => weekDays(weekAnchor), [weekAnchor]);
@@ -406,8 +462,7 @@ export function MeetingCalendar({
       }
       const data = (await res.json()) as { event?: CalendarDetailEvent };
       if (data.event) {
-        const updated = detailToCalendarEvent(data.event);
-        setUpdatedEvents((prev) => ({ ...prev, [updated.id]: updated }));
+        recordUpdated(detailToCalendarEvent(data.event));
       }
       setMoveMessage('Event moved.');
       router.refresh();
@@ -535,8 +590,7 @@ export function MeetingCalendar({
         const data: { event?: CalendarDetailEvent; conflicts?: unknown[] } =
           await res.json();
         if (data.event) {
-          const created = detailToCalendarEvent(data.event);
-          setCreatedEvents((prev) => [...prev, created]);
+          recordCreated(detailToCalendarEvent(data.event));
         }
         const conflictCount = Array.isArray(data.conflicts) ? data.conflicts.length : 0;
         setCreateMessage(
@@ -891,18 +945,18 @@ export function MeetingCalendar({
             <CalendarEventDetail
               key={selectedEventId}
               eventId={selectedEventId}
+              eventRevision={selectedEventRevision}
               canUpdate={canUpdateEvent}
               canDelete={canDeleteEvent}
               currentUserId={currentUserId}
               staffOptions={staffOptions}
               onClose={() => setSelectedEventId(null)}
               onUpdated={(updated) => {
-                const next = detailToCalendarEvent(updated);
-                setUpdatedEvents((prev) => ({ ...prev, [next.id]: next }));
+                recordUpdated(detailToCalendarEvent(updated));
                 router.refresh();
               }}
               onDeleted={(deletedId) => {
-                setDeletedEventIds((prev) => [...prev, deletedId]);
+                recordDeleted(deletedId);
                 setSelectedEventId(null);
                 router.refresh();
               }}
@@ -1146,7 +1200,7 @@ export function MeetingCalendar({
                       onChange={(e) => setMoveId(e.target.value)}
                     >
                       <option value="">Choose event…</option>
-                      {localCalendarEvents.map((e) => (
+                      {movableEvents.map((e) => (
                         <option key={e.id} value={e.id}>
                           {e.title}
                         </option>

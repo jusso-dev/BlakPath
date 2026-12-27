@@ -328,4 +328,208 @@ describe('MeetingCalendar UI', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Week' }));
     expect(screen.queryByLabelText('Move calendar event')).toBeNull();
   });
+
+  it('omits unchanged timestamps and UNTIL recurrence rules on title-only edit and preserves active edits across RSVP refresh', async () => {
+    const fetchMock = vi.mocked(fetch);
+    const preciseStart = '2026-10-20T12:00:30.000Z';
+    const preciseEnd = '2026-10-20T13:00:45.000Z';
+    const untilDate = new Date(Date.now() + 30 * 86_400_000)
+      .toISOString()
+      .replace(/[-:]/g, '')
+      .replace(/\.\d{3}Z$/, 'Z');
+    const untilRule = `FREQ=WEEKLY;UNTIL=${untilDate}`;
+    const basePayload = {
+      event: {
+        id: 'cal-precise',
+        title: 'Weekly yarning circle',
+        description: null,
+        location: 'Hall',
+        resource: null,
+        startAt: preciseStart,
+        endAt: preciseEnd,
+        allDay: false,
+        rrule: untilRule,
+        exdate: null,
+        timezone: 'Australia/Sydney',
+        status: 'scheduled',
+      },
+      attendees: [
+        {
+          id: 'att-1',
+          userId: 'user-self',
+          email: null,
+          displayName: 'Chair',
+          responseStatus: 'needs-action',
+        },
+      ],
+      reminders: [],
+    };
+
+    // 1. Initial details GET
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify(basePayload), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    // 2. RSVP PATCH
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ attendee: { id: 'att-1', responseStatus: 'accepted' } }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+    // 3. Reload details GET after RSVP
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          ...basePayload,
+          attendees: [{ ...basePayload.attendees[0], responseStatus: 'accepted' }],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+    // 4. Save title-only edit PATCH
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          event: { ...basePayload.event, title: 'Updated yarning circle' },
+          conflicts: [],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+
+    render(
+      <MeetingCalendar
+        events={[]}
+        calendarEvents={[
+          {
+            id: 'cal-precise',
+            title: 'Weekly yarning circle',
+            start: todayIsoAt(10, 0),
+            status: 'scheduled',
+            rrule: untilRule,
+          },
+        ]}
+        canUpdateEvent
+        currentUserId="user-self"
+      />,
+    );
+
+    // Recurring event is not draggable in Week view
+    fireEvent.click(await screen.findByRole('button', { name: 'Week' }));
+    const weekButtons = screen.getAllByRole('button', { name: /Weekly yarning circle/ });
+    const weekListItem = weekButtons[0]?.closest('li');
+    expect(weekListItem?.getAttribute('draggable')).toBe('false');
+
+    // Open details and begin editing
+    fireEvent.click(weekButtons[0]!);
+    expect(await screen.findByLabelText('Event details')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Edit event' }));
+
+    const titleInput = screen.getByLabelText('Title') as HTMLInputElement;
+    fireEvent.change(titleInput, { target: { value: 'Updated yarning circle' } });
+
+    // Trigger RSVP while edit form is open — unsaved title edit must survive
+    fireEvent.change(screen.getByLabelText('RSVP for Chair'), {
+      target: { value: 'accepted' },
+    });
+    expect(await screen.findByText('Attendance response saved.')).toBeTruthy();
+    expect((screen.getByLabelText('Title') as HTMLInputElement).value).toBe(
+      'Updated yarning circle',
+    );
+
+    // Save edit — unchanged startAt, endAt, and UNTIL rrule must be omitted
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+    expect(await screen.findByText('Event updated.')).toBeTruthy();
+    const patchCall = fetchMock.mock.calls.find(
+      ([url, init]) =>
+        url === '/api/calendar/events/cal-precise' && init?.method === 'PATCH',
+    );
+    const patchBody = JSON.parse(String(patchCall?.[1]?.body)) as Record<string, unknown>;
+    expect(patchBody.title).toBe('Updated yarning circle');
+    expect(patchBody).not.toHaveProperty('startAt');
+    expect(patchBody).not.toHaveProperty('endAt');
+    expect(patchBody).not.toHaveProperty('rrule');
+  });
+
+  it('reports mutation success even when detail refresh fails, and retires local overrides on server refresh', async () => {
+    const fetchMock = vi.mocked(fetch);
+    const eventStart = todayIsoAt(11, 0);
+    const detailPayload = {
+      event: {
+        id: 'cal-1',
+        title: 'Intake clinic',
+        description: null,
+        location: 'Office',
+        resource: null,
+        startAt: eventStart,
+        endAt: todayIsoAt(12, 0),
+        allDay: false,
+        rrule: null,
+        exdate: null,
+        timezone: 'Australia/Sydney',
+        status: 'scheduled',
+      },
+      attendees: [],
+      reminders: [],
+    };
+
+    // Initial GET
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify(detailPayload), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    // POST reminder succeeds
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ reminder: { id: 'rem-1' } }), {
+        status: 201,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    // Follow-up GET fails
+    fetchMock.mockRejectedValueOnce(new Error('network blip'));
+
+    const { rerender } = render(
+      <MeetingCalendar
+        events={[]}
+        calendarEvents={[
+          { id: 'cal-1', title: 'Intake clinic', start: eventStart, status: 'scheduled' },
+        ]}
+        canUpdateEvent
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Agenda' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Intake clinic' }));
+    expect(await screen.findByLabelText('Event details')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add reminder' }));
+    expect(
+      await screen.findByText(
+        'Reminder added. Could not refresh details; reopen to view the latest list.',
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByText('Could not add reminder.')).toBeNull();
+
+    // Server prop refresh supersedes prior optimistic overrides
+    rerender(
+      <MeetingCalendar
+        events={[]}
+        calendarEvents={[
+          {
+            id: 'cal-1',
+            title: 'Server updated clinic',
+            start: eventStart,
+            status: 'scheduled',
+          },
+        ]}
+        canUpdateEvent
+      />,
+    );
+    expect(screen.getByRole('button', { name: 'Server updated clinic' })).toBeTruthy();
+  });
 });

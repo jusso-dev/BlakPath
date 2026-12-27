@@ -254,6 +254,7 @@ describe('calendar service hardening', () => {
     script.results.push(
       [makeEventRow()],
       [{ id: 'mem-1', organisationId: ORG_ID }],
+      [],
       [attendeeRow],
     );
 
@@ -264,6 +265,18 @@ describe('calendar service hardening', () => {
     expect(script.audits).toHaveLength(1);
     expect(script.audits[0]?.action).toBe('calendar.updated');
     expect(script.audits[0]?.inTransaction).toBe(true);
+  });
+
+  it('rejects adding an attendee when the event already holds the maximum count', async () => {
+    const fullAttendees = Array.from({ length: 100 }, (_, i) => ({ id: `att-${i}` }));
+    script.results.push([makeEventRow()], fullAttendees);
+
+    await expect(
+      runWithTenantContext(makeCtx(['calendar:update-any']), () =>
+        addAttendee(EVENT_ID, { email: 'extra@example.test' }),
+      ),
+    ).rejects.toBeInstanceOf(ZodError);
+    expect(script.audits).toHaveLength(0);
   });
 
   it('removes an attendee and audits in transaction', async () => {
@@ -299,7 +312,7 @@ describe('calendar service hardening', () => {
       createdAt: new Date(),
       updatedAt: new Date(),
     };
-    script.results.push([makeEventRow()], [reminderRow]);
+    script.results.push([makeEventRow()], [], [reminderRow]);
 
     const added = await runWithTenantContext(makeCtx(['calendar:update-any']), () =>
       addReminder(EVENT_ID, { minutesBefore: 60, channel: 'email' }),
@@ -316,6 +329,18 @@ describe('calendar service hardening', () => {
     expect(script.ops).toEqual(['select', 'select', 'delete']);
     expect(script.audits).toHaveLength(1);
     expect(script.audits[0]?.inTransaction).toBe(true);
+  });
+
+  it('rejects adding a reminder when the event already holds the maximum count', async () => {
+    const fullReminders = Array.from({ length: 50 }, (_, i) => ({ id: `rem-${i}` }));
+    script.results.push([makeEventRow()], fullReminders);
+
+    await expect(
+      runWithTenantContext(makeCtx(['calendar:update-any']), () =>
+        addReminder(EVENT_ID, { minutesBefore: 30, channel: 'in-app' }),
+      ),
+    ).rejects.toBeInstanceOf(ZodError);
+    expect(script.audits).toHaveLength(0);
   });
 
   it('formats invite email timestamp in the event timezone instead of raw UTC ISO', async () => {

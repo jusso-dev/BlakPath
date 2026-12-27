@@ -1,4 +1,4 @@
-import { and, asc, eq, gte, isNull, lte, or } from 'drizzle-orm';
+import { and, asc, eq, gte, isNull, lte, or, sql } from 'drizzle-orm';
 import { z, ZodError } from 'zod';
 import {
   calendarEventAttendees,
@@ -76,6 +76,8 @@ export async function listCalendarStaffOptions(): Promise<CalendarStaffOption[]>
 
 const CALENDAR_READ = ['calendar:read-any', 'meeting:pack-access'] as const;
 const MAX_REMINDER_LEAD_MS = 7 * 24 * 3_600_000;
+const MAX_ATTENDEES_PER_EVENT = 100;
+const MAX_REMINDERS_PER_EVENT = 50;
 const uuidSchema = z.uuid();
 
 function isUuid(value: string): boolean {
@@ -118,7 +120,7 @@ export async function getCalendarEventDetails(
         ),
       )
       .orderBy(asc(calendarEventAttendees.createdAt))
-      .limit(100),
+      .limit(MAX_ATTENDEES_PER_EVENT),
     scope.db
       .select()
       .from(calendarEventReminders)
@@ -132,7 +134,7 @@ export async function getCalendarEventDetails(
         asc(calendarEventReminders.minutesBefore),
         asc(calendarEventReminders.createdAt),
       )
-      .limit(50),
+      .limit(MAX_REMINDERS_PER_EVENT),
   ]);
   for (const attendee of attendees) scope.assertOwned(attendee);
   for (const reminder of reminders) scope.assertOwned(reminder);
@@ -428,6 +430,25 @@ export async function addAttendee(eventId: string, raw: AddAttendeeInput) {
     }
   }
   return scope.db.transaction(async (tx) => {
+    const existingRows = await tx
+      .select({ id: calendarEventAttendees.id })
+      .from(calendarEventAttendees)
+      .where(
+        scope.where(
+          calendarEventAttendees.organisationId,
+          eq(calendarEventAttendees.eventId, eventId),
+        ),
+      )
+      .limit(MAX_ATTENDEES_PER_EVENT);
+    if (existingRows.length >= MAX_ATTENDEES_PER_EVENT) {
+      throw new ZodError([
+        {
+          code: 'custom',
+          path: ['eventId'],
+          message: `An event can have at most ${MAX_ATTENDEES_PER_EVENT} attendees.`,
+        },
+      ]);
+    }
     const inserted = await tx
       .insert(calendarEventAttendees)
       .values(
@@ -553,6 +574,25 @@ export async function addReminder(eventId: string, raw: AddReminderInput) {
   if (!event) throw new AuthorizationError('POLICY_DENIED');
   const scope = currentScope();
   return scope.db.transaction(async (tx) => {
+    const existingRows = await tx
+      .select({ id: calendarEventReminders.id })
+      .from(calendarEventReminders)
+      .where(
+        scope.where(
+          calendarEventReminders.organisationId,
+          eq(calendarEventReminders.eventId, eventId),
+        ),
+      )
+      .limit(MAX_REMINDERS_PER_EVENT);
+    if (existingRows.length >= MAX_REMINDERS_PER_EVENT) {
+      throw new ZodError([
+        {
+          code: 'custom',
+          path: ['eventId'],
+          message: `An event can have at most ${MAX_REMINDERS_PER_EVENT} reminders.`,
+        },
+      ]);
+    }
     const inserted = await tx
       .insert(calendarEventReminders)
       .values(
@@ -710,6 +750,7 @@ export async function processReminderSweep(input: {
   const horizon = new Date(now.getTime() + MAX_REMINDER_LEAD_MS);
   const scope = scopeFor(organisationId);
 
+  const notifyAtExpr = sql`${calendarEvents.startAt} - make_interval(mins => ${calendarEventReminders.minutesBefore})`;
   const pending = await scope.db
     .select({
       reminderId: calendarEventReminders.id,
@@ -731,8 +772,10 @@ export async function processReminderSweep(input: {
         isNull(calendarEvents.deletedAt),
         gte(calendarEvents.startAt, new Date(now.getTime() - 2 * 3_600_000)),
         lte(calendarEvents.startAt, horizon),
+        sql`${notifyAtExpr} <= ${now.toISOString()}::timestamptz`,
       ),
     )
+    .orderBy(asc(notifyAtExpr))
     .limit(200);
 
   const { createNotification } = await import('@/domains/notifications/service');
