@@ -570,7 +570,14 @@ export async function createApplication(
   return expectRow(row, 'application');
 }
 
-/** Update intake details. Requires `application:update-intake`. */
+const INTAKE_CHANGED =
+  'Someone else changed this case while you were editing. Refresh and try again.';
+
+/**
+ * Update intake details. Requires `application:update-intake`. Refused when a
+ * field in `expected` has changed since the person read it, so an old page cannot
+ * put back a value someone else has corrected.
+ */
 export async function updateIntake(
   id: string,
   rawInput: UpdateIntakeInput,
@@ -579,8 +586,18 @@ export async function updateIntake(
   requirePermission(subjectFromContext(ctx), 'application:update-intake');
 
   const input = updateIntakeSchema.parse(rawInput);
-  const existing = await loadApplication(id);
-  if (!existing) throw new AuthorizationError('POLICY_DENIED');
+  const loaded = await loadApplicationClaimOn(currentScope().db, id);
+  if (!loaded) throw new AuthorizationError('POLICY_DENIED');
+  const existing = loaded.row;
+  const { expected = {} } = input;
+  if (
+    (expected.applicantName !== undefined &&
+      expected.applicantName !== existing.applicantName) ||
+    (expected.priority !== undefined && expected.priority !== existing.priority) ||
+    (expected.clientId !== undefined && expected.clientId !== existing.clientId)
+  ) {
+    throw new ConcurrencyConflictError(INTAKE_CHANGED);
+  }
 
   const scope = currentScope();
   const sealed = await sealApplicationFields(scope.organisationId, id, {
@@ -620,13 +637,23 @@ export async function updateIntake(
     changed.push('clientId');
   }
 
+  await beforeConditionalWrite();
   const stored = await scope.db.transaction(async (tx) => {
     const updated = await tx
       .update(applications)
-      .set(patch)
-      .where(scope.where(applications.organisationId, eq(applications.id, id)))
+      .set({ ...patch, version: nextRowVersion() })
+      .where(
+        liveApplication(
+          scope.where(
+            applications.organisationId,
+            eq(applications.id, id),
+            versionMatches(applications.version, loaded.versionText),
+          ),
+        ),
+      )
       .returning();
-    const saved = expectRow(updated[0], 'application');
+    const saved = updated[0];
+    if (!saved) throw new ConcurrencyConflictError(INTAKE_CHANGED);
 
     const intakeAudit = applicationIntakeAuditMeta({
       beforePriority: existing.priority,

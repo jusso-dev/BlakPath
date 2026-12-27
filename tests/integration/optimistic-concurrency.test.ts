@@ -388,4 +388,71 @@ integration('optimistic concurrency', () => {
       );
     expect(history.filter((row) => row.action === 'record_decision')).toHaveLength(1);
   });
+
+  it('does not let an old page put back a corrected name', async () => {
+    const { rt, ctx } = await staffContext();
+    const run = <T>(work: () => Promise<T>) => rt.tenancy.runWithTenantContext(ctx, work);
+    const { id } = await run(() =>
+      rt.applications.createApplication({ applicantName: 'Name typed in a hurry' }),
+    );
+    await run(() =>
+      rt.applications.updateIntake(id, {
+        applicantName: 'Name as the person gave it',
+        expected: { applicantName: 'Name typed in a hurry' },
+      }),
+    );
+
+    // A colleague's page still shows the first name.
+    await expect(
+      run(() =>
+        rt.applications.updateIntake(id, {
+          applicantName: 'Name typed in a hurry',
+          priority: 'high',
+          expected: { applicantName: 'Name typed in a hurry', priority: 'normal' },
+        }),
+      ),
+    ).rejects.toMatchObject({ code: 'CONCURRENCY_CONFLICT', status: 409 });
+    // Changing only the priority does not clash with the name.
+    const saved = await run(() =>
+      rt.applications.updateIntake(id, {
+        priority: 'high',
+        expected: { priority: 'normal' },
+      }),
+    );
+    expect(saved).toMatchObject({
+      applicantName: 'Name as the person gave it',
+      priority: 'high',
+    });
+    await expect(
+      run(() =>
+        rt.applications.updateIntake(id, {
+          priority: 'low',
+          expected: { clientId: randomUUID() },
+        }),
+      ),
+    ).rejects.toMatchObject({ code: 'CONCURRENCY_CONFLICT' });
+  });
+
+  it('lets one of two simultaneous name changes win', async () => {
+    const { rt, ctx } = await staffContext();
+    const run = <T>(work: () => Promise<T>) => rt.tenancy.runWithTenantContext(ctx, work);
+    const { id } = await run(() =>
+      rt.applications.createApplication({ applicantName: 'First name' }),
+    );
+    const release = holdClaims(2);
+    try {
+      const rename = (applicantName: string) =>
+        run(() =>
+          rt.applications.updateIntake(id, {
+            applicantName,
+            expected: { applicantName: 'First name' },
+          }),
+        );
+      assertOneConflict(
+        await Promise.allSettled([rename('Second name'), rename('Third name')]),
+      );
+    } finally {
+      release();
+    }
+  });
 });

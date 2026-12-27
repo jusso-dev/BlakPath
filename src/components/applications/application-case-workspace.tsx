@@ -207,6 +207,36 @@ function evidenceIcon(status: string) {
   return Clock3;
 }
 
+/** A field being edited, or one just saved whose page data has not caught up. */
+interface Edit {
+  value: string;
+  /** What the person was looking at when they began. Equal to `value` once saved. */
+  from: string;
+  /** The page's saved value at the time. */
+  saved: string;
+}
+
+/** What the field shows: the edit, or the page's value once that is newer. */
+function shown(edit: Edit | null, saved: string): string {
+  if (!edit || (edit.value === edit.from && edit.saved !== saved)) return saved;
+  return edit.value;
+}
+
+/** The value the person was looking at when they began this edit. */
+function seenBefore(edit: Edit | null, saved: string): string {
+  return edit && edit.value !== edit.from ? edit.from : shown(edit, saved);
+}
+
+function edited(current: Edit | null, value: string, saved: string): Edit {
+  return { value, from: seenBefore(current, saved), saved };
+}
+
+function saveDone(edit: Edit | null): Edit | null {
+  if (!edit) return null;
+  const value = edit.value.trim();
+  return { ...edit, value, from: value };
+}
+
 export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
   const router = useRouter();
   const stepUp = useStepUp();
@@ -216,8 +246,13 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
   const [busy, setBusy] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [applicantName, setApplicantName] = useState(props.applicantName);
-  const [priority, setPriority] = useState(props.priority);
+  // Null until edited, so an untouched field always shows the saved value.
+  const [nameEdit, setNameEdit] = useState<Edit | null>(null);
+  const [priorityEdit, setPriorityEdit] = useState<Edit | null>(null);
+  const [clientEdit, setClientEdit] = useState<Edit | null>(null);
+  const applicantName = shown(nameEdit, props.applicantName);
+  const priority = shown(priorityEdit, props.priority);
+  const clientId = shown(clientEdit, props.clientId ?? '');
   const [action, setAction] = useState(props.availableActions[0]?.value ?? '');
   const [transitionNote, setTransitionNote] = useState('');
   const [requestDescription, setRequestDescription] = useState('');
@@ -236,7 +271,6 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
   const [acknowledgedEvidence, setAcknowledgedEvidence] = useState<
     Record<string, boolean>
   >({});
-  const [clientId, setClientId] = useState(props.clientId ?? '');
   const [assigneeUserId, setAssigneeUserId] = useState('');
   const [pauseReason, setPauseReason] =
     useState<CommunicationPauseReason>('sorry_business');
@@ -354,6 +388,7 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
     key: string,
     body: Record<string, unknown>,
     successMessage: string,
+    onConflict?: () => void,
   ): Promise<boolean> {
     setBusy(key);
     setError(null);
@@ -365,6 +400,10 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
         body: JSON.stringify(body),
       });
       if (!response.ok) {
+        if (response.status === 409 && onConflict) {
+          onConflict();
+          return false;
+        }
         const conflict = await readConflictMessage(response);
         setError(
           conflict ??
@@ -382,6 +421,47 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
       return false;
     } finally {
       setBusy(null);
+    }
+  }
+
+  /** Someone else saved first. Show what they saved instead of the old values. */
+  function showLatestIntake() {
+    setNameEdit(null);
+    setPriorityEdit(null);
+    setClientEdit(null);
+    setError(
+      'Someone else changed this while you were editing, so your change was not saved. The latest details are shown. Check them, then make your change again.',
+    );
+    router.refresh();
+  }
+
+  /** Send only what the person changed, with the values they were looking at. */
+  async function saveIntake() {
+    const name = nameEdit && nameEdit.value.trim() !== nameEdit.from ? nameEdit : null;
+    const handling =
+      priorityEdit && priorityEdit.value !== priorityEdit.from ? priorityEdit : null;
+    if (!name && !handling) {
+      setError(null);
+      setMessage('No changes to save.');
+      return;
+    }
+    const saved = await mutate(
+      'intake',
+      {
+        operation: 'update_intake',
+        ...(name ? { applicantName: name.value } : {}),
+        ...(handling ? { priority: handling.value } : {}),
+        expected: {
+          ...(name ? { applicantName: name.from } : {}),
+          ...(handling ? { priority: handling.from } : {}),
+        },
+      },
+      'Intake details saved.',
+      showLatestIntake,
+    );
+    if (saved) {
+      setNameEdit(saveDone);
+      setPriorityEdit(saveDone);
     }
   }
 
@@ -572,11 +652,7 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
                 className="mt-5 grid gap-4 sm:grid-cols-[minmax(0,1fr)_12rem_auto] sm:items-end print:hidden"
                 onSubmit={async (event) => {
                   event.preventDefault();
-                  await mutate(
-                    'intake',
-                    { operation: 'update_intake', applicantName, priority },
-                    'Intake details saved.',
-                  );
+                  await saveIntake();
                 }}
               >
                 <div className="grid gap-2">
@@ -584,7 +660,11 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
                   <Input
                     id="case-applicant-name"
                     value={applicantName}
-                    onChange={(event) => setApplicantName(event.target.value)}
+                    onChange={(event) =>
+                      setNameEdit(
+                        edited(nameEdit, event.target.value, props.applicantName),
+                      )
+                    }
                     required
                     maxLength={200}
                   />
@@ -594,7 +674,11 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
                   <select
                     id="case-priority"
                     value={priority}
-                    onChange={(event) => setPriority(event.target.value)}
+                    onChange={(event) =>
+                      setPriorityEdit(
+                        edited(priorityEdit, event.target.value, props.priority),
+                      )
+                    }
                     className="border-input bg-surface h-10 rounded-md border px-3 text-sm"
                   >
                     <option value="low">Low</option>
@@ -645,11 +729,19 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
               onSubmit={async (event) => {
                 event.preventDefault();
                 if (!clientId) return;
-                await mutate(
+                const saved = await mutate(
                   'client',
-                  { operation: 'update_intake', clientId },
+                  {
+                    operation: 'update_intake',
+                    clientId,
+                    expected: {
+                      clientId: seenBefore(clientEdit, props.clientId ?? '') || null,
+                    },
+                  },
                   'Client linked to this case.',
+                  showLatestIntake,
                 );
+                if (saved) setClientEdit(saveDone);
               }}
             >
               <div className="grid gap-2">
@@ -658,7 +750,11 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
                   id="case-client"
                   value={clientId}
                   disabled={!hydrated}
-                  onChange={(event) => setClientId(event.target.value)}
+                  onChange={(event) =>
+                    setClientEdit(
+                      edited(clientEdit, event.target.value, props.clientId ?? ''),
+                    )
+                  }
                   className="border-input bg-surface h-10 rounded-md border px-3 text-sm"
                 >
                   <option value="">Not linked yet</option>

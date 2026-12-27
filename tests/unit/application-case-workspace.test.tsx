@@ -119,29 +119,89 @@ describe('application case workspace', () => {
     expect(screen.getByText('Ada Jones')).toBeTruthy();
   });
 
-  it('saves intake as a human edit and reports a permission refusal', async () => {
-    const fetchMock = vi.mocked(fetch);
-    fetchMock.mockResolvedValueOnce(new Response(null, { status: 403 }));
-    render(workspace());
+  describe('editing intake details', () => {
+    const nameBox = () => screen.getByLabelText<HTMLInputElement>('Name as provided');
+    const priorityBox = () =>
+      screen.getByLabelText<HTMLSelectElement>('Handling priority');
+    const change = (box: HTMLElement, value: string) =>
+      fireEvent.change(box, { target: { value } });
+    const save = () =>
+      fireEvent.click(screen.getByRole('button', { name: 'Save details' }));
+    const sent = () => {
+      const [, init] = vi.mocked(fetch).mock.calls.at(-1) ?? [];
+      return JSON.parse(String(init?.body)) as unknown;
+    };
 
-    fireEvent.click(screen.getByRole('button', { name: 'Save details' }));
-    expect(await screen.findByText(/do not have permission/i)).toBeTruthy();
+    it('sends only what the person changed, and reports a refusal', async () => {
+      const fetchMock = vi.mocked(fetch);
+      fetchMock.mockResolvedValueOnce(new Response(null, { status: 403 }));
+      render(workspace());
 
-    fetchMock.mockResolvedValueOnce(new Response('{}', { status: 200 }));
-    fireEvent.click(screen.getByRole('button', { name: 'Save details' }));
-    expect(await screen.findByText('Intake details saved.')).toBeTruthy();
-    expect(fetchMock).toHaveBeenLastCalledWith(
-      '/api/applications/app-1',
-      expect.objectContaining({
-        method: 'PATCH',
-        body: JSON.stringify({
-          operation: 'update_intake',
-          applicantName: 'Ada Jones',
-          priority: 'normal',
-        }),
-      }),
-    );
-    expect(navigation.refresh).toHaveBeenCalled();
+      change(priorityBox(), 'high');
+      save();
+      expect(await screen.findByText(/do not have permission/i)).toBeTruthy();
+      expect(priorityBox().value).toBe('high');
+
+      fetchMock.mockResolvedValueOnce(new Response('{}', { status: 200 }));
+      save();
+      expect(await screen.findByText('Intake details saved.')).toBeTruthy();
+      expect(sent()).toEqual({
+        operation: 'update_intake',
+        priority: 'high',
+        expected: { priority: 'normal' },
+      });
+      expect(navigation.refresh).toHaveBeenCalled();
+    });
+
+    it('sends nothing when nothing changed', () => {
+      render(workspace());
+      save();
+      expect(screen.getByText('No changes to save.')).toBeTruthy();
+      expect(fetch).not.toHaveBeenCalled();
+    });
+
+    it('shows a colleague’s change in a field the person has not touched', async () => {
+      vi.mocked(fetch).mockResolvedValue(new Response('{}', { status: 200 }));
+      const { rerender } = render(workspace());
+      change(priorityBox(), 'high');
+      rerender(workspace({ applicantName: 'Ada Yunupiŋu' }));
+      expect(nameBox().value).toBe('Ada Yunupiŋu');
+      expect(priorityBox().value).toBe('high');
+      save();
+      expect(await screen.findByText('Intake details saved.')).toBeTruthy();
+      expect(sent()).not.toHaveProperty('applicantName');
+    });
+
+    it('keeps the saved value on screen, then follows later changes', async () => {
+      vi.mocked(fetch).mockResolvedValue(new Response('{}', { status: 200 }));
+      const { rerender } = render(workspace());
+      change(nameBox(), 'Ada Marika ');
+      save();
+      expect(await screen.findByText('Intake details saved.')).toBeTruthy();
+      expect(nameBox().value).toBe('Ada Marika');
+      rerender(workspace({ applicantName: 'Ada Marika' }));
+      rerender(workspace({ applicantName: 'Ada Marika-Jones' }));
+      expect(nameBox().value).toBe('Ada Marika-Jones');
+
+      change(nameBox(), 'Ada M Jones');
+      save();
+      await screen.findByText('Intake details saved.');
+      expect(sent()).toMatchObject({ expected: { applicantName: 'Ada Marika-Jones' } });
+    });
+
+    it('shows the latest details when someone else saved first', async () => {
+      vi.mocked(fetch).mockResolvedValue(new Response('{}', { status: 409 }));
+      const { rerender } = render(workspace());
+      change(nameBox(), 'Ada Marika');
+      // The page refreshes for another reason while the person is typing.
+      rerender(workspace({ applicantName: 'Ada Yunupiŋu' }));
+      expect(nameBox().value).toBe('Ada Marika');
+      save();
+      expect(await screen.findByText(/your change was not saved/i)).toBeTruthy();
+      expect(sent()).toMatchObject({ expected: { applicantName: 'Ada Jones' } });
+      expect(nameBox().value).toBe('Ada Yunupiŋu');
+      expect(navigation.refresh).toHaveBeenCalled();
+    });
   });
 
   it('records the next step the person chose', async () => {

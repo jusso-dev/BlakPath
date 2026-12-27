@@ -52,8 +52,17 @@ export const updateIntakeSchema = z
     intake: intakeSchema.optional(),
     /** Link (or replace) the owning client record. Must belong to the tenant. */
     clientId: z.uuid().optional(),
-    /** Optimistic-concurrency guard: the version the caller last read. */
-    expectedUpdatedAt: z.coerce.date().optional(),
+    /**
+     * What the person saw before editing. A field that no longer holds this value
+     * was changed by someone else, and the update is refused.
+     */
+    expected: z
+      .object({
+        applicantName: z.string().max(200).optional(),
+        priority: z.enum(APPLICATION_PRIORITIES).optional(),
+        clientId: z.uuid().nullable().optional(),
+      })
+      .optional(),
   })
   .refine(
     (value) =>
