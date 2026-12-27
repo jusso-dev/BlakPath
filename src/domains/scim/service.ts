@@ -12,6 +12,12 @@ import {
 } from '@/db/schema';
 import { recordAudit } from '@/domains/audit/service';
 import { parseBearer } from '@/domains/api-keys/keys';
+import {
+  isOnlyActiveAdministrator,
+  lockMembershipAccess,
+  ORGANISATION_ADMIN_SLUG,
+  withdrawPendingInvitations,
+} from '@/domains/memberships/access-lock';
 import { AuthorizationError } from '@/lib/permissions/errors';
 import { enforceScimRateLimit } from './rate-limit';
 import { diffRoleIds, mapGroupsToRoles, scimControllableRoles } from './roles';
@@ -35,7 +41,7 @@ export interface ScimPrincipal {
   readonly allowOrganisationAdmin: boolean;
 }
 
-const ORGANISATION_ADMIN_SLUG = 'organisation-admin';
+const SCIM_ACTOR = { actorUserId: null, actingRole: 'scim' } as const;
 
 function displayName(input: ScimUserInput): string {
   const formatted = input.name?.formatted?.trim();
@@ -118,25 +124,31 @@ function assertSameOrg(auth: ScimPrincipal, pathOrganisationId: string): void {
   }
 }
 
-async function soleActiveAdministrator(
-  tx: DbTx,
+/** The person's membership of this organisation. Call with the access lock held. */
+async function findMembership(tx: DbTx, organisationId: string, userId: string) {
+  const [membership] = await tx
+    .select({ id: memberships.id, status: memberships.status })
+    .from(memberships)
+    .where(
+      and(eq(memberships.organisationId, organisationId), eq(memberships.userId, userId)),
+    )
+    .limit(1);
+  return membership;
+}
+
+async function auditRefusedReinstatement(
   organisationId: string,
   membershipId: string,
-): Promise<boolean> {
-  const rows = await tx
-    .select({ membershipId: memberships.id })
-    .from(memberships)
-    .innerJoin(membershipRoles, eq(membershipRoles.membershipId, memberships.id))
-    .innerJoin(roles, eq(membershipRoles.roleId, roles.id))
-    .where(
-      and(
-        eq(memberships.organisationId, organisationId),
-        eq(memberships.status, 'active'),
-        eq(roles.slug, ORGANISATION_ADMIN_SLUG),
-      ),
-    );
-  const ids = new Set(rows.map((row) => row.membershipId));
-  return ids.size <= 1 && ids.has(membershipId);
+): Promise<void> {
+  await recordAudit({
+    action: 'membership.reinstated',
+    resourceType: 'membership',
+    resourceId: membershipId,
+    result: 'denied',
+    reason: 'scim',
+    organisationId,
+    ...SCIM_ACTOR,
+  });
 }
 
 /** Sessions are not tenant-scoped, so ending access also ends the user's cookies. */
@@ -198,7 +210,7 @@ async function replaceScimRoles(
     currentIds.includes(adminRoleId) &&
     !nextDesired.has(adminRoleId) &&
     membershipStatus === 'active' &&
-    (await soleActiveAdministrator(tx, organisationId, membershipId))
+    (await isOnlyActiveAdministrator(tx, organisationId, membershipId))
   ) {
     nextDesired.add(adminRoleId);
   }
@@ -322,36 +334,16 @@ export async function provisionScimUser(
   const foundUserId = await findUserId(email);
   const userId = foundUserId ?? uuidv7();
 
-  // A user created here has no membership yet. The insert joins the
-  // provisioning transaction below so it rolls back with the audit.
-  const [existing] = foundUserId
-    ? await db
-        .select({ id: memberships.id, status: memberships.status })
-        .from(memberships)
-        .where(
-          and(
-            eq(memberships.organisationId, organisationId),
-            eq(memberships.userId, foundUserId),
-          ),
-        )
-        .limit(1)
-    : [];
-
-  if (existing?.status === 'revoked') {
-    await recordAudit({
-      action: 'membership.reinstated',
-      resourceType: 'membership',
-      resourceId: existing.id,
-      result: 'denied',
-      reason: 'scim',
-      organisationId,
-      actorUserId: null,
-      actingRole: 'scim',
-    });
-    throw new AuthorizationError('POLICY_DENIED');
-  }
-
+  // Everything commits together: a user created here rolls back with the audit.
   const outcome = await db.transaction(async (tx) => {
+    await lockMembershipAccess(tx, organisationId);
+    const existing = foundUserId
+      ? await findMembership(tx, organisationId, foundUserId)
+      : undefined;
+    if (existing?.status === 'revoked') {
+      return { membershipId: existing.id, refused: true };
+    }
+
     if (!foundUserId) {
       await tx.insert(users).values({
         id: userId,
@@ -365,7 +357,7 @@ export async function provisionScimUser(
       existing &&
       existing.status === 'active' &&
       nextStatus !== 'active' &&
-      (await soleActiveAdministrator(tx, organisationId, existing.id))
+      (await isOnlyActiveAdministrator(tx, organisationId, existing.id))
     ) {
       throw new AuthorizationError('POLICY_DENIED');
     }
@@ -386,6 +378,7 @@ export async function provisionScimUser(
       });
     }
     if (!membershipId) throw new AuthorizationError('POLICY_DENIED');
+    await withdrawPendingInvitations(tx, organisationId, userId, SCIM_ACTOR);
 
     const changes = await replaceScimRoles(
       tx,
@@ -436,8 +429,12 @@ export async function provisionScimUser(
         tx,
       );
     }
-    return { membershipId };
+    return { membershipId, refused: false };
   });
+  if (outcome.refused) {
+    await auditRefusedReinstatement(organisationId, outcome.membershipId);
+    throw new AuthorizationError('POLICY_DENIED');
+  }
 
   return {
     id: outcome.membershipId,
@@ -458,57 +455,32 @@ export async function setScimUserActive(
   const userId = await findUserId(normalised);
   if (!userId) throw new AuthorizationError('POLICY_DENIED');
 
-  const [membership] = await db
-    .select({ id: memberships.id, status: memberships.status })
-    .from(memberships)
-    .where(
-      and(
-        eq(memberships.organisationId, auth.organisationId),
-        eq(memberships.userId, userId),
-      ),
-    )
-    .limit(1);
-  if (!membership) throw new AuthorizationError('POLICY_DENIED');
-
-  if (membership.status === 'revoked') {
-    if (active) {
-      await recordAudit({
-        action: 'membership.reinstated',
-        resourceType: 'membership',
-        resourceId: membership.id,
-        result: 'denied',
-        reason: 'scim',
-        organisationId: auth.organisationId,
-        actorUserId: null,
-        actingRole: 'scim',
-      });
+  const nextStatus = active ? 'active' : 'suspended';
+  const refusedMembershipId = await db.transaction(async (tx) => {
+    await lockMembershipAccess(tx, auth.organisationId);
+    const membership = await findMembership(tx, auth.organisationId, userId);
+    if (!membership) throw new AuthorizationError('POLICY_DENIED');
+    if (membership.status === 'revoked' && active) return membership.id;
+    if (membership.status === 'active' && active) return null;
+    if (
+      !active &&
+      (await isOnlyActiveAdministrator(tx, auth.organisationId, membership.id))
+    ) {
       throw new AuthorizationError('POLICY_DENIED');
     }
-    await db.transaction(async (tx) => {
-      const revokedSessionIds = await deleteUserSessions(tx, userId);
-      await auditSessionRevokes(tx, auth.organisationId, revokedSessionIds);
-    });
-    return;
-  }
 
-  if (!active && membership.status === 'active') {
-    const blocked = await db.transaction(async (tx) =>
-      soleActiveAdministrator(tx, auth.organisationId, membership.id),
-    );
-    if (blocked) throw new AuthorizationError('POLICY_DENIED');
-  }
-
-  const nextStatus = active ? 'active' : 'suspended';
-  if (membership.status === nextStatus && active) return;
-
-  await db.transaction(async (tx) => {
-    await tx
-      .update(memberships)
-      .set({ status: nextStatus })
-      .where(eq(memberships.id, membership.id));
+    // Directory delete is final, so suspending a removed person only ends sessions.
+    const changed = membership.status !== 'revoked' && membership.status !== nextStatus;
+    if (changed) {
+      await tx
+        .update(memberships)
+        .set({ status: nextStatus })
+        .where(eq(memberships.id, membership.id));
+    }
+    await withdrawPendingInvitations(tx, auth.organisationId, userId, SCIM_ACTOR);
     const revokedSessionIds = active ? [] : await deleteUserSessions(tx, userId);
     await auditSessionRevokes(tx, auth.organisationId, revokedSessionIds);
-    if (membership.status !== nextStatus) {
+    if (changed) {
       await recordAudit(
         {
           action: active ? 'membership.reinstated' : 'membership.suspended',
@@ -517,13 +489,17 @@ export async function setScimUserActive(
           result: 'success',
           reason: 'scim',
           organisationId: auth.organisationId,
-          actorUserId: null,
-          actingRole: 'scim',
+          ...SCIM_ACTOR,
         },
         tx,
       );
     }
+    return null;
   });
+  if (refusedMembershipId) {
+    await auditRefusedReinstatement(auth.organisationId, refusedMembershipId);
+    throw new AuthorizationError('POLICY_DENIED');
+  }
 }
 
 /**
@@ -540,32 +516,21 @@ export async function revokeScimUser(
   const userId = await findUserId(normalised);
   if (!userId) throw new AuthorizationError('POLICY_DENIED');
 
-  const [membership] = await db
-    .select({ id: memberships.id, status: memberships.status })
-    .from(memberships)
-    .where(
-      and(
-        eq(memberships.organisationId, auth.organisationId),
-        eq(memberships.userId, userId),
-      ),
-    )
-    .limit(1);
-  if (!membership) throw new AuthorizationError('POLICY_DENIED');
-
-  if (membership.status === 'active') {
-    const blocked = await db.transaction(async (tx) =>
-      soleActiveAdministrator(tx, auth.organisationId, membership.id),
-    );
-    if (blocked) throw new AuthorizationError('POLICY_DENIED');
-  }
-
   await db.transaction(async (tx) => {
+    await lockMembershipAccess(tx, auth.organisationId);
+    const membership = await findMembership(tx, auth.organisationId, userId);
+    if (!membership) throw new AuthorizationError('POLICY_DENIED');
+    if (await isOnlyActiveAdministrator(tx, auth.organisationId, membership.id)) {
+      throw new AuthorizationError('POLICY_DENIED');
+    }
+
     if (membership.status !== 'revoked') {
       await tx
         .update(memberships)
         .set({ status: 'revoked' })
         .where(eq(memberships.id, membership.id));
     }
+    await withdrawPendingInvitations(tx, auth.organisationId, userId, SCIM_ACTOR);
     const revokedSessionIds = await deleteUserSessions(tx, userId);
     await auditSessionRevokes(tx, auth.organisationId, revokedSessionIds);
     if (membership.status !== 'revoked') {

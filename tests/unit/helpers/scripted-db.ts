@@ -83,6 +83,8 @@ export function scriptedDatabase() {
       script.ops.push('delete');
       return chain();
     },
+    // Raw statements here are advisory locks, which have no result to script.
+    execute: () => Promise.resolve([]),
     // Each transaction gets its own handle over the same scripted surface, so
     // a test can tell whether an audit write was handed the open transaction.
     // Throwing inside the callback rejects, as a rolled-back transaction would.
