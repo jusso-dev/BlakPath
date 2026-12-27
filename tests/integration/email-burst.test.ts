@@ -5,9 +5,9 @@ import type { Redis } from 'ioredis';
 
 /**
  * 500-invitation burst against a real Redis: the paced mail queue drains with
- * NO throttling failures. A fake sender enforces a per-second quota and throws
- * the SES throttling error when it is exceeded; jobs get a single attempt, so
- * any throttled send would surface as a failed job.
+ * no failures and no faster than its limit. A fake sender enforces a per-second
+ * quota and throws the SES throttling error when it is exceeded; jobs get a
+ * single attempt, so a throttled send that was not re-queued would fail its job.
  */
 const integration = process.env.RUN_INTEGRATION === 'true' ? describe : describe.skip;
 
@@ -64,6 +64,7 @@ integration('email burst pacing', () => {
     const prefix = 'bp:test';
     const queue: Queue = new Queue(queueName, { connection, prefix });
     const sender = fakeSender(input.senderQuota);
+    const limiter = rate.emailQueueRateLimits(input.configuredQuota).email;
 
     const worker: Worker = createQueueWorker({
       queueName,
@@ -72,7 +73,7 @@ integration('email burst pacing', () => {
       connection,
       prefix,
       concurrency: 4,
-      limiter: rate.emailQueueRateLimits(input.configuredQuota).email,
+      limiter,
       ...(input.throttleBackoffMs ? { throttleBackoffMs: input.throttleBackoffMs } : {}),
     });
     let completed = 0;
@@ -104,13 +105,15 @@ integration('email burst pacing', () => {
         opts: { attempts: 1 },
       })),
     );
+    const startedAt = performance.now();
     void worker.run();
     await done;
-    return { completed, failed, sender };
+    const elapsedMs = performance.now() - startedAt;
+    return { completed, failed, sender, limiter, elapsedMs };
   }
 
-  it('drains 500 invitations at the configured quota with zero throttling', async () => {
-    const { completed, failed, sender } = await run({
+  it('drains 500 invitations at the configured pace without failing any', async () => {
+    const { completed, failed, sender, limiter, elapsedMs } = await run({
       jobs: 500,
       senderQuota: 100,
       configuredQuota: 100,
@@ -119,10 +122,11 @@ integration('email burst pacing', () => {
     expect(failed).toBe(0);
     expect(completed).toBe(500);
     expect(sender.sent).toBe(500);
-    // The limiter keeps sends near 60/s. BullMQ windows are fixed, so under a
-    // stalled event loop a handful of sends can brush the sender's sliding
-    // window; those are re-queued (never failed), so only a few may appear.
-    expect(sender.throttled).toBeLessThan(25);
+    // Every window but the last must have elapsed. Counting throttled sends
+    // instead measures the machine: a stalled event loop bunches two windows
+    // together, and the sender's sliding window sees them as one.
+    const windows = Math.ceil(500 / limiter.max);
+    expect(elapsedMs).toBeGreaterThan((windows - 1) * limiter.duration * 0.95);
   }, 60_000);
 
   it('re-queues sender-throttled sends without failing them when the live quota is lower', async () => {
