@@ -13,6 +13,7 @@ import { currentScope, scopeFor } from '@/db/tenant-db';
 import { expectRow } from '@/db/expect-row';
 import { auditReason } from '@/domains/audit/hash';
 import { recordAudit } from '@/domains/audit/service';
+import { logger } from '@/lib/observability/logger';
 import { requireTenantContext } from '@/lib/tenancy/context';
 import {
   requireAny,
@@ -524,9 +525,13 @@ export async function removeAttendee(attendeeId: string): Promise<void> {
 /**
  * Email invitations to attendees holding an email address (no app account).
  * Queued through the Email queue (SES in prod) — plain text, no bearer links,
- * reply by signing in. Returns invited count.
+ * reply by signing in. Every call sends the event as it is now, so staff can tell
+ * guests about a change. If the queue is unavailable the rest are left, and
+ * counted in `notQueued` so the caller can say so.
  */
-export async function inviteAttendees(eventId: string): Promise<{ invited: number }> {
+export async function inviteAttendees(
+  eventId: string,
+): Promise<{ invited: number; notQueued: number }> {
   const ctx = requireTenantContext();
   requirePermission(subjectFromContext(ctx), 'calendar:update-any');
   const event = await loadEvent(eventId);
@@ -543,23 +548,29 @@ export async function inviteAttendees(eventId: string): Promise<{ invited: numbe
     )
     .limit(100);
   const { queueTenantEmail } = await import('@/lib/email/queue');
+  const guests = attendees.flatMap((a) => (a.email && !a.userId ? [a.email] : []));
+  const when = formatEventTime(event.startAt, event.timezone);
   let invited = 0;
-  for (const a of attendees) {
-    if (!a.email || a.userId) continue;
-    const when = formatEventTime(event.startAt, event.timezone);
-    await queueTenantEmail({
-      organisationId: scope.organisationId,
-      correlationId: ctx.correlationId,
-      to: a.email,
-      subject: `Invitation: ${event.title}`,
-      text: [
-        `You are invited: ${event.title}.`,
-        `When: ${when}${event.location ? ` at ${event.location}` : ''}.`,
-        'Sign in to BlakPath to respond.',
-      ].join('\n'),
-      jobId: `event-invite:${a.id}`,
-    });
-    invited += 1;
+  try {
+    for (const to of guests) {
+      await queueTenantEmail({
+        organisationId: scope.organisationId,
+        correlationId: ctx.correlationId,
+        to,
+        subject: `Invitation: ${event.title}`,
+        text: [
+          `You are invited: ${event.title}.`,
+          `When: ${when}${event.location ? ` at ${event.location}` : ''}.`,
+          'Sign in to BlakPath to respond.',
+        ].join('\n'),
+      });
+      invited += 1;
+    }
+  } catch (err) {
+    logger.error(
+      { err, organisationId: scope.organisationId, eventId, invited },
+      'calendar invitations not queued',
+    );
   }
   await recordAudit({
     action: 'calendar.updated',
@@ -569,7 +580,7 @@ export async function inviteAttendees(eventId: string): Promise<{ invited: numbe
     reason: 'calendar.attendees_invited',
     after: { data: { invited }, allow: ['invited'] },
   });
-  return { invited };
+  return { invited, notQueued: guests.length - invited };
 }
 
 export async function addReminder(eventId: string, raw: AddReminderInput) {

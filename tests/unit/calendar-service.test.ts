@@ -365,7 +365,7 @@ describe('calendar service hardening', () => {
     const res = await runWithTenantContext(makeCtx(['calendar:update-any']), () =>
       inviteAttendees(EVENT_ID),
     );
-    expect(res).toEqual({ invited: 1 });
+    expect(res).toEqual({ invited: 1, notQueued: 0 });
     expect(emailQueueSpy).toHaveBeenCalledTimes(1);
     const call = emailQueueSpy.mock.calls[0]?.[0] as { text: string };
     expect(call.text).toContain('9:15 am AEDT');
