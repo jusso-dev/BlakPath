@@ -12,7 +12,7 @@ correspondence or record contents in any report.
 
 Use GitHub private vulnerability reporting:
 
-<https://github.com/yumaitau/BlakPath/security/advisories/new>
+<https://github.com/jusso-dev/BlakPath/security/advisories/new>
 
 If that page is unavailable, contact a repository administrator listed in
 [`.github/CODEOWNERS`](.github/CODEOWNERS) and ask them to open a private

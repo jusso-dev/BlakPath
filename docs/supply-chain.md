@@ -42,7 +42,7 @@ GHSA-q7rr-3cgh-j5r3 (OpenTelemetry Prometheus exporter crash) was ignored until 
 
 Removed because nothing imports them: `react-hook-form`, `@hookform/resolvers`, `@radix-ui/react-tabs`, `@radix-ui/react-toast`. `@radix-ui/react-dialog` stays: `src/components/auth/session-watch.tsx` imports it.
 
-Component-test libraries (`@testing-library/react`, `@testing-library/dom`, `jsdom`) are in use: `tests/unit/session-watch.test.ts` runs in the jsdom Vitest environment and imports `@testing-library/react`. They need no Knip or depcheck ignore. Wider component-test coverage stays on [#75](https://github.com/yumaitau/BlakPath/issues/75).
+Component-test libraries (`@testing-library/react`, `@testing-library/dom`, `jsdom`) are in use: `tests/unit/session-watch.test.ts` runs in the jsdom Vitest environment and imports `@testing-library/react`. They need no Knip or depcheck ignore. Wider component-test coverage stays on [#75](https://github.com/jusso-dev/BlakPath/issues/75).
 
 These references are real, but the tools cannot see them. They are ignored so the gate does not report them as unused:
 
@@ -91,4 +91,4 @@ OpenTelemetry `sdk-node`, the OTLP exporter, and auto-instrumentations are on th
 
 GitHub Actions in `.github/workflows` are pinned to a 40-character commit SHA, with the tag in a comment. Workflow runner labels are unchanged.
 
-Local and example images use a version tag or digest. Production web and worker defaults are `ghcr.io/yumaitau/blakpath:0.1.0` and `ghcr.io/yumaitau/blakpath-worker:0.1.0`. Set `WEB_IMAGE` and `WORKER_IMAGE` to the digest that a release actually published. MinIO and `mc` use the digest-pinned `pgsty/silo` image (RELEASE.2026-12-16T00-00-00Z, which fixes CVE-2026-156782; see `docker-compose.yml`). The Chainguard MinIO builds do not contain that fix.
+Local and example images use a version tag or digest. Production web and worker defaults are `ghcr.io/jusso-dev/blakpath:0.1.0` and `ghcr.io/jusso-dev/blakpath-worker:0.1.0`. Set `WEB_IMAGE` and `WORKER_IMAGE` to the digest that a release actually published. MinIO and `mc` use the digest-pinned `pgsty/silo` image (RELEASE.2026-12-16T00-00-00Z, which fixes CVE-2026-156782; see `docker-compose.yml`). The Chainguard MinIO builds do not contain that fix.

@@ -6,9 +6,9 @@ source of truth. Apply a change with:
 
 ```sh
 # First time
-gh api -X POST repos/yumaitau/BlakPath/rulesets --input .github/rulesets/main.json
-# Later changes (id from `gh api repos/yumaitau/BlakPath/rulesets`)
-gh api -X PUT repos/yumaitau/BlakPath/rulesets/<id> --input .github/rulesets/main.json
+gh api -X POST repos/jusso-dev/BlakPath/rulesets --input .github/rulesets/main.json
+# Later changes (id from `gh api repos/jusso-dev/BlakPath/rulesets`)
+gh api -X PUT repos/jusso-dev/BlakPath/rulesets/<id> --input .github/rulesets/main.json
 ```
 
 ## What it enforces
