@@ -1,5 +1,6 @@
 import { insertSealedCorrespondence } from '@/lib/encryption/tenant-fields';
 import { addJob, QueueName } from '@/lib/queues';
+import { withinDeadline } from '@/lib/queues/requeue';
 
 /**
  * Tenant invitation email enqueue.
@@ -39,21 +40,28 @@ export function invitationEmailJobId(input: QueueInvitationEmailInput): string {
     : `${jobName}:${input.invitationId}`;
 }
 
+/**
+ * Rejects if the queue does not answer in time. The invitation is already saved
+ * and keeps its sealed link until it is emailed, so the sweep in
+ * `invitation-sweep.ts` picks up one that never reached the queue.
+ */
 export async function queueInvitationEmail(
   input: QueueInvitationEmailInput,
 ): Promise<void> {
   if (!input.invitationId) {
     throw new Error('Invitation email job is missing invitationId');
   }
-  await addJob(
-    QueueName.Email,
-    INVITATION_EMAIL_JOB[input.kind],
-    {
-      organisationId: input.organisationId,
-      correlationId: input.correlationId,
-      invitationId: input.invitationId,
-    },
-    { jobId: invitationEmailJobId(input) },
+  await withinDeadline(
+    addJob(
+      QueueName.Email,
+      INVITATION_EMAIL_JOB[input.kind],
+      {
+        organisationId: input.organisationId,
+        correlationId: input.correlationId,
+        invitationId: input.invitationId,
+      },
+      { jobId: invitationEmailJobId(input) },
+    ),
   );
 }
 

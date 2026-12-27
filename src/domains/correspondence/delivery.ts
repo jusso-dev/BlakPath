@@ -5,7 +5,8 @@ import { scopeFor } from '@/db/tenant-db';
 import { sendEmail } from '@/lib/email/mailer';
 import { openCorrespondence } from '@/lib/encryption/tenant-fields';
 import { logger } from '@/lib/observability/logger';
-import { addJob, getQueue, QueueName } from '@/lib/queues';
+import { addJob, QueueName } from '@/lib/queues';
+import { clearFinishedJob, withinDeadline } from '@/lib/queues/requeue';
 
 /**
  * Emailing a case letter.
@@ -23,33 +24,12 @@ import { addJob, getQueue, QueueName } from '@/lib/queues';
 /** Long enough that a letter being delivered normally is left alone. */
 export const LETTER_STALE_MS = 5 * 60 * 1000;
 
-/** A letter that failed every attempt is tried again after this, until its link expires. */
-export const LETTER_RETRY_MS = 60 * 60 * 1000;
-
-/** The queue client waits indefinitely while Redis is down, so stop waiting here. */
-export const QUEUE_WAIT_MS = 5_000;
-
 const SWEEP_BATCH = 200;
 
 interface LetterRef {
   organisationId: string;
   correlationId: string;
   messageId: string;
-}
-
-async function withinDeadline<T>(work: Promise<T>): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(
-      () => reject(new Error('The email queue did not answer in time')),
-      QUEUE_WAIT_MS,
-    );
-  });
-  try {
-    return await Promise.race([work, deadline]);
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 /**
@@ -82,21 +62,9 @@ export async function queueLetter(letter: LetterRef): Promise<void> {
   }
 }
 
-/**
- * Queue a waiting letter again. A finished job keeps its id, and adding the same
- * id does nothing, so it is removed first. A job that will still run is left.
- */
+/** Queue a waiting letter again, unless its job will still run. */
 async function requeueLetter(letter: LetterRef, now: Date): Promise<boolean> {
-  const job = await getQueue(QueueName.Email).getJob(letter.messageId);
-  if (job) {
-    const state = await job.getState();
-    if (state === 'failed') {
-      if (now.getTime() - (job.finishedOn ?? 0) < LETTER_RETRY_MS) return false;
-    } else if (state !== 'completed' && state !== 'unknown') {
-      return false;
-    }
-    await job.remove();
-  }
+  if (!(await clearFinishedJob(QueueName.Email, letter.messageId, now))) return false;
   await addLetterJob(letter);
   return true;
 }
