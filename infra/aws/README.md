@@ -17,6 +17,10 @@ with resources owned by the production environment.
   of a purged key, and `s3:DeleteObject` alone only writes a delete marker on a
   versioned bucket. The matching statement for a client's own key
   policy is in `docs/customer-held-keys.md`.
+- `key-replacement-access.example.yaml` is temporary. It lets the worker copy one
+  organisation's stored files while that organisation's CMK is replaced. Deploy
+  it before the replacement and delete the stack afterwards. See
+  `docs/key-lifecycle.md`.
 - `unused-access-analyzer.example.yaml` creates an account unused-access
   analyzer when one does not already exist. Review findings per role using
   `unused-access-review.md`. Do not treat a finding as permission to add an

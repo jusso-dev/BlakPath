@@ -339,6 +339,36 @@ describe('EKS Pod Identity roles', () => {
     expect(workerStatements.get('TenantEnvelopeKeys')).not.toContain('key_health');
   });
 
+  it('gives the worker one tenant file access only while its key is replaced', () => {
+    const template = read('infra/aws/key-replacement-access.example.yaml');
+    const policy = sliceBetween(template, 'KeyReplacementAccess:', null);
+    expect(policy).toContain('- !Ref WorkerRoleName');
+    expect(policy).not.toContain('WebRoleName');
+    expect(allowedActions(policy)).toEqual([
+      's3:GetObject',
+      's3:GetObjectTagging',
+      's3:ListBucket',
+      's3:PutObject',
+      's3:PutObjectTagging',
+    ]);
+
+    const copy = statements(policy).get('RewrapStoredFiles') ?? '';
+    const resources = copy.match(/!Sub '[^']+'/g) ?? [];
+    for (const resource of resources) expect(resource).toContain('/${OrganisationId}/');
+    // Every prefix the app stores tenant files under (see objectKey callers).
+    for (const prefix of [
+      '${EvidenceBucketArn}/${OrganisationId}/applications/*/evidence/*',
+      '${EvidenceBucketArn}/${OrganisationId}/certificates/*',
+      '${EvidenceBucketArn}/${OrganisationId}/certificate-logos/*',
+      '${EvidenceBucketArn}/${OrganisationId}/correspondence/*',
+      '${EvidenceBucketArn}/${OrganisationId}/exports/*',
+      '${QuarantineBucketArn}/${OrganisationId}/applications/*/evidence/*',
+    ]) {
+      expect(copy).toContain(`!Sub '${prefix}'`);
+    }
+    expect(resources).toHaveLength(6);
+  });
+
   it('attaches mail send to the web and worker roles from one address', () => {
     const boundary = read('infra/aws/eks-boundary.example.yaml');
     const mail = sliceBetween(boundary, 'WorkloadMailSend:', 'Outputs:');

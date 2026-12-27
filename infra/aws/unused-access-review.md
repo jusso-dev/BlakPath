@@ -88,6 +88,13 @@ Object keys the policies follow:
 | `s3:PutObject` on quarantine                       | Not granted. Uploads are presigned by web.                                                                                                                                                                                  |
 | `secretsmanager:*`                                 | Not granted.                                                                                                                                                                                                                |
 
+## Temporary access during a key replacement
+
+`key-replacement-access.example.yaml` adds read and write on one organisation's
+stored files to the worker, plus `s3:ListBucket` on both buckets. The caller is
+`objectStoreFor` in `src/domains/organisation-keys/rewrap-stores.ts`. It must not
+stay attached: a finding for these actions means the stack was not deleted.
+
 ## ClamAV and migrate
 
 No `AWS::EKS::PodIdentityAssociation` for `blakpath-clamav` or

@@ -56,6 +56,12 @@ refuses the same ARN, a key that is not active, and a second replacement while
 `key.replacement_started`. New writes use the new ARN immediately. Decrypt still
 accepts the previous ARN until the job clears it.
 
+Before starting, deploy `infra/aws/key-replacement-access.example.yaml` for that
+organisation. The standing worker role cannot read certificates, letters, logos
+or exports, so without it the job stops at the first of those files with
+`AccessDenied` and resumes once access is granted. Delete the stack after
+completion.
+
 `replaceOrganisationKey` enqueues `key-rewrap`. The job:
 
 1. Re-wraps each version-2 envelope in the columns listed in
@@ -78,11 +84,18 @@ accepts the previous ARN until the job clears it.
 The blind-index key moves to the new CMK in the same write that changes the ARN,
 so name and reference search keep working throughout.
 
-**Before disabling the old CMK,** wait for `key.rewrap_completed`. The copy only
-re-encrypts the current version of each file. Older versions in a versioned
-bucket, and backups or snapshots taken before the job finished, still need the
-old CMK. Keep it enabled until those have expired, and delete it only when no
-restore could need it.
+**`key.rewrap_completed` alone does not mean the old CMK is unused.** Before
+disabling it:
+
+- **Check the current files.** An upload that read the old key before the switch
+  can save its file after the job has passed. Fields are counted again at the
+  end, but files are not, so nothing in the app detects this. Let uploads and
+  exports that were running at the switch finish, then confirm with `HeadObject`
+  that `SSEKMSKeyId` is the new CMK for every file of that organisation.
+- **Keep it for older copies.** The job re-encrypts the current version of each
+  file only. Older versions in a versioned bucket, and backups or snapshots taken
+  before the job finished, still need the old CMK. Keep it enabled until those
+  have expired, and delete it only when no restore could need it.
 
 ## Crypto-shredding
 

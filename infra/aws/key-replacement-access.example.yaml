@@ -1,0 +1,62 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Temporary storage access for the BlakPath worker while one organisation's CMK
+  is being replaced. Deploy it before starting the replacement and delete the
+  stack once key.rewrap_completed is audited. The standing worker role cannot
+  read certificates, letters, logos or exports, and should stay that way.
+
+Parameters:
+  WorkerRoleName:
+    Type: String
+    Default: blakpath-worker
+    Description: Pod Identity role for service account blakpath-worker.
+  OrganisationId:
+    Type: String
+    AllowedPattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    Description: The organisation whose key is being replaced. No other tenant's files are reachable.
+  EvidenceBucketArn:
+    Type: String
+  QuarantineBucketArn:
+    Type: String
+
+Resources:
+  KeyReplacementAccess:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: BlakPathKeyReplacement
+      Roles:
+        - !Ref WorkerRoleName
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # The job copies each file onto itself, so it needs read and write.
+          # KMS is already allowed through S3 by TenantObjectSse on the role.
+          # The old and new key policies must both still allow the worker.
+          - Sid: RewrapStoredFiles
+            Effect: Allow
+            Action:
+              - s3:GetObject
+              - s3:PutObject
+            Resource:
+              - !Sub '${EvidenceBucketArn}/${OrganisationId}/applications/*/evidence/*'
+              - !Sub '${EvidenceBucketArn}/${OrganisationId}/certificates/*'
+              - !Sub '${EvidenceBucketArn}/${OrganisationId}/certificate-logos/*'
+              - !Sub '${EvidenceBucketArn}/${OrganisationId}/correspondence/*'
+              - !Sub '${EvidenceBucketArn}/${OrganisationId}/exports/*'
+              - !Sub '${QuarantineBucketArn}/${OrganisationId}/applications/*/evidence/*'
+          # A copy keeps the lifecycle tag that expires an export.
+          - Sid: RewrapExportTags
+            Effect: Allow
+            Action:
+              - s3:GetObjectTagging
+              - s3:PutObjectTagging
+            Resource: !Sub '${EvidenceBucketArn}/${OrganisationId}/exports/*'
+          # Without ListBucket, S3 answers 403 for a missing file instead of
+          # 404, and the job stops on a file that has simply expired. It cannot
+          # be limited by prefix: object reads carry no s3:prefix to match.
+          - Sid: RewrapTellMissingFromDenied
+            Effect: Allow
+            Action: s3:ListBucket
+            Resource:
+              - !Ref EvidenceBucketArn
+              - !Ref QuarantineBucketArn
