@@ -239,14 +239,22 @@ export function ApplicationRegister({
       const data = (await response.json()) as {
         succeeded: string[];
         skipped: Array<{ id: string; reason: 'already_on_agenda' | 'unavailable' }>;
+        schedulingPending?: string[];
       };
       const done = data.succeeded.length;
       const already = data.skipped.filter((s) => s.reason === 'already_on_agenda').length;
       const unavailable = data.skipped.filter((s) => s.reason === 'unavailable').length;
+      const pendingIds = data.schedulingPending ?? [];
+      const pending = pendingIds.length;
       const notes: string[] = [];
       if (already > 0) notes.push(`${already} already on agenda`);
       if (unavailable > 0) notes.push(`${unavailable} unavailable`);
-      setSelectedIds([]);
+      if (pending > 0) {
+        notes.push(
+          `${pending} still ${pending === 1 ? 'needs' : 'need'} committee status update — retry to finish`,
+        );
+      }
+      setSelectedIds(pending > 0 ? pendingIds : []);
       setBulkMessage(
         notes.length > 0
           ? `Added ${done} ${done === 1 ? 'application' : 'applications'} to the meeting agenda (${notes.join(', ')}).`
@@ -628,7 +636,13 @@ export function ApplicationRegister({
                           </option>
                           {meetings.map((meeting) => (
                             <option key={meeting.id} value={meeting.id}>
-                              {meeting.title} ({meeting.scheduledStart.slice(0, 10)})
+                              {meeting.title} (
+                              {hydrated
+                                ? new Date(meeting.scheduledStart).toLocaleDateString(
+                                    'en-AU',
+                                  )
+                                : meeting.scheduledStart.slice(0, 10)}
+                              )
                             </option>
                           ))}
                         </select>

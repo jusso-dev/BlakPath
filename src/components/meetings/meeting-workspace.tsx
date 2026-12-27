@@ -285,6 +285,7 @@ export function MeetingWorkspace({
                                 type="button"
                                 size="sm"
                                 variant="outline"
+                                className="print:hidden"
                                 disabled={!hydrated || busy !== null}
                                 onClick={() =>
                                   void send(
@@ -305,7 +306,7 @@ export function MeetingWorkspace({
                     )}
                     {permissions.declareConflict && !activeConflict ? (
                       <form
-                        className="mt-3 flex flex-wrap items-end gap-3"
+                        className="mt-3 flex flex-wrap items-end gap-3 print:hidden"
                         onSubmit={(event) => {
                           event.preventDefault();
                           void send(
@@ -368,7 +369,7 @@ export function MeetingWorkspace({
                     <Button
                       type="button"
                       variant="ghost"
-                      className="mt-2"
+                      className="mt-2 print:hidden"
                       disabled={!hydrated || busy !== null}
                       onClick={() =>
                         void send(
@@ -415,7 +416,7 @@ export function MeetingWorkspace({
                     : 'Not yet recorded'}
                 </span>
                 {canRecord ? (
-                  <>
+                  <span className="flex gap-2 print:hidden">
                     <Button
                       type="button"
                       size="sm"
@@ -450,7 +451,7 @@ export function MeetingWorkspace({
                     >
                       Absent
                     </Button>
-                  </>
+                  </span>
                 ) : null}
               </li>
             );

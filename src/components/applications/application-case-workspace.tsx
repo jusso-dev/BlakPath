@@ -496,11 +496,11 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
               >
                 <div>
                   <dt className="text-muted-foreground">Name as provided</dt>
-                  <dd className="font-medium">{applicantName}</dd>
+                  <dd className="font-medium">{props.applicantName}</dd>
                 </div>
                 <div>
                   <dt className="text-muted-foreground">Priority</dt>
-                  <dd className="font-medium">{displayLabel(priority)}</dd>
+                  <dd className="font-medium">{displayLabel(props.priority)}</dd>
                 </div>
                 {linkedClientName ? (
                   <div>

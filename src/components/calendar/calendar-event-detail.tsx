@@ -425,6 +425,7 @@ export function CalendarEventDetail({
             ? 'You do not have permission to add attendees.'
             : 'Could not add attendee. Check the details and try again.',
         );
+        setBusy(null);
         return;
       }
       setAttendeeUserId('');

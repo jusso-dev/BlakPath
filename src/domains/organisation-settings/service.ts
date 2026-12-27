@@ -28,6 +28,7 @@ import {
   consentWordingSchema,
   evidenceRequirementsSchema,
   fieldSchemas,
+  normalizeStoredTerminology,
   parseFieldValue,
   updateSettingsSchema,
   type ConsentWording,
@@ -80,14 +81,18 @@ function readField<T>(schema: z.ZodType<T>, value: unknown): T | null {
 
 function readStored(field: SettingsField, value: unknown): unknown | null {
   if (value == null) return null;
-  const parsed = fieldSchemas[field].safeParse(value);
+  const candidate = field === 'terminology' ? normalizeStoredTerminology(value) : value;
+  const parsed = fieldSchemas[field].safeParse(candidate);
   if (!parsed.success) return null;
   return parsed.data;
 }
 
 function toSettingsView(row: SettingsRow | undefined): OrganisationSettingsView {
   return {
-    terminology: readField(fieldSchemas.terminology, row?.terminology),
+    terminology: readField(
+      fieldSchemas.terminology,
+      normalizeStoredTerminology(row?.terminology),
+    ),
     branding: readField(fieldSchemas.branding, row?.branding),
     publicGuidance: readField(fieldSchemas.publicGuidance, row?.publicGuidance),
     eligibilityGuidance: readField(

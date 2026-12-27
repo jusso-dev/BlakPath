@@ -13,6 +13,7 @@ import {
   brandingSchema,
   consentWordingSchema,
   escalationContactsSchema,
+  normalizeStoredTerminology,
   terminologySchema,
   updateSettingsSchema,
 } from '@/domains/organisation-settings/schemas';
@@ -212,5 +213,26 @@ describe('settings schemas', () => {
       deceasedNameWarningFromTerminology({ deceasedNameWarning: 'Legacy notice' }),
     ).toBe('Legacy notice');
     expect(deceasedNameWarningFromTerminology(null)).toBe(DEFAULT_DECEASED_NAME_WARNING);
+
+    const normalized = terminologySchema.parse(
+      normalizeStoredTerminology({
+        applicant: 'Community member',
+        deceasedNameWarning: 'Legacy notice',
+      }),
+    );
+    expect(normalized).toEqual({
+      applicant: 'Community member',
+      [DECEASED_NAME_WARNING_TERM_KEY]: 'Legacy notice',
+    });
+
+    const preferred = terminologySchema.parse(
+      normalizeStoredTerminology({
+        deceasedNameWarning: 'Legacy notice',
+        [DECEASED_NAME_WARNING_TERM_KEY]: 'Canonical notice',
+      }),
+    );
+    expect(preferred).toEqual({
+      [DECEASED_NAME_WARNING_TERM_KEY]: 'Canonical notice',
+    });
   });
 });

@@ -307,6 +307,7 @@ export async function listOccurrences(range: {
       end: event.endAt,
       rrule: event.rrule,
       exdate: event.exdate,
+      timezone: event.timezone,
       from: range.from,
       to: range.to,
     }).map((o) => ({ event, start: o.start, end: o.end })),
@@ -430,6 +431,11 @@ export async function addAttendee(eventId: string, raw: AddAttendeeInput) {
     }
   }
   return scope.db.transaction(async (tx) => {
+    await tx
+      .select({ id: calendarEvents.id })
+      .from(calendarEvents)
+      .where(scope.where(calendarEvents.organisationId, eq(calendarEvents.id, eventId)))
+      .for('update');
     const existingRows = await tx
       .select({ id: calendarEventAttendees.id })
       .from(calendarEventAttendees)
@@ -574,6 +580,11 @@ export async function addReminder(eventId: string, raw: AddReminderInput) {
   if (!event) throw new AuthorizationError('POLICY_DENIED');
   const scope = currentScope();
   return scope.db.transaction(async (tx) => {
+    await tx
+      .select({ id: calendarEvents.id })
+      .from(calendarEvents)
+      .where(scope.where(calendarEvents.organisationId, eq(calendarEvents.id, eventId)))
+      .for('update');
     const existingRows = await tx
       .select({ id: calendarEventReminders.id })
       .from(calendarEventReminders)

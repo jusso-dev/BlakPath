@@ -76,16 +76,96 @@ export function formatExdates(timestamps: readonly number[]): string {
     .join(',');
 }
 
-/** Expand master into occurrences within [from, to]. Caps at 365. */
+interface WallClockParts {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+}
+
+function createZoneFormatter(
+  timezone: string | null | undefined,
+): Intl.DateTimeFormat | null {
+  if (!timezone) return null;
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: timezone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    });
+  } catch {
+    return null;
+  }
+}
+
+function wallPartsInZone(date: Date, formatter: Intl.DateTimeFormat): WallClockParts {
+  const parts = formatter.formatToParts(date);
+  let year = 0;
+  let month = 1;
+  let day = 1;
+  let hour = 0;
+  let minute = 0;
+  let second = 0;
+  for (const part of parts) {
+    if (part.type === 'year') year = Number(part.value);
+    else if (part.type === 'month') month = Number(part.value);
+    else if (part.type === 'day') day = Number(part.value);
+    else if (part.type === 'hour') hour = Number(part.value) % 24;
+    else if (part.type === 'minute') minute = Number(part.value);
+    else if (part.type === 'second') second = Number(part.value);
+  }
+  return { year, month, day, hour, minute, second };
+}
+
+function zoneOffsetMs(utcMs: number, formatter: Intl.DateTimeFormat): number {
+  const p = wallPartsInZone(new Date(utcMs), formatter);
+  const asUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+  // Align to whole seconds so sub-second milliseconds cancel out cleanly.
+  const wholeSecondUtc = Math.floor(utcMs / 1000) * 1000;
+  return asUtc - wholeSecondUtc;
+}
+
+function wallTimeToUtc(
+  target: WallClockParts,
+  ms: number,
+  formatter: Intl.DateTimeFormat,
+): Date {
+  const targetWallMs = Date.UTC(
+    target.year,
+    target.month - 1,
+    target.day,
+    target.hour,
+    target.minute,
+    target.second,
+    ms,
+  );
+  const firstGuess = targetWallMs - zoneOffsetMs(targetWallMs, formatter);
+  const refinedOffset = zoneOffsetMs(firstGuess, formatter);
+  return new Date(targetWallMs - refinedOffset);
+}
+
+/**
+ * Expand master into occurrences within [from, to]. Caps at 365.
+ * When `timezone` is a valid IANA zone, calendar dates advance in that
+ * authoring timezone so local wall-clock time stays consistent across DST.
+ */
 export function expandOccurrences(input: {
   start: Date;
   end?: Date | null;
   rrule?: string | null;
   exdate?: string | null;
+  timezone?: string | null;
   from: Date;
   to: Date;
 }): Occurrence[] {
-  const { start, end, rrule, exdate, from, to } = input;
+  const { start, end, rrule, exdate, timezone, from, to } = input;
   const rule = parseRrule(rrule);
   if (!rule) {
     return start >= from && start <= to ? [{ start, end: end ?? null }] : [];
@@ -93,10 +173,34 @@ export function expandOccurrences(input: {
   const excluded = new Set(parseExdates(exdate));
   const stepDays = rule.freq === 'DAILY' ? 1 : 7;
   const durationMs = end ? end.getTime() - start.getTime() : 0;
+  const formatter = createZoneFormatter(timezone);
+  const baseWall = formatter ? wallPartsInZone(start, formatter) : null;
+  const startMs = start.getUTCMilliseconds();
   const out: Occurrence[] = [];
   const max = rule.count ?? 365;
   for (let i = 0; i < max; i += 1) {
-    const s = new Date(start.getTime() + i * stepDays * 86_400_000);
+    let s: Date;
+    if (i === 0) {
+      s = start;
+    } else if (formatter && baseWall) {
+      const cal = new Date(
+        Date.UTC(baseWall.year, baseWall.month - 1, baseWall.day + i * stepDays),
+      );
+      s = wallTimeToUtc(
+        {
+          year: cal.getUTCFullYear(),
+          month: cal.getUTCMonth() + 1,
+          day: cal.getUTCDate(),
+          hour: baseWall.hour,
+          minute: baseWall.minute,
+          second: baseWall.second,
+        },
+        startMs,
+        formatter,
+      );
+    } else {
+      s = new Date(start.getTime() + i * stepDays * 86_400_000);
+    }
     if (s > to) break;
     if (rule.until && s > rule.until) break;
     if (excluded.has(s.getTime())) continue;

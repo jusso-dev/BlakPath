@@ -254,6 +254,7 @@ describe('calendar service hardening', () => {
     script.results.push(
       [makeEventRow()],
       [{ id: 'mem-1', organisationId: ORG_ID }],
+      [{ id: EVENT_ID }],
       [],
       [attendeeRow],
     );
@@ -269,7 +270,7 @@ describe('calendar service hardening', () => {
 
   it('rejects adding an attendee when the event already holds the maximum count', async () => {
     const fullAttendees = Array.from({ length: 100 }, (_, i) => ({ id: `att-${i}` }));
-    script.results.push([makeEventRow()], fullAttendees);
+    script.results.push([makeEventRow()], [{ id: EVENT_ID }], fullAttendees);
 
     await expect(
       runWithTenantContext(makeCtx(['calendar:update-any']), () =>
@@ -312,7 +313,7 @@ describe('calendar service hardening', () => {
       createdAt: new Date(),
       updatedAt: new Date(),
     };
-    script.results.push([makeEventRow()], [], [reminderRow]);
+    script.results.push([makeEventRow()], [{ id: EVENT_ID }], [], [reminderRow]);
 
     const added = await runWithTenantContext(makeCtx(['calendar:update-any']), () =>
       addReminder(EVENT_ID, { minutesBefore: 60, channel: 'email' }),
@@ -333,7 +334,7 @@ describe('calendar service hardening', () => {
 
   it('rejects adding a reminder when the event already holds the maximum count', async () => {
     const fullReminders = Array.from({ length: 50 }, (_, i) => ({ id: `rem-${i}` }));
-    script.results.push([makeEventRow()], fullReminders);
+    script.results.push([makeEventRow()], [{ id: EVENT_ID }], fullReminders);
 
     await expect(
       runWithTenantContext(makeCtx(['calendar:update-any']), () =>

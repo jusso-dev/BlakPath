@@ -130,6 +130,7 @@ function expandForWindow(
         end,
         rrule: item.rrule,
         exdate: item.exdate ?? null,
+        timezone: item.timezone ?? null,
         from,
         to,
       });

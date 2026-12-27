@@ -66,6 +66,13 @@ describe('case and meeting print support', () => {
     expect(printSummary.textContent).toContain('Djalu Marika');
     expect(printSummary.textContent).toContain('High');
 
+    // Unsaved edits in the form must not alter the printed summary.
+    fireEvent.change(screen.getByLabelText('Name as provided'), {
+      target: { value: 'Unsaved Draft Name' },
+    });
+    expect(printSummary.textContent).toContain('Djalu Marika');
+    expect(printSummary.textContent).not.toContain('Unsaved Draft Name');
+
     const linkForm = screen.getByRole('form', { name: 'Link client' });
     expect(linkForm.className).toContain('print:hidden');
   });
@@ -97,5 +104,9 @@ describe('case and meeting print support', () => {
     // Must not appear in DOM (and therefore cannot appear in printed output) until revealed.
     expect(screen.queryByText('Sensitive Passed Name')).toBeNull();
     expect(screen.getByText('Please confirm before viewing.')).toBeTruthy();
+    const revealButton = screen.getByRole('button', {
+      name: 'Show recorded name for Grandmother',
+    });
+    expect(revealButton.className).toContain('print:hidden');
   });
 });

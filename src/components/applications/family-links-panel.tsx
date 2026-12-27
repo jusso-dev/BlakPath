@@ -368,7 +368,7 @@ function FamilyLinkItem({
       ) : null}
       {canWithdraw ? (
         <Button
-          className="mt-4"
+          className="mt-4 print:hidden"
           type="button"
           size="sm"
           variant="outline"
@@ -425,7 +425,7 @@ function LinkDetails({
           type="button"
           size="sm"
           variant="outline"
-          className="mt-3"
+          className="mt-3 print:hidden"
           aria-describedby={warningId}
           disabled={!hydrated}
           onClick={() => setShown(true)}

@@ -254,8 +254,8 @@ describe('meeting agenda ownership and bulkAddAgendaItems', () => {
         },
       ],
       [
-        { id: APP_1, organisationId: ORG_ID },
-        { id: APP_2, organisationId: ORG_ID },
+        { id: APP_1, organisationId: ORG_ID, status: 'draft' },
+        { id: APP_2, organisationId: ORG_ID, status: 'in_committee' },
       ],
       [{ applicationId: APP_2 }],
       [{ position: 2 }],
@@ -285,9 +285,110 @@ describe('meeting agenda ownership and bulkAddAgendaItems', () => {
         { id: APP_MISSING, reason: 'unavailable' },
         { id: APP_2, reason: 'already_on_agenda' },
       ],
+      schedulingPending: [],
     });
     expect(script.audits).toHaveLength(1);
     expect(script.audits[0]?.action).toBe('meeting.agenda_changed');
+    expect(script.audits[0]?.inTransaction).toBe(true);
+  });
+
+  it('keeps committed additions and processes remaining transitions when one transition throws, then recovers on retry', async () => {
+    const meetingRow = {
+      id: MEETING_ID,
+      organisationId: ORG_ID,
+      title: 'Committee Sitting',
+      status: 'scheduled',
+      scheduledStart: new Date('2026-11-01T00:00:00.000Z'),
+    };
+    // First attempt: APP_1 & APP_2 both insert cleanly.
+    // APP_1's transition hits a cross-tenant/unexpected error during read (simulated via bad org row),
+    // while APP_2's transition still runs and completes!
+    script.results.push(
+      [meetingRow],
+      [
+        { id: APP_1, organisationId: ORG_ID, status: 'ready_for_committee' },
+        { id: APP_2, organisationId: ORG_ID, status: 'ready_for_committee' },
+      ],
+      [],
+      [],
+      [
+        { id: 'item-1', meetingId: MEETING_ID, applicationId: APP_1, position: 0 },
+        { id: 'item-2', meetingId: MEETING_ID, applicationId: APP_2, position: 1 },
+      ],
+      // APP_1 transition read throws an unexpected error (caught & recorded in schedulingPending)
+      [{ id: APP_1, organisationId: '00000000-0000-4000-8000-000000000999' }],
+      // APP_2 transition read sees draft (handled cleanly, proves loop continued after APP_1 threw)
+      [
+        {
+          id: APP_2,
+          organisationId: ORG_ID,
+          applicantUserId: USER_ID,
+          status: 'draft',
+          versionText: '2026-10-01 00:00:00+00',
+        },
+      ],
+    );
+
+    const first = await runWithTenantContext(
+      tenantContext(['meeting:agenda-manage']),
+      () =>
+        bulkAddAgendaItems(MEETING_ID, {
+          applicationIds: [APP_1, APP_2],
+        }),
+    );
+
+    expect(first).toEqual({
+      succeeded: [APP_1, APP_2],
+      skipped: [],
+      schedulingPending: [APP_1],
+    });
+    expect(script.audits).toHaveLength(2);
+
+    // Retry for APP_1: already on agenda, still ready_for_committee -> finishes scheduling transition!
+    script.reset();
+    script.results.push(
+      [meetingRow],
+      [{ id: APP_1, organisationId: ORG_ID, status: 'ready_for_committee' }],
+      [{ applicationId: APP_1 }],
+      // transitionApplication(APP_1, 'schedule_committee'):
+      // 1. loadApplicationClaimOn -> ready_for_committee
+      // 2. update applications -> in_committee
+      // 3. insert applicationStatusHistory -> [{ id: 'hist-1' }]
+      [
+        {
+          id: APP_1,
+          organisationId: ORG_ID,
+          applicantUserId: USER_ID,
+          status: 'ready_for_committee',
+          versionText: '2026-10-01 00:00:00+00',
+        },
+      ],
+      [
+        {
+          id: APP_1,
+          organisationId: ORG_ID,
+          applicantUserId: USER_ID,
+          status: 'in_committee',
+        },
+      ],
+      [{ id: 'hist-1' }],
+    );
+
+    const retry = await runWithTenantContext(
+      tenantContext(['meeting:agenda-manage']),
+      () =>
+        bulkAddAgendaItems(MEETING_ID, {
+          applicationIds: [APP_1],
+        }),
+    );
+
+    expect(retry).toEqual({
+      succeeded: [],
+      skipped: [{ id: APP_1, reason: 'already_on_agenda' }],
+      schedulingPending: [],
+    });
+    expect(script.audits).toHaveLength(1);
+    expect(script.audits[0]?.action).toBe('workflow.transitioned');
     expect(script.audits[0]?.inTransaction).toBe(true);
   });
 });

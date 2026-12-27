@@ -262,6 +262,7 @@ export function CaseGovernanceWorkspace({
                           type="button"
                           size="sm"
                           variant="outline"
+                          className="print:hidden"
                           disabled={busy !== null}
                           onClick={() =>
                             void send(
@@ -305,7 +306,7 @@ export function CaseGovernanceWorkspace({
                     )}
                     {permissions.createReview && review.status === 'draft' ? (
                       <form
-                        className="mt-4"
+                        className="mt-4 print:hidden"
                         onSubmit={async (event) => {
                           event.preventDefault();
                           const saved = await send(
@@ -356,7 +357,7 @@ export function CaseGovernanceWorkspace({
 
             {canCreateReview ? (
               <form
-                className="border-border mt-6 border-t pt-5"
+                className="border-border mt-6 border-t pt-5 print:hidden"
                 onSubmit={async (event) => {
                   event.preventDefault();
                   const saved = await send(
@@ -432,7 +433,7 @@ export function CaseGovernanceWorkspace({
                   permissions.vote &&
                   !actorConflicted ? (
                     <form
-                      className="mt-4 grid gap-3"
+                      className="mt-4 grid gap-3 print:hidden"
                       onSubmit={async (event) => {
                         event.preventDefault();
                         await send(
@@ -492,7 +493,7 @@ export function CaseGovernanceWorkspace({
                   permissions.finaliseDecision &&
                   !actorConflicted ? (
                     <form
-                      className="border-border mt-5 border-t pt-4"
+                      className="border-border mt-5 border-t pt-4 print:hidden"
                       onSubmit={async (event) => {
                         event.preventDefault();
                         await send(
@@ -573,7 +574,7 @@ export function CaseGovernanceWorkspace({
 
           {canProposeDecision ? (
             <form
-              className="border-border mt-6 border-t pt-5"
+              className="border-border mt-6 border-t pt-5 print:hidden"
               onSubmit={async (event) => {
                 event.preventDefault();
                 const saved = await send(

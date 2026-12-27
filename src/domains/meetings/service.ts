@@ -91,6 +91,7 @@ export interface BulkAgendaResult {
     readonly id: string;
     readonly reason: 'already_on_agenda' | 'unavailable';
   }>;
+  readonly schedulingPending: readonly string[];
 }
 
 const uuidSchema = z.uuid();
@@ -396,7 +397,11 @@ export async function bulkAddAgendaItems(
   const uniqueIds = [...new Set(input.applicationIds)];
   const scope = currentScope();
   const ownedApps = await scope.db
-    .select({ id: applications.id, organisationId: applications.organisationId })
+    .select({
+      id: applications.id,
+      organisationId: applications.organisationId,
+      status: applications.status,
+    })
     .from(applications)
     .where(
       scope.where(
@@ -406,9 +411,13 @@ export async function bulkAddAgendaItems(
       ),
     );
   const foundSet = new Set<string>();
+  const statusById = new Map<string, string>();
   for (const app of ownedApps) {
     const owned = scope.assertOwned(app);
-    if (owned) foundSet.add(owned.id);
+    if (owned) {
+      foundSet.add(owned.id);
+      statusById.set(owned.id, owned.status);
+    }
   }
 
   const foundIds = uniqueIds.filter((id) => foundSet.has(id));
@@ -418,32 +427,19 @@ export async function bulkAddAgendaItems(
       .map((id) => ({ id, reason: 'unavailable' }));
 
   if (foundIds.length === 0) {
-    return { succeeded: [], skipped };
+    return { succeeded: [], skipped, schedulingPending: [] };
   }
 
-  const [existingRows, lastRows] = await Promise.all([
-    scope.db
-      .select({ applicationId: meetingAgendaItems.applicationId })
-      .from(meetingAgendaItems)
-      .where(
-        scope.where(
-          meetingAgendaItems.organisationId,
-          eq(meetingAgendaItems.meetingId, meetingId),
-          inArray(meetingAgendaItems.applicationId, foundIds),
-        ),
+  const existingRows = await scope.db
+    .select({ applicationId: meetingAgendaItems.applicationId })
+    .from(meetingAgendaItems)
+    .where(
+      scope.where(
+        meetingAgendaItems.organisationId,
+        eq(meetingAgendaItems.meetingId, meetingId),
+        inArray(meetingAgendaItems.applicationId, foundIds),
       ),
-    scope.db
-      .select({ position: meetingAgendaItems.position })
-      .from(meetingAgendaItems)
-      .where(
-        scope.where(
-          meetingAgendaItems.organisationId,
-          eq(meetingAgendaItems.meetingId, meetingId),
-        ),
-      )
-      .orderBy(desc(meetingAgendaItems.position))
-      .limit(1),
-  ]);
+    );
 
   const existingSet = new Set(existingRows.map((row) => row.applicationId));
   const toAdd: string[] = [];
@@ -455,75 +451,105 @@ export async function bulkAddAgendaItems(
     }
   }
 
-  if (toAdd.length === 0) {
-    return { succeeded: [], skipped };
-  }
-
-  const startPosition = lastRows[0] ? lastRows[0].position + 1 : 0;
-  const insertedRows = await scope.db.transaction(async (tx) => {
-    const inserted = await tx
-      .insert(meetingAgendaItems)
-      .values(
-        toAdd.map((applicationId, index) =>
-          scope.insertValues({
-            meetingId,
-            applicationId,
-            position: startPosition + index,
-            notes: input.notes ?? null,
-          }),
-        ),
-      )
-      .onConflictDoNothing({
-        target: [meetingAgendaItems.meetingId, meetingAgendaItems.applicationId],
-      })
-      .returning();
-
-    for (const insertedRow of inserted) {
-      await recordAudit(
-        {
-          action: 'meeting.agenda_changed',
-          resourceType: 'agenda_item',
-          resourceId: insertedRow.id,
-          result: 'success',
-          after: {
-            data: { meetingId, applicationId: insertedRow.applicationId },
-            allow: ['meetingId', 'applicationId'],
-          },
-        },
-        tx,
-      );
-    }
-    return inserted;
-  });
-
-  const insertedSet = new Set(insertedRows.map((row) => row.applicationId));
   const succeeded: string[] = [];
-  for (const id of toAdd) {
-    if (insertedSet.has(id)) {
-      succeeded.push(id);
-    } else {
-      skipped.push({ id, reason: 'already_on_agenda' });
+  if (toAdd.length > 0) {
+    const insertedRows = await scope.db.transaction(async (tx) => {
+      const lastRows = await tx
+        .select({ position: meetingAgendaItems.position })
+        .from(meetingAgendaItems)
+        .where(
+          scope.where(
+            meetingAgendaItems.organisationId,
+            eq(meetingAgendaItems.meetingId, meetingId),
+          ),
+        )
+        .orderBy(desc(meetingAgendaItems.position))
+        .limit(1);
+      const startPosition = lastRows[0] ? lastRows[0].position + 1 : 0;
+      const inserted = await tx
+        .insert(meetingAgendaItems)
+        .values(
+          toAdd.map((applicationId, index) =>
+            scope.insertValues({
+              meetingId,
+              applicationId,
+              position: startPosition + index,
+              notes: input.notes ?? null,
+            }),
+          ),
+        )
+        .onConflictDoNothing({
+          target: [meetingAgendaItems.meetingId, meetingAgendaItems.applicationId],
+        })
+        .returning();
+
+      for (const insertedRow of inserted) {
+        await recordAudit(
+          {
+            action: 'meeting.agenda_changed',
+            resourceType: 'agenda_item',
+            resourceId: insertedRow.id,
+            result: 'success',
+            after: {
+              data: { meetingId, applicationId: insertedRow.applicationId },
+              allow: ['meetingId', 'applicationId'],
+            },
+          },
+          tx,
+        );
+      }
+      return inserted;
+    });
+
+    const insertedSet = new Set(insertedRows.map((row) => row.applicationId));
+    for (const id of toAdd) {
+      if (insertedSet.has(id)) {
+        succeeded.push(id);
+      } else {
+        skipped.push({ id, reason: 'already_on_agenda' });
+      }
     }
   }
 
-  for (const applicationId of succeeded) {
+  // Advance newly added items — plus any already-on-agenda items still waiting
+  // in `ready_for_committee` (e.g. a retry after a transient DB error) — into
+  // committee review. Never abort remaining items or hide committed additions
+  // if one transition fails unexpectedly.
+  const toSchedule = [
+    ...succeeded,
+    ...skipped
+      .filter(
+        (item) =>
+          item.reason === 'already_on_agenda' &&
+          statusById.get(item.id) === 'ready_for_committee',
+      )
+      .map((item) => item.id),
+  ];
+  const schedulingPending: string[] = [];
+
+  for (const applicationId of toSchedule) {
     try {
       await transitionApplication(applicationId, 'schedule_committee');
     } catch (error) {
       if (
-        !(error instanceof ApplicationWorkflowError) &&
-        !(error instanceof ConcurrencyConflictError)
+        error instanceof ApplicationWorkflowError ||
+        error instanceof ConcurrencyConflictError
       ) {
-        throw error;
+        logger.debug(
+          { applicationId, meetingId },
+          'bulk agenda add: application not in a schedulable state — leaving status unchanged',
+        );
+      } else {
+        schedulingPending.push(applicationId);
+        logger.warn(
+          { applicationId, meetingId, err: error },
+          'bulk agenda add: scheduling transition failed after agenda item committed',
+        );
       }
-      logger.debug(
-        { applicationId, meetingId },
-        'bulk agenda add: application not in a schedulable state — leaving status unchanged',
-      );
     }
   }
 
-  return { succeeded, skipped };
+  return { succeeded, skipped, schedulingPending };
 }
 
 /** Remove an application from a meeting's agenda. */
