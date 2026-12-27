@@ -1,6 +1,7 @@
 import { and, desc, eq, isNull, ne } from 'drizzle-orm';
 import { customAlphabet } from 'nanoid';
 import { uuidv7 } from 'uuidv7';
+import { z } from 'zod';
 import { webhookDeliveries, webhookEndpoints } from '@/db/schema';
 import { currentScope, scopeFor } from '@/db/tenant-db';
 import { expectRow } from '@/db/expect-row';
@@ -45,6 +46,11 @@ const secretGen = customAlphabet(
   'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789',
   48,
 );
+const uuidSchema = z.uuid();
+
+function isUuid(value: string): boolean {
+  return uuidSchema.safeParse(value).success;
+}
 
 /** Create an endpoint. The signing secret is returned once; only ciphertext is stored. */
 export async function createEndpoint(
@@ -128,6 +134,7 @@ export async function rotateEndpointSecret(
 ): Promise<{ id: string; secret: string }> {
   const ctx = requireTenantContext();
   requirePermission(subjectFromContext(ctx), 'tenant:configure');
+  if (!isUuid(id)) throw new AuthorizationError('PERMISSION_DENIED');
   const secret = secretGen();
   const scope = currentScope();
   const secretCiphertext = await sealWebhookSecret(scope.organisationId, id, secret);
@@ -163,12 +170,21 @@ export async function rotateEndpointSecret(
 export async function deleteEndpoint(id: string): Promise<void> {
   const ctx = requireTenantContext();
   requirePermission(subjectFromContext(ctx), 'tenant:configure');
+  if (!isUuid(id)) throw new AuthorizationError('POLICY_DENIED');
   const scope = currentScope();
   await scope.db.transaction(async (tx) => {
-    await tx
+    const updated = await tx
       .update(webhookEndpoints)
       .set({ active: false, deletedAt: new Date() })
-      .where(scope.where(webhookEndpoints.organisationId, eq(webhookEndpoints.id, id)));
+      .where(
+        scope.where(
+          webhookEndpoints.organisationId,
+          eq(webhookEndpoints.id, id),
+          isNull(webhookEndpoints.deletedAt),
+        ),
+      )
+      .returning({ id: webhookEndpoints.id });
+    if (updated.length === 0) throw new AuthorizationError('POLICY_DENIED');
 
     await recordAudit(
       {
@@ -185,6 +201,7 @@ export async function deleteEndpoint(id: string): Promise<void> {
 export async function listDeliveries(endpointId: string): Promise<WebhookDeliveryRow[]> {
   const ctx = requireTenantContext();
   requirePermission(subjectFromContext(ctx), 'tenant:configure');
+  if (!isUuid(endpointId)) throw new AuthorizationError('POLICY_DENIED');
   const scope = currentScope();
   return scope.db
     .select()
@@ -277,6 +294,9 @@ export async function redeliverDelivery(
 ): Promise<WebhookDeliveryRow> {
   const ctx = requireTenantContext();
   requirePermission(subjectFromContext(ctx), 'tenant:configure');
+  if (!isUuid(endpointId) || !isUuid(deliveryId)) {
+    throw new AuthorizationError('POLICY_DENIED');
+  }
   const scope = currentScope();
 
   const [endpoint] = await scope.db

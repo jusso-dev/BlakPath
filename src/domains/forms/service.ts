@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { and, desc, eq, inArray, isNull } from 'drizzle-orm';
+import { z } from 'zod';
 import {
   beforeConditionalWrite,
   nextRowVersion,
@@ -96,6 +97,11 @@ function presentInvitation(row: FormInvitationRow): PublicFormInvitation {
 
 /** Capabilities allowed to author/manage forms and read responses. */
 const FORM_MANAGE = ['application:read-any', 'application:update-intake'] as const;
+const uuidSchema = z.uuid();
+
+function isUuid(value: string): boolean {
+  return uuidSchema.safeParse(value).success;
+}
 
 /** SHA-256 hex of a token. Same one-way transform on write and on lookup. */
 function hashToken(token: string): string {
@@ -110,6 +116,7 @@ async function loadForm(id: string): Promise<FormRow | null> {
 async function loadFormClaim(
   id: string,
 ): Promise<{ row: FormRow; versionText: string } | null> {
+  if (!isUuid(id)) return null;
   const scope = currentScope();
   const rows = await scope.db
     .select(versionedSelection(forms))
@@ -133,6 +140,22 @@ export async function createForm(rawInput: CreateFormInput): Promise<FormRow> {
 
   const input = createFormSchema.parse(rawInput);
   const scope = currentScope();
+  if (input.applicationId) {
+    const ownedRows = await scope.db
+      .select({ id: applications.id, organisationId: applications.organisationId })
+      .from(applications)
+      .where(
+        scope.where(
+          applications.organisationId,
+          eq(applications.id, input.applicationId),
+          isNull(applications.deletedAt),
+        ),
+      )
+      .limit(1);
+    if (!scope.assertOwned(ownedRows[0])) {
+      throw new AuthorizationError('POLICY_DENIED');
+    }
+  }
   return scope.db.transaction(async (tx) => {
     const inserted = await tx
       .insert(forms)
@@ -360,6 +383,7 @@ export async function revokeInvitation(
 ): Promise<PublicFormInvitation> {
   const ctx = requireTenantContext();
   requireAny(subjectFromContext(ctx), FORM_MANAGE);
+  if (!isUuid(invitationId)) throw new AuthorizationError('POLICY_DENIED');
 
   const scope = currentScope();
   const existingRows = await scope.db
@@ -411,6 +435,7 @@ export async function revokeInvitation(
 export async function listInvitations(formId: string): Promise<PublicFormInvitation[]> {
   const ctx = requireTenantContext();
   requireAny(subjectFromContext(ctx), FORM_MANAGE);
+  if (!isUuid(formId)) throw new AuthorizationError('POLICY_DENIED');
   const scope = currentScope();
   const rows = await scope.db
     .select()
@@ -425,6 +450,7 @@ export async function listInvitations(formId: string): Promise<PublicFormInvitat
 export async function listResponses(formId: string): Promise<FormResponseRow[]> {
   const ctx = requireTenantContext();
   requireAny(subjectFromContext(ctx), FORM_MANAGE);
+  if (!isUuid(formId)) throw new AuthorizationError('POLICY_DENIED');
   const scope = currentScope();
   const rows = await scope.db
     .select()
@@ -958,7 +984,7 @@ async function assertFileAnswers(
     if (field.type !== 'file') continue;
     const value = answers[field.key];
     if (value == null) continue;
-    if (typeof value !== 'string') {
+    if (typeof value !== 'string' || !isUuid(value)) {
       throw new AuthorizationError('POLICY_DENIED', 'Some answers are invalid.');
     }
     const rows = await db
@@ -984,6 +1010,7 @@ async function loadResponseForForm(
   formId: string,
   responseId: string,
 ): Promise<FormResponseRow | null> {
+  if (!isUuid(formId) || !isUuid(responseId)) return null;
   const scope = currentScope();
   const rows = await scope.db
     .select()

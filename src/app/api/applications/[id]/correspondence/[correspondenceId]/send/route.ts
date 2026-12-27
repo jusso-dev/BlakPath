@@ -18,9 +18,9 @@ export const POST = tenantHandler(async function POST(
   await requireRecentAuth(
     STEP_UP_ROUTES['POST /api/applications/[id]/correspondence/[correspondenceId]/send'],
   );
-  const { correspondenceId } = await params;
+  const { id, correspondenceId } = await params;
   const correspondence = await withRequestTenant(() =>
-    sendCorrespondence(correspondenceId),
+    sendCorrespondence(correspondenceId, id),
   );
   return NextResponse.json({ correspondence });
 });

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { and, desc, eq } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import { uuidv7 } from 'uuidv7';
+import { z } from 'zod';
 import { db } from '@/db/client';
 import {
   certificates,
@@ -96,6 +97,11 @@ export type CorrespondenceItemView = CorrespondenceItemRow & {
 };
 
 const TEMPLATE_READ = ['correspondence:manage-templates', 'correspondence:send'] as const;
+const uuidSchema = z.uuid();
+
+function isUuid(value: string): boolean {
+  return uuidSchema.safeParse(value).success;
+}
 
 /**
  * Staff who may see letters on a case. `application:read-own` is deliberately
@@ -436,6 +442,7 @@ export async function updateTemplate(
 ): Promise<CorrespondenceTemplateRow> {
   const ctx = requireTenantContext();
   requirePermission(subjectFromContext(ctx), 'correspondence:manage-templates');
+  if (!isUuid(templateId)) throw new AuthorizationError('POLICY_DENIED');
   const input = updateTemplateSchema.parse(rawInput);
   if (input.subjectTemplate) assertKnownMerge(input.subjectTemplate);
   if (input.bodyTemplate) assertKnownMerge(input.bodyTemplate);
@@ -736,8 +743,14 @@ function factsFor(input: {
 
 export async function sendCorrespondence(
   correspondenceId: string,
+  expectedApplicationId?: string,
 ): Promise<CorrespondenceItemRow> {
   const ctx = requireTenantContext();
+  requirePermission(subjectFromContext(ctx), 'correspondence:send');
+  if (!isUuid(correspondenceId)) throw new AuthorizationError('POLICY_DENIED');
+  if (expectedApplicationId !== undefined && !isUuid(expectedApplicationId)) {
+    throw new AuthorizationError('POLICY_DENIED');
+  }
   const scope = currentScope();
   const rows = await scope.db
     .select()
@@ -751,6 +764,12 @@ export async function sendCorrespondence(
     .limit(1);
   const owned = scope.assertOwned(rows[0]);
   if (!owned) throw new AuthorizationError('POLICY_DENIED');
+  if (
+    expectedApplicationId !== undefined &&
+    owned.applicationId !== expectedApplicationId
+  ) {
+    throw new AuthorizationError('POLICY_DENIED');
+  }
   assertMaySend(owned.kind as CorrespondenceKind);
   const [existing] = await openCorrespondenceItemRows(scope.organisationId, [owned]);
   if (!existing) throw new AuthorizationError('POLICY_DENIED');
@@ -962,6 +981,7 @@ export async function getLetterDownloadUrl(
   correspondenceId: string,
 ): Promise<{ url: string; expiresIn: number }> {
   requireAny(subjectFromContext(requireTenantContext()), CASE_LETTER_READ);
+  if (!isUuid(correspondenceId)) throw new AuthorizationError('POLICY_DENIED');
   const scope = currentScope();
   const rows = await scope.db
     .select()
