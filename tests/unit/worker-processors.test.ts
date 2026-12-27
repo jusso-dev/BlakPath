@@ -28,6 +28,7 @@ const deps = vi.hoisted(() => ({
   sweepWaitingInvitations: vi.fn(async () => ({ queued: 0 })),
   processOrganisationKeyRewrap: vi.fn(async (): Promise<unknown> => null),
   sendEmail: vi.fn(async () => undefined),
+  discardTenantEmail: vi.fn(async () => undefined),
   deliverInvitationEmail: vi.fn(async () => undefined),
   openCorrespondence: vi.fn(
     async (): Promise<{
@@ -61,6 +62,10 @@ vi.mock('@/domains/retention', () => ({
 }));
 vi.mock('@/domains/calendar/service', () => ({
   processReminderSweep: deps.processReminderSweep,
+}));
+vi.mock('@/lib/email/queue', async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  discardTenantEmail: deps.discardTenantEmail,
 }));
 vi.mock('@/lib/email/invitation-sweep', () => ({
   sweepWaitingInvitations: deps.sweepWaitingInvitations,
@@ -240,6 +245,23 @@ describe('worker processors', () => {
     ]);
     expect(logged).not.toContain(secret);
     expect(logged).not.toContain('ada@council.example');
+  });
+
+  it('deletes a sent copy, and never sends again because that failed', async () => {
+    const message = { to: 'ada@council.example', subject: 'S', text: 'T', html: null };
+    deps.openCorrespondence.mockResolvedValue(message);
+    const send = () =>
+      PROCESSORS[QueueName.Email](job({ messageId: 'msg-1' }), asLogger(logger()));
+
+    deps.discardTenantEmail.mockRejectedValueOnce(new Error('database down'));
+    await expect(send()).resolves.toBeUndefined();
+    expect(deps.discardTenantEmail).toHaveBeenCalledWith('org-1', 'msg-1');
+
+    // Not sent, so the retry still needs the copy.
+    deps.discardTenantEmail.mockClear();
+    deps.sendEmail.mockRejectedValueOnce(new Error('email provider down'));
+    await expect(send()).rejects.toThrow(/provider down/);
+    expect(deps.discardTenantEmail).not.toHaveBeenCalled();
   });
 
   it('hands an invitation job to invitation delivery by id', async () => {

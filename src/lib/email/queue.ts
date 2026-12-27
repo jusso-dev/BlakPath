@@ -1,5 +1,5 @@
-import { and, eq } from 'drizzle-orm';
-import { correspondenceMessages } from '@/db/schema';
+import { and, eq, notExists } from 'drizzle-orm';
+import { correspondenceItems, correspondenceMessages } from '@/db/schema';
 import { scopeFor } from '@/db/tenant-db';
 import { insertSealedCorrespondence } from '@/lib/encryption/tenant-fields';
 import { addJob, QueueName } from '@/lib/queues';
@@ -99,15 +99,34 @@ export async function queueTenantEmail(input: QueueTenantEmailInput): Promise<st
       { jobId: messageId },
     );
   } catch (error) {
-    await scopeFor(input.organisationId)
-      .db.delete(correspondenceMessages)
-      .where(
-        and(
-          eq(correspondenceMessages.organisationId, input.organisationId),
-          eq(correspondenceMessages.id, messageId),
-        ),
-      );
+    await discardTenantEmail(input.organisationId, messageId);
     throw error;
   }
   return messageId;
+}
+
+/**
+ * Delete the saved copy of an email that has been sent, or never will be. Nothing
+ * reads it again, and it holds the recipient's address. A case letter's copy
+ * belongs to the case and follows its retention, so one is never deleted here.
+ */
+export async function discardTenantEmail(
+  organisationId: string,
+  messageId: string,
+): Promise<void> {
+  const { db } = scopeFor(organisationId);
+  await db
+    .delete(correspondenceMessages)
+    .where(
+      and(
+        eq(correspondenceMessages.organisationId, organisationId),
+        eq(correspondenceMessages.id, messageId),
+        notExists(
+          db
+            .select({ id: correspondenceItems.id })
+            .from(correspondenceItems)
+            .where(eq(correspondenceItems.messageId, correspondenceMessages.id)),
+        ),
+      ),
+    );
 }
