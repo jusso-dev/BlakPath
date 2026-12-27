@@ -90,3 +90,22 @@ export {
   type BulkAssignResult,
   type RegisterAssignee,
 } from './service';
+
+export {
+  DECEASED_RELATIVE_REDACTED_LABEL,
+  SUBJECT_BUNDLE_PERMISSIONS,
+  buildApplicationSubjectBundle,
+  subjectBundleFilename,
+  type ApplicationSubjectBundle,
+  type BuildSubjectBundleOptions,
+  type SubjectBundleFamilyLink,
+  type SubjectBundleFormat,
+  type SubjectBundleOmittedSection,
+} from './subject-bundle';
+
+export {
+  BUNDLE_MARGIN_PT,
+  BUNDLE_PAGE_HEIGHT_PT,
+  BUNDLE_PAGE_WIDTH_PT,
+  renderSubjectBundlePdf,
+} from './subject-bundle-pdf';

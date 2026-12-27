@@ -41,6 +41,10 @@ const nextConfig: NextConfig = {
     '/api/applications/[id]/correspondence/[correspondenceId]/send/route': [
       './src/domains/certificates/fonts/**/*',
     ],
+    '/api/applications/[id]/subject-bundle': ['./src/domains/certificates/fonts/**/*'],
+    '/api/applications/[id]/subject-bundle/route': [
+      './src/domains/certificates/fonts/**/*',
+    ],
   },
   serverExternalPackages: [
     '@node-rs/argon2',

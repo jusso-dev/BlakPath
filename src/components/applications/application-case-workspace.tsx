@@ -83,6 +83,10 @@ interface WorkspacePermissions {
   classifyEvidence: boolean;
   /** Staff recording a file received for the applicant, not their own upload. */
   uploadOnBehalf: boolean;
+  /** Staff authorised to export an APP 12 Subject Access Bundle for this case. */
+  exportSubjectBundle?: boolean | undefined;
+  /** Whether the viewer holds genealogy read access (family-links section in exports). */
+  readFamilyLinks?: boolean | undefined;
 }
 
 interface CaseClient {
@@ -236,6 +240,7 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
   const [assigneeUserId, setAssigneeUserId] = useState('');
   const [pauseReason, setPauseReason] =
     useState<CommunicationPauseReason>('sorry_business');
+  const [bundleIncludeDeceasedNames, setBundleIncludeDeceasedNames] = useState(false);
   const canPauseCommunications =
     props.permissions.updateIntake || props.permissions.assign;
   const evidenceDeceasedWarning =
@@ -446,6 +451,60 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
       window.location.assign(data.url);
     } catch {
       setError('That file could not be downloaded. Check your connection.');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function downloadSubjectBundle(format: 'json' | 'pdf') {
+    setBusy(`subject-bundle:${format}`);
+    setError(null);
+    setMessage(null);
+    try {
+      const query = new URLSearchParams({ format });
+      if (props.permissions.readFamilyLinks && bundleIncludeDeceasedNames) {
+        query.set('includeDeceasedNames', 'true');
+      }
+      const response = await withStepUp(
+        () =>
+          fetch(
+            `/api/applications/${props.applicationId}/subject-bundle?${query.toString()}`,
+          ),
+        () => stepUp.request(),
+      );
+      if (!response.ok) {
+        setError(
+          response.status === 401
+            ? 'Confirm it is you to export this personal information bundle. You stay signed in.'
+            : response.status === 403
+              ? 'You do not have permission to export this subject access bundle.'
+              : 'The subject access bundle could not be downloaded.',
+        );
+        return;
+      }
+      const blob = await response.blob();
+      const disposition = response.headers.get('Content-Disposition') ?? '';
+      const nameMatch = disposition.match(/filename="([^"]+)"/);
+      const filename =
+        nameMatch?.[1] ?? `subject-access-${props.applicationId}.${format}`;
+      const objectUrl = URL.createObjectURL(blob);
+      try {
+        const anchor = document.createElement('a');
+        anchor.href = objectUrl;
+        anchor.download = filename;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+      } finally {
+        URL.revokeObjectURL(objectUrl);
+      }
+      setMessage(
+        `Subject access bundle (${format.toUpperCase()}) downloaded and recorded in the audit trail.`,
+      );
+    } catch {
+      setError(
+        'The subject access bundle could not be downloaded. Check your connection.',
+      );
     } finally {
       setBusy(null);
     }
@@ -1267,6 +1326,69 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
                 {busy === 'pause-comms' ? 'Pausing…' : 'Pause communications'}
               </Button>
             </form>
+          </section>
+        ) : null}
+
+        {props.permissions.exportSubjectBundle ? (
+          <section className="border-border border-t pt-5 print:hidden">
+            <h2 className="text-sm font-semibold">Individual rights export (APP 12)</h2>
+            <p className="text-muted-foreground mt-1 text-xs">
+              Compile this applicant’s recorded case information for an Australian Privacy
+              Principle 12 access request. Staff-only notes, committee votes, and unsent
+              drafts are excluded automatically. Every export requires recent sign-in
+              confirmation and is recorded in the audit trail.
+            </p>
+            {props.communicationsPausedAt ? (
+              <p className="text-foreground mt-2 text-xs font-medium">
+                Communications are paused on this case (
+                {communicationPauseLabel(props.communicationsPauseReason)}). Check
+                cultural protocols before posting or emailing this bundle.
+              </p>
+            ) : null}
+            {props.permissions.readFamilyLinks ? (
+              <label className="mt-3 flex items-start gap-2 text-xs">
+                <input
+                  type="checkbox"
+                  checked={bundleIncludeDeceasedNames}
+                  disabled={!hydrated || busy !== null}
+                  onChange={(event) =>
+                    setBundleIncludeDeceasedNames(event.target.checked)
+                  }
+                  className="mt-0.5 size-4 rounded border"
+                />
+                <span>
+                  Include deceased relative names in family links (withheld by default for
+                  cultural safety)
+                </span>
+              </label>
+            ) : (
+              <p className="text-muted-foreground mt-2 text-xs">
+                Family links are omitted unless exported by a role holding genealogy
+                permission.
+              </p>
+            )}
+            <div className="mt-3 flex flex-wrap gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                disabled={!hydrated || busy !== null}
+                onClick={() => downloadSubjectBundle('pdf')}
+              >
+                <Download className="mr-1.5 size-4" aria-hidden="true" />
+                {busy === 'subject-bundle:pdf' ? 'Preparing PDF…' : 'Download PDF bundle'}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={!hydrated || busy !== null}
+                onClick={() => downloadSubjectBundle('json')}
+              >
+                <Download className="mr-1.5 size-4" aria-hidden="true" />
+                {busy === 'subject-bundle:json'
+                  ? 'Preparing JSON…'
+                  : 'Download JSON bundle'}
+              </Button>
+            </div>
           </section>
         ) : null}
 

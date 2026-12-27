@@ -30,6 +30,7 @@ import { POST as rotateScimCredential } from '@/app/api/scim/credentials/[id]/ro
 import { POST as createWebhook } from '@/app/api/webhooks/route';
 import { POST as sendLetter } from '@/app/api/applications/[id]/correspondence/[correspondenceId]/send/route';
 import { POST as notifyEvidenceRequest } from '@/app/api/applications/[id]/evidence-requests/[requestId]/notify/route';
+import { GET as exportSubjectBundle } from '@/app/api/applications/[id]/subject-bundle/route';
 import { POST as redeliverWebhook } from '@/app/api/webhooks/[id]/deliveries/[deliveryId]/redeliver/route';
 import { DELETE as clearMemberSuppression } from '@/app/api/memberships/[id]/email-suppression/route';
 import { DELETE as clearInvitationSuppression } from '@/app/api/membership-invitations/[id]/email-suppression/route';
@@ -103,6 +104,14 @@ describe('listed routes require a fresh session', () => {
         }),
       }),
       STEP_UP_ROUTES['POST /api/applications/[id]/evidence-requests/[requestId]/notify'],
+    );
+    requireRecentAuth.mockClear();
+    await expectStale(
+      exportSubjectBundle(
+        new Request('http://localhost/api/applications/1/subject-bundle') as never,
+        params,
+      ),
+      STEP_UP_ROUTES['GET /api/applications/[id]/subject-bundle'],
     );
     requireRecentAuth.mockClear();
     await expectStale(createKey(post() as never), STEP_UP_ROUTES['POST /api/keys']);

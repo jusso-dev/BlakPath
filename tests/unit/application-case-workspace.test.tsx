@@ -222,4 +222,69 @@ describe('application case workspace', () => {
       }),
     );
   });
+
+  it('exports an APP 12 subject access bundle and only forwards deceased-name opt-in when checked', async () => {
+    const fetchMock = vi.mocked(fetch);
+    const createObjectUrl = vi.fn(() => 'blob:subject-bundle');
+    const revokeObjectUrl = vi.fn();
+    vi.stubGlobal('URL', {
+      ...URL,
+      createObjectURL: createObjectUrl,
+      revokeObjectURL: revokeObjectUrl,
+    });
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {});
+
+    fetchMock.mockResolvedValueOnce(
+      new Response('{"schemaVersion":"1.0"}', {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="subject-access-APP-1.json"',
+        },
+      }),
+    );
+    fetchMock.mockResolvedValueOnce(
+      new Response(new Uint8Array([0x25, 0x50, 0x44, 0x46]), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/pdf',
+          'Content-Disposition': 'attachment; filename="subject-access-APP-1.pdf"',
+        },
+      }),
+    );
+
+    render(
+      workspace({
+        permissions: {
+          ...permissions,
+          exportSubjectBundle: true,
+          readFamilyLinks: true,
+        },
+      }),
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Download JSON bundle' }));
+    expect(
+      await screen.findByText(/Subject access bundle \(JSON\) downloaded/i),
+    ).toBeTruthy();
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/applications/app-1/subject-bundle?format=json',
+    );
+
+    const optIn = screen.getByLabelText(
+      /Include deceased relative names in family links/i,
+    );
+    fireEvent.click(optIn);
+    fireEvent.click(screen.getByRole('button', { name: 'Download PDF bundle' }));
+    expect(
+      await screen.findByText(/Subject access bundle \(PDF\) downloaded/i),
+    ).toBeTruthy();
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/api/applications/app-1/subject-bundle?format=pdf&includeDeceasedNames=true',
+    );
+    expect(revokeObjectUrl).toHaveBeenCalledWith('blob:subject-bundle');
+    clickSpy.mockRestore();
+  });
 });

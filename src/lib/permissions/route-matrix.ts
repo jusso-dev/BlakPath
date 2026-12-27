@@ -171,6 +171,11 @@ const CORRESPONDENCE_CASE_READ = [
   'application:read-assigned',
 ] as const satisfies readonly Permission[];
 
+const SUBJECT_BUNDLE_READ = [
+  'report:export',
+  'correspondence:send',
+] as const satisfies readonly Permission[];
+
 const CORRESPONDENCE_TEMPLATE_READ = [
   'correspondence:manage-templates',
   'correspondence:send',
@@ -325,6 +330,8 @@ export const ROUTE_MATRIX: readonly RouteMatrixEntry[] = [
     body: { operation: 'approve' },
   }),
   route('POST', '/api/applications/[id]/reviews', anyOf(['review:create'])),
+  // Step-up first, then staff release permission plus case readability.
+  route('GET', '/api/applications/[id]/subject-bundle', anyOf(SUBJECT_BUNDLE_READ)),
   // Gated in the audit domain (`src/domains/audit/log.ts`); a refusal is
   // itself recorded on the tenant chain.
   route('GET', '/api/audit/events', anyOf(['audit:view']), {

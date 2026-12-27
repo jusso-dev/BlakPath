@@ -250,6 +250,10 @@ export default async function ApplicationDetailPage({
                 application.applicantUserId === ctx.userId &&
                 hasPermission(subject, 'evidence:upload-own')
               ),
+            exportSubjectBundle:
+              hasAny(subject, ['report:export', 'correspondence:send']) &&
+              hasAny(subject, ['application:read-any', 'application:read-assigned']),
+            readFamilyLinks,
           },
         },
         familyLinks: familyLinks && {

@@ -40,6 +40,8 @@ export const STEP_UP_ROUTES = {
     STEP_UP_WINDOWS.sensitiveAction,
   'POST /api/applications/[id]/evidence-requests/[requestId]/notify':
     STEP_UP_WINDOWS.sensitiveAction,
+  // An APP 12 subject access bundle compiles personal information across the case.
+  'GET /api/applications/[id]/subject-bundle': STEP_UP_WINDOWS.sensitiveAction,
   'POST /api/keys': STEP_UP_WINDOWS.privileged,
   'POST /api/webhooks': STEP_UP_WINDOWS.privileged,
   'POST /api/webhooks/[id]/deliveries/[deliveryId]/redeliver': STEP_UP_WINDOWS.privileged,

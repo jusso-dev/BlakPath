@@ -113,7 +113,10 @@ capability, and the response never includes the recorded holder details.
 `GET /api/public/correspondence/[token]/certificate` also takes no session: the
 letter link is the capability. Sending a letter (`.../send` and
 `.../notify`) needs a fresh sign-in because it releases case information to
-the applicant. Reading a meeting pack (`GET /api/meetings/[id]/pack`) also needs
+the applicant. Exporting a case APP 12 subject access bundle
+(`GET /api/applications/[id]/subject-bundle`) also needs a fresh sign-in,
+excludes internal notes/votes/drafts, gates family links on genealogy read
+permission, and is audited as `export.downloaded`. Reading a meeting pack (`GET /api/meetings/[id]/pack`) also needs
 a fresh sign-in, and both a view and a refusal are audited.
 `POST /api/organisations/applications` answers 403 for an unknown organisation
 or one that has not opened public applications, before the session is read.
@@ -143,6 +146,7 @@ guard-exempt `/api/public` prefix.
 | POST   | `/api/applications/[id]/family-links`                           | `family-link:request`                                                                                                                                                                                                                                                                                      | intake-officer     |
 | PATCH  | `/api/applications/[id]/family-links/[linkId]`                  | `family-link:request` or `family-link:approve`                                                                                                                                                                                                                                                             | intake-officer     |
 | POST   | `/api/applications/[id]/reviews`                                | `review:create`                                                                                                                                                                                                                                                                                            | applicant          |
+| GET    | `/api/applications/[id]/subject-bundle`                         | `report:export` or `correspondence:send` (and a staff case read; step-up auth)                                                                                                                                                                                                                             | applicant          |
 | GET    | `/api/audit/events`                                             | `audit:view`                                                                                                                                                                                                                                                                                               | applicant          |
 | GET    | `/api/audit/events/export`                                      | `audit:view`                                                                                                                                                                                                                                                                                               | applicant          |
 | POST   | `/api/audit/reviews`                                            | `audit:view`                                                                                                                                                                                                                                                                                               | applicant          |

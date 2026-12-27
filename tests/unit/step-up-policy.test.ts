@@ -29,6 +29,7 @@ const LISTED_ROUTES = [
   'GET /api/meetings/[id]/pack',
   'POST /api/applications/[id]/correspondence/[correspondenceId]/send',
   'POST /api/applications/[id]/evidence-requests/[requestId]/notify',
+  'GET /api/applications/[id]/subject-bundle',
   'POST /api/keys',
   'POST /api/webhooks',
   'POST /api/webhooks/[id]/deliveries/[deliveryId]/redeliver',
@@ -84,6 +85,9 @@ describe('step-up route map', () => {
     expect(
       STEP_UP_ROUTES['POST /api/applications/[id]/evidence-requests/[requestId]/notify'],
     ).toBe(STEP_UP_WINDOWS.sensitiveAction);
+    expect(STEP_UP_ROUTES['GET /api/applications/[id]/subject-bundle']).toBe(
+      STEP_UP_WINDOWS.sensitiveAction,
+    );
     expect(STEP_UP_ROUTES['POST /api/keys']).toBe(STEP_UP_WINDOWS.privileged);
     expect(STEP_UP_ROUTES['POST /api/webhooks']).toBe(STEP_UP_WINDOWS.privileged);
     expect(
