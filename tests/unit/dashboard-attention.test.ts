@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { deriveAttention, type PipelineCounts } from '@/domains/dashboard/attention';
+import { pageFiltersSchema } from '@/domains/rights-requests/schemas';
 
 /**
  * `deriveAttention` is pure display logic: it turns a pipeline snapshot into an
@@ -19,6 +20,8 @@ function emptyCounts(overrides: Partial<PipelineCounts> = {}): PipelineCounts {
     meetingsUpcoming: 0,
     tasksByColumn: {},
     tasksOverdue: 0,
+    rightsRequestsOverdue: 0,
+    rightsRequestsDueSoon: 0,
     ...overrides,
   };
 }
@@ -76,6 +79,35 @@ describe('deriveAttention', () => {
       'applications-awaiting-evidence',
     ]);
     expect(items.map((i) => i.count)).toEqual([7, 4, 2]);
+  });
+
+  it('puts overdue rights requests before ones that are only due soon', () => {
+    const items = deriveAttention(
+      emptyCounts({
+        rightsRequestsOverdue: 1,
+        rightsRequestsDueSoon: 6,
+        tasksOverdue: 9,
+      }),
+    );
+    expect(items.map((item) => [item.key, item.severity])).toEqual([
+      ['rights-requests-overdue', 'critical'],
+      ['tasks-overdue', 'warning'],
+      ['rights-requests-due-soon', 'warning'],
+    ]);
+  });
+
+  it('links rights requests to the register filter that lists them', () => {
+    const items = deriveAttention(
+      emptyCounts({ rightsRequestsOverdue: 1, rightsRequestsDueSoon: 1 }),
+    );
+    for (const item of items) {
+      const query = new URL(item.href ?? '', 'https://example.test').searchParams;
+      const filters = pageFiltersSchema.parse(Object.fromEntries(query));
+      expect(filters.due, item.key).toBe(
+        item.key === 'rights-requests-overdue' ? 'overdue' : 'due_soon',
+      );
+    }
+    expect(items).toHaveLength(2);
   });
 
   it('reads applications awaiting evidence from the status record', () => {

@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Activity, CalendarDays, ClipboardList, ListTodo } from 'lucide-react';
 import {
@@ -428,7 +429,16 @@ export function StatDashboard({
                   SEVERITY_CLASS[item.severity],
                 )}
               >
-                <span className="truncate">{item.label}</span>
+                {item.href ? (
+                  <Link
+                    href={item.href}
+                    className="truncate underline underline-offset-4"
+                  >
+                    {item.label}
+                  </Link>
+                ) : (
+                  <span className="truncate">{item.label}</span>
+                )}
                 <span className="font-semibold tabular-nums">{item.count}</span>
               </li>
             ))}

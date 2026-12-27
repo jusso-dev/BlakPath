@@ -187,6 +187,11 @@ const FUNCTIONS_NOT_COVERED: ReadonlyArray<{
       'Wrapper over previewRetentionSweep. See tests/integration/retention-sweep.test.ts.',
     functions: ['retention/service.previewRetention'],
   },
+  {
+    reason:
+      'Returns two counts, so there is no text to trace. The tenant filter is proved by tests/integration/rights-requests.test.ts.',
+    functions: ['rights-requests/service.countRightsRequestsDue'],
+  },
 ];
 
 /* ---------------------------------------------------------------------------

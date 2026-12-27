@@ -16,6 +16,7 @@ export type {
 } from './types';
 
 export {
+  countRightsRequestsDue,
   createRightsRequest,
   extendRightsRequest,
   getRightsRequest,

@@ -31,6 +31,10 @@ export interface PipelineCounts {
   tasksByColumn: Record<string, number>;
   /** Tasks past their due date and not yet done. */
   tasksOverdue: number;
+  /** Open rights requests past their due date that the reader may see. */
+  rightsRequestsOverdue: number;
+  /** Open rights requests due within a week that the reader may see. */
+  rightsRequestsDueSoon: number;
 }
 
 /** One prompt in the "needs attention" list. */
@@ -40,6 +44,8 @@ export interface AttentionItem {
   severity: 'info' | 'warning' | 'critical';
   label: string;
   count: number;
+  /** Page that lists exactly these items, when there is one. */
+  href?: string;
 }
 
 /** Sort rank for severities: critical first, then warning, then info. */
@@ -66,6 +72,20 @@ export function deriveAttention(counts: PipelineCounts): AttentionItem[] {
       severity: 'critical',
       label: 'Infected evidence to remove',
       count: counts.evidenceInfected,
+    },
+    {
+      key: 'rights-requests-overdue',
+      severity: 'critical',
+      label: 'Overdue rights requests',
+      count: counts.rightsRequestsOverdue,
+      href: '/rights-requests?due=overdue',
+    },
+    {
+      key: 'rights-requests-due-soon',
+      severity: 'warning',
+      label: 'Rights requests due soon',
+      count: counts.rightsRequestsDueSoon,
+      href: '/rights-requests?due=due_soon',
     },
     {
       key: 'applications-awaiting-evidence',
