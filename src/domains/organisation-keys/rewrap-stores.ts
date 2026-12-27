@@ -1,6 +1,5 @@
-import { and, asc, eq, gte, sql, type SQL } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
 import { db, type Database } from '@/db/client';
-import { evidence } from '@/db/schema';
 import { isEnvelopeV2 } from '@/lib/encryption/envelope';
 import { parseStoredEnvelope, serializeEnvelope } from '@/lib/encryption/field-codec';
 import { ENCRYPTED_COLUMNS, type InventoryColumn } from '@/lib/encryption/inventory';
@@ -11,79 +10,88 @@ import type {
   RewrapObjectItem,
 } from '@/lib/encryption/rewrap';
 import { env } from '@/lib/env';
+import { logger } from '@/lib/observability/logger';
 import { copyObjectUnderKey } from '@/lib/storage/object-rewrap';
 import { EVIDENCE_BUCKET, QUARANTINE_BUCKET, s3 } from '@/lib/storage/s3';
 
-export function expandEvidenceObjects(
-  rows: readonly {
-    id: string;
-    quarantineKey: string | null;
-    evidenceKey: string | null;
-  }[],
-  afterId: string | null,
-  limit: number,
-  buckets: { readonly quarantine: string; readonly evidence: string },
-): RewrapObjectItem[] {
-  const items: RewrapObjectItem[] = [];
-  for (const row of rows) {
-    // `#e` sorts before `#q`. Emit that order so a cursor cannot skip the
-    // later slot on the same evidence row.
-    const candidates: RewrapObjectItem[] = [];
-    if (row.evidenceKey) {
-      candidates.push({
-        id: `${row.id}#e`,
-        bucket: buckets.evidence,
-        key: row.evidenceKey,
-        kmsKeyArn: null,
-      });
-    }
-    if (row.quarantineKey) {
-      candidates.push({
-        id: `${row.id}#q`,
-        bucket: buckets.quarantine,
-        key: row.quarantineKey,
-        kmsKeyArn: null,
-      });
-    }
-    for (const item of candidates) {
-      if (afterId !== null && item.id <= afterId) continue;
-      items.push(item);
-      if (items.length >= limit) return items;
-    }
-  }
-  return items;
+interface ColumnRef {
+  readonly table: string;
+  readonly column: string;
 }
 
-interface FieldPosition {
-  readonly column: number;
-  readonly afterRowId: string | null;
-}
+/**
+ * Every column that holds the key of a file stored under the tenant CMK. A unit
+ * test compares this with the schema, so a new file column cannot be missed.
+ */
+export const STORED_OBJECT_COLUMNS: ReadonlyArray<
+  ColumnRef & { readonly bucket: 'evidence' | 'quarantine' }
+> = [
+  { table: 'evidence', column: 'evidence_key', bucket: 'evidence' },
+  { table: 'evidence', column: 'quarantine_key', bucket: 'quarantine' },
+  { table: 'certificates', column: 'pdf_object_key', bucket: 'evidence' },
+  { table: 'certificate_templates', column: 'logo_object_key', bucket: 'evidence' },
+  { table: 'correspondence_items', column: 'pdf_object_key', bucket: 'evidence' },
+  { table: 'export_requests', column: 'object_key', bucket: 'evidence' },
+];
 
-function fieldItemId(column: InventoryColumn, rowId: string): string {
+function itemId(column: ColumnRef, rowId: string): string {
   return `${column.table}.${column.column}:${rowId}`;
 }
 
 /**
- * Where to resume. A column that has left the inventory restarts the walk,
- * which is safe: items already on the new key are skipped.
+ * Where to resume in a list of columns. A column that has left the list
+ * restarts the walk, which is safe: re-wrapping an item twice changes nothing.
  */
-function parseFieldCursor(cursor: string | null): FieldPosition {
+function parseCursor(
+  columns: readonly ColumnRef[],
+  cursor: string | null,
+): { column: number; afterRowId: string | null } {
   if (!cursor) return { column: 0, afterRowId: null };
   const split = cursor.lastIndexOf(':');
   const name = cursor.slice(0, split);
-  const column = ENCRYPTED_COLUMNS.findIndex(
+  const column = columns.findIndex(
     (candidate) => `${candidate.table}.${candidate.column}` === name,
   );
   if (split <= 0 || column === -1) return { column: 0, afterRowId: null };
   return { column, afterRowId: cursor.slice(split + 1) };
 }
 
-/** Table and column names come from the inventory constant, never from input. */
-function identifiers(column: InventoryColumn): { table: SQL; value: SQL } {
+/** Table and column names come from constants in this repository, never from input. */
+function identifiers(column: ColumnRef): { table: SQL; value: SQL } {
   return {
     table: sql`${sql.identifier(column.table)}`,
     value: sql`${sql.identifier(column.column)}`,
   };
+}
+
+/** Up to `limit` non-null values after `cursor`, column by column, then by row id. */
+async function readColumns<C extends ColumnRef>(
+  database: Database,
+  organisationId: string,
+  columns: readonly C[],
+  cursor: string | null,
+  limit: number,
+  only: (column: C) => SQL = () => sql`true`,
+): Promise<Array<{ column: C; rowId: string; raw: string }>> {
+  const found: Array<{ column: C; rowId: string; raw: string }> = [];
+  const start = parseCursor(columns, cursor);
+  for (const [index, column] of columns.entries()) {
+    if (index < start.column) continue;
+    if (found.length >= limit) break;
+    const { table, value } = identifiers(column);
+    const after = index === start.column ? start.afterRowId : null;
+    const rows = (await database.execute(sql`
+      select id::text as id, ${value}::text as raw from ${table}
+      where organisation_id = ${organisationId}
+        and ${value} is not null
+        and ${only(column)}
+        ${after ? sql`and id > ${after}::uuid` : sql``}
+      order by ${table}.id
+      limit ${limit - found.length}
+    `)) as unknown as ReadonlyArray<{ id: string; raw: string }>;
+    for (const row of rows) found.push({ column, rowId: row.id, raw: row.raw });
+  }
+  return found;
 }
 
 /**
@@ -112,42 +120,29 @@ export function fieldStoreFor(
 
   return {
     async list(afterId, limit) {
-      const items: RewrapFieldItem[] = [];
       seen.clear();
-      const start = parseFieldCursor(afterId);
-      for (
-        let index = start.column;
-        index < ENCRYPTED_COLUMNS.length && items.length < limit;
-        index += 1
-      ) {
-        const column = ENCRYPTED_COLUMNS[index];
-        if (!column) break;
-        const { table, value } = identifiers(column);
-        const after = index === start.column ? start.afterRowId : null;
-        const rows = (await database.execute(sql`
-          select id::text as id, ${value}::text as raw from ${table}
-          where organisation_id = ${organisationId}
-            and ${value} is not null
-            and ${isEnvelopeColumn(column)}
-            ${after ? sql`and id > ${after}::uuid` : sql``}
-          order by ${table}.id
-          limit ${limit - items.length}
-        `)) as unknown as ReadonlyArray<{ id: string; raw: string }>;
-        for (const row of rows) {
-          const envelope = parseStoredEnvelope(JSON.parse(row.raw));
-          if (!envelope || !isEnvelopeV2(envelope)) {
-            throw new Error('Stored envelope is not version 2');
-          }
-          const id = fieldItemId(column, row.id);
-          seen.set(id, { column, rowId: row.id, raw: row.raw });
-          items.push({
-            id,
-            binding: { table: column.table, column: column.column, rowId: row.id },
-            envelope,
-          });
+      const values = await readColumns(
+        database,
+        organisationId,
+        ENCRYPTED_COLUMNS,
+        afterId,
+        limit,
+        isEnvelopeColumn,
+      );
+      return values.map((stored): RewrapFieldItem => {
+        const { column, rowId, raw } = stored;
+        const envelope = parseStoredEnvelope(JSON.parse(raw));
+        if (!envelope || !isEnvelopeV2(envelope)) {
+          throw new Error('Stored envelope is not version 2');
         }
-      }
-      return items;
+        const id = itemId(column, rowId);
+        seen.set(id, stored);
+        return {
+          id,
+          binding: { table: column.table, column: column.column, rowId },
+          envelope,
+        };
+      });
     },
 
     async save(item) {
@@ -188,33 +183,31 @@ export function fieldStoreFor(
   };
 }
 
+/** S3 has no such object. A missing bucket is a fault, so it does not count. */
+function objectIsGone(error: unknown): boolean {
+  return error instanceof Error && error.name === 'NoSuchKey';
+}
+
+/** Every stored file of one organisation: evidence, PDFs, logos and exports. */
 export function objectStoreFor(
   organisationId: string,
   database: Database = db,
 ): ObjectRewrapStore {
   return {
     async list(afterId, limit) {
-      const rowId = afterId ? afterId.split('#')[0] : null;
-      if (afterId && !rowId) return [];
-      const rows = await database
-        .select({
-          id: evidence.id,
-          quarantineKey: evidence.quarantineKey,
-          evidenceKey: evidence.evidenceKey,
-        })
-        .from(evidence)
-        .where(
-          and(
-            eq(evidence.organisationId, organisationId),
-            rowId ? gte(evidence.id, rowId) : undefined,
-          ),
-        )
-        .orderBy(asc(evidence.id))
-        .limit(limit + 1);
-      return expandEvidenceObjects(rows, afterId, limit, {
-        quarantine: QUARANTINE_BUCKET,
-        evidence: EVIDENCE_BUCKET,
-      });
+      const values = await readColumns(
+        database,
+        organisationId,
+        STORED_OBJECT_COLUMNS,
+        afterId,
+        limit,
+      );
+      return values.map(({ column, rowId, raw }): RewrapObjectItem => ({
+        id: itemId(column, rowId),
+        bucket: column.bucket === 'quarantine' ? QUARANTINE_BUCKET : EVIDENCE_BUCKET,
+        key: raw,
+        kmsKeyArn: null,
+      }));
     },
     async copyInPlace(item, kmsKeyArn) {
       if (env.S3_ENDPOINT) {
@@ -222,11 +215,20 @@ export function objectStoreFor(
           'Object re-wrap requires SSE-KMS. A local S3 endpoint cannot rotate a tenant CMK.',
         );
       }
-      await copyObjectUnderKey(s3, {
-        bucket: item.bucket,
-        key: item.key,
-        kmsKeyArn,
-      });
+      if (!item.key.startsWith(`${organisationId}/`)) {
+        throw new Error('Stored object is outside this organisation');
+      }
+      try {
+        await copyObjectUnderKey(s3, { bucket: item.bucket, key: item.key, kmsKeyArn });
+      } catch (error) {
+        // Expired exports and quarantine files can go before their row does.
+        // There is nothing left to re-wrap, and stopping would block the rest.
+        if (!objectIsGone(error)) throw error;
+        logger.warn(
+          { organisationId, itemId: item.id },
+          're-wrap skipped a missing file',
+        );
+      }
     },
   };
 }

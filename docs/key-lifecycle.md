@@ -56,6 +56,12 @@ refuses the same ARN, a key that is not active, and a second replacement while
 `key.replacement_started`. New writes use the new ARN immediately. Decrypt still
 accepts the previous ARN until the job clears it.
 
+Before starting, deploy `infra/aws/key-replacement-access.example.yaml` for that
+organisation. The standing worker role cannot read certificates, letters, logos
+or exports, so without it the job stops at the first of those files with
+`AccessDenied` and resumes once access is granted. Delete the stack after
+completion.
+
 `replaceOrganisationKey` enqueues `key-rewrap`. The job:
 
 1. Re-wraps each version-2 envelope in the columns listed in
@@ -63,8 +69,10 @@ accepts the previous ARN until the job clears it.
    same. `kid` and `wrappedDek` move to the new CMK. A value edited after it was
    read is left alone. The job starts a minute after the replacement so requests
    that loaded the old key can finish.
-2. Copies each evidence and quarantine object onto itself with
-   `ServerSideEncryption=aws:kms` and the new tenant CMK. A local S3 endpoint
+2. Copies each stored file onto itself with `ServerSideEncryption=aws:kms` and the
+   new tenant CMK: evidence, quarantined uploads, certificate and letter PDFs,
+   certificate logos and report exports. A file that no longer exists is skipped
+   and logged. Any other storage error stops the job. A local S3 endpoint
    cannot pretend that rotation happened and the copy fails closed.
 3. Checkpoints the cursor and counts after each saved item. Killing the worker
    loses at most the item in flight. The next attempt resumes. `last_error` is
@@ -76,11 +84,18 @@ accepts the previous ARN until the job clears it.
 The blind-index key moves to the new CMK in the same write that changes the ARN,
 so name and reference search keep working throughout.
 
-**Do not disable or delete the old CMK yet.** The object pass covers evidence
-files only. Certificate PDFs, letter PDFs, certificate logos and report exports
-stay encrypted under the old CMK and become unreadable without it.
+**`key.rewrap_completed` alone does not mean the old CMK is unused.** Before
+disabling it:
 
-Progress is `phase`, `fields_done`, `objects_done`, and the optional totals.
+- **Check the current files.** An upload that read the old key before the switch
+  can save its file after the job has passed. Fields are counted again at the
+  end, but files are not, so nothing in the app detects this. Let uploads and
+  exports that were running at the switch finish, then confirm with `HeadObject`
+  that `SSEKMSKeyId` is the new CMK for every file of that organisation.
+- **Keep it for older copies.** The job re-encrypts the current version of each
+  file only. Older versions in a versioned bucket, and backups or snapshots taken
+  before the job finished, still need the old CMK. Keep it enabled until those
+  have expired, and delete it only when no restore could need it.
 
 ## Crypto-shredding
 

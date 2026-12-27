@@ -1,4 +1,6 @@
 import { randomBytes } from 'node:crypto';
+import { getTableColumns, getTableName, is } from 'drizzle-orm';
+import { PgTable } from 'drizzle-orm/pg-core';
 import { describe, expect, it, vi } from 'vitest';
 import {
   fieldAad,
@@ -21,7 +23,8 @@ import {
   processOrganisationKeyRewrap,
   type PersistedRewrap,
 } from '@/domains/organisation-keys/rewrap-job';
-import { expandEvidenceObjects } from '@/domains/organisation-keys/rewrap-stores';
+import { STORED_OBJECT_COLUMNS } from '@/domains/organisation-keys/rewrap-stores';
+import * as schema from '@/db/schema';
 import { tenantObjectCopyInput } from '@/lib/storage/object-rewrap';
 
 const ORG = '11111111-1111-4111-8111-111111111111';
@@ -332,53 +335,7 @@ describe('key replacement re-wrap', () => {
     });
   });
 
-  it('expands evidence rows into copy targets and builds an SSE-KMS copy', () => {
-    const rows = [
-      {
-        id: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
-        quarantineKey: 'org/q',
-        evidenceKey: null,
-      },
-      {
-        id: 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff',
-        quarantineKey: null,
-        evidenceKey: 'org/e',
-      },
-    ];
-    const first = expandEvidenceObjects(rows, null, 1, {
-      quarantine: 'quarantine',
-      evidence: 'evidence',
-    });
-    expect(first).toEqual([
-      {
-        id: `${rows[0]?.id}#q`,
-        bucket: 'quarantine',
-        key: 'org/q',
-        kmsKeyArn: null,
-      },
-    ]);
-    const rest = expandEvidenceObjects(rows, first[0]?.id ?? null, 10, {
-      quarantine: 'quarantine',
-      evidence: 'evidence',
-    });
-    expect(rest.map((item) => item.key)).toEqual(['org/e']);
-
-    const both = {
-      id: 'cccccccc-dddd-4eee-8fff-111111111111',
-      quarantineKey: 'org/q2',
-      evidenceKey: 'org/e2',
-    };
-    const evidenceFirst = expandEvidenceObjects([both], null, 1, {
-      quarantine: 'quarantine',
-      evidence: 'evidence',
-    });
-    expect(evidenceFirst.map((item) => item.id)).toEqual([`${both.id}#e`]);
-    const quarantineSecond = expandEvidenceObjects([both], `${both.id}#e`, 10, {
-      quarantine: 'quarantine',
-      evidence: 'evidence',
-    });
-    expect(quarantineSecond.map((item) => item.id)).toEqual([`${both.id}#q`]);
-
+  it('builds an SSE-KMS copy under the replacement key', () => {
     expect(
       tenantObjectCopyInput({
         bucket: 'evidence',
@@ -393,5 +350,21 @@ describe('key replacement re-wrap', () => {
       SSEKMSKeyId: TO,
       MetadataDirective: 'COPY',
     });
+  });
+
+  it('lists every column in the schema that holds a stored file key', () => {
+    const inSchema = Object.values(schema)
+      .filter((value) => is(value, PgTable))
+      .flatMap((table) =>
+        Object.values(getTableColumns(table)).map(
+          (column) => `${getTableName(table)}.${column.name}`,
+        ),
+      )
+      .filter((name) => /\.(?:\w+_)?(?:object|evidence|quarantine)_key$/.test(name))
+      .sort();
+    expect(
+      STORED_OBJECT_COLUMNS.map(({ table, column }) => `${table}.${column}`).sort(),
+    ).toEqual(inSchema);
+    expect(inSchema.length).toBeGreaterThan(0);
   });
 });
