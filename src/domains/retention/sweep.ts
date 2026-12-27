@@ -61,6 +61,7 @@ import {
   EVIDENCE_BUCKET,
   QUARANTINE_BUCKET,
 } from '@/lib/storage/s3';
+import { lockForDisposal } from './disposal-lock';
 import {
   disposalAuthorityVerified,
   sweepBlockReason,
@@ -446,23 +447,29 @@ interface ObjectTarget {
   key: string;
 }
 
-async function deleteTargets(targets: ObjectTarget[]): Promise<void> {
+/**
+ * Delete stored files while the disposal lock is held. The query before each
+ * file keeps the transaction inside the idle timeout, and throws if the session
+ * and its lock were lost, so no further file is deleted unprotected.
+ */
+async function deleteTargets(tx: Tx, targets: ObjectTarget[]): Promise<void> {
   const seen = new Set<string>();
   for (const target of targets) {
     const token = `${target.bucket}\n${target.key}`;
     if (seen.has(token)) continue;
     seen.add(token);
+    await tx.execute(sql`select 1`);
     await deleteAllObjectVersions({ bucket: target.bucket, key: target.key });
   }
 }
 
 async function applicationObjectTargets(
-  scope: Scope,
+  tx: Tx,
   organisationId: string,
   applicationId: string,
 ): Promise<ObjectTarget[]> {
   const [files, pdfs, letters] = await Promise.all([
-    scope.db
+    tx
       .select({
         quarantineKey: evidence.quarantineKey,
         evidenceKey: evidence.evidenceKey,
@@ -474,7 +481,7 @@ async function applicationObjectTargets(
           eq(evidence.applicationId, applicationId),
         ),
       ),
-    scope.db
+    tx
       .select({ pdfObjectKey: certificates.pdfObjectKey })
       .from(certificates)
       .where(
@@ -484,7 +491,7 @@ async function applicationObjectTargets(
         ),
       ),
     // Printed letters carry the applicant's name and the live link.
-    scope.db
+    tx
       .select({ pdfObjectKey: correspondenceItems.pdfObjectKey })
       .from(correspondenceItems)
       .where(
@@ -1505,6 +1512,87 @@ function formHardWhere(
   ]);
 }
 
+/** No hold or open rights request covers the record at this moment. */
+async function stillUnprotected(
+  tx: Tx,
+  organisationId: string,
+  resourceType: SweepResourceType,
+  id: string,
+): Promise<boolean> {
+  if (resourceType === 'application') {
+    const rows = await tx
+      .select({ id: applications.id })
+      .from(applications)
+      .where(
+        where([
+          eq(applications.organisationId, organisationId),
+          eq(applications.id, id),
+          applicationNotHeld(organisationId),
+        ]),
+      );
+    return rows.length > 0;
+  }
+  if (resourceType === 'evidence') {
+    const rows = await tx
+      .select({ id: evidence.id })
+      .from(evidence)
+      .where(
+        where([
+          eq(evidence.organisationId, organisationId),
+          eq(evidence.id, id),
+          evidenceNotHeld(organisationId),
+        ]),
+      );
+    return rows.length > 0;
+  }
+  const rows = await tx
+    .select({ id: formResponses.id })
+    .from(formResponses)
+    .where(
+      where([
+        eq(formResponses.organisationId, organisationId),
+        eq(formResponses.id, id),
+        formResponseNotHeld(organisationId),
+      ]),
+    );
+  return rows.length > 0;
+}
+
+/**
+ * Dispose of one record in one transaction, under the disposal lock.
+ *
+ * Selection only finds candidates; a record can gain a hold, an open rights
+ * request or official status before its turn. All three are checked again here,
+ * and nothing can add a hold or a request until the files and rows are gone.
+ * Files go first: a failed delete rolls back before any marker is written, so
+ * the next sweep retries.
+ */
+async function disposeUnderLock(
+  scope: Scope,
+  organisationId: string,
+  record: {
+    resourceType: SweepResourceType;
+    id: string;
+    applicationId: string | null;
+  },
+  authorityVerified: boolean,
+  dispose: (tx: Tx) => Promise<void>,
+): Promise<'actioned' | 'skipped'> {
+  return scope.db.transaction(async (tx): Promise<'actioned' | 'skipped'> => {
+    await lockForDisposal(tx, organisationId);
+    if (
+      await disposalBlocked(tx, organisationId, record.applicationId, authorityVerified)
+    ) {
+      return 'skipped';
+    }
+    if (!(await stillUnprotected(tx, organisationId, record.resourceType, record.id))) {
+      return 'skipped';
+    }
+    await dispose(tx);
+    return 'actioned';
+  });
+}
+
 async function disposeApplication(
   scope: Scope,
   input: SweepInput,
@@ -1514,47 +1602,26 @@ async function disposeApplication(
   now: Date,
   audit: AuditInTx,
 ): Promise<'actioned' | 'skipped'> {
-  const action = policy.action;
-  if (
-    await disposalBlocked(
-      await reader(scope),
-      input.organisationId,
-      applicationId,
-      authorityVerified,
-    )
-  ) {
-    return 'skipped';
-  }
-  // Object delete is outside the database transaction. A failure throws before
-  // any tombstone or anonymise marker is written, so the next sweep retries.
-  if (action === 'purge' || action === 'anonymise') {
-    await deleteTargets(
-      await applicationObjectTargets(scope, input.organisationId, applicationId),
-    );
-  }
-  return scope.db.transaction(async (tx): Promise<'actioned'> => {
-    if (
-      await disposalBlocked(tx, input.organisationId, applicationId, authorityVerified)
-    ) {
-      throw new Error('Official record became protected during retention disposal');
-    }
-    if (action === 'anonymise') {
-      await anonymiseApplication(tx, input.organisationId, applicationId, now);
-    } else {
-      await tombstoneApplication(tx, input.organisationId, applicationId, now);
-      await registerDestruction(tx, policy, input, 'application', applicationId, now);
-    }
-    await audit(tx);
-    return 'actioned';
-  });
-}
-
-/**
- * `disposalBlocked` needs a transaction-shaped client for `.for('update')`.
- * The pre-check can use the pool; the row lock is taken again inside the write.
- */
-async function reader(scope: Scope): Promise<Tx> {
-  return scope.db as unknown as Tx;
+  const organisationId = input.organisationId;
+  return disposeUnderLock(
+    scope,
+    organisationId,
+    { resourceType: 'application', id: applicationId, applicationId },
+    authorityVerified,
+    async (tx) => {
+      await deleteTargets(
+        tx,
+        await applicationObjectTargets(tx, organisationId, applicationId),
+      );
+      if (policy.action === 'anonymise') {
+        await anonymiseApplication(tx, organisationId, applicationId, now);
+      } else {
+        await tombstoneApplication(tx, organisationId, applicationId, now);
+        await registerDestruction(tx, policy, input, 'application', applicationId, now);
+      }
+      await audit(tx);
+    },
+  );
 }
 
 export async function processRetentionSweep(input: SweepInput): Promise<void> {
@@ -1822,29 +1889,43 @@ async function hardDeleteOneApplication(
   authorityVerified: boolean,
   audit: AuditInTx,
 ): Promise<'actioned' | 'skipped'> {
-  if (
-    await disposalBlocked(
-      await reader(scope),
-      input.organisationId,
-      applicationId,
-      authorityVerified,
-    )
-  ) {
-    return 'skipped';
-  }
-  await deleteTargets(
-    await applicationObjectTargets(scope, input.organisationId, applicationId),
+  const organisationId = input.organisationId;
+  return disposeUnderLock(
+    scope,
+    organisationId,
+    { resourceType: 'application', id: applicationId, applicationId },
+    authorityVerified,
+    async (tx) => {
+      await deleteTargets(
+        tx,
+        await applicationObjectTargets(tx, organisationId, applicationId),
+      );
+      await hardDeleteApplication(tx, organisationId, applicationId);
+      await audit(tx);
+    },
   );
-  return scope.db.transaction(async (tx): Promise<'actioned'> => {
-    if (
-      await disposalBlocked(tx, input.organisationId, applicationId, authorityVerified)
-    ) {
-      throw new Error('Official record became protected during retention disposal');
-    }
-    await hardDeleteApplication(tx, input.organisationId, applicationId);
-    await audit(tx);
-    return 'actioned';
-  });
+}
+
+async function evidenceObjects(
+  scope: Scope,
+  organisationId: string,
+  evidenceId: string,
+): Promise<{ applicationId: string | null; targets: ObjectTarget[] } | null> {
+  const [row] = await scope.db
+    .select({
+      applicationId: evidence.applicationId,
+      quarantineKey: evidence.quarantineKey,
+      evidenceKey: evidence.evidenceKey,
+    })
+    .from(evidence)
+    .where(and(eq(evidence.organisationId, organisationId), eq(evidence.id, evidenceId)))
+    .limit(1);
+  if (!row) return null;
+  const targets: ObjectTarget[] = [];
+  if (row.evidenceKey) targets.push({ bucket: EVIDENCE_BUCKET, key: row.evidenceKey });
+  if (row.quarantineKey)
+    targets.push({ bucket: QUARANTINE_BUCKET, key: row.quarantineKey });
+  return { applicationId: row.applicationId, targets };
 }
 
 async function disposeEvidence(
@@ -1856,77 +1937,47 @@ async function disposeEvidence(
   now: Date,
   audit: AuditInTx,
 ): Promise<'actioned' | 'skipped'> {
-  const action = policy.action;
-  const [row] = await scope.db
-    .select({
-      applicationId: evidence.applicationId,
-      quarantineKey: evidence.quarantineKey,
-      evidenceKey: evidence.evidenceKey,
-    })
-    .from(evidence)
-    .where(
-      and(eq(evidence.organisationId, input.organisationId), eq(evidence.id, evidenceId)),
-    )
-    .limit(1);
+  const row = await evidenceObjects(scope, input.organisationId, evidenceId);
   if (!row) return 'skipped';
-  if (
-    await disposalBlocked(
-      await reader(scope),
-      input.organisationId,
-      row.applicationId,
-      authorityVerified,
-    )
-  ) {
-    return 'skipped';
-  }
-  const targets: ObjectTarget[] = [];
-  if (row.evidenceKey) targets.push({ bucket: EVIDENCE_BUCKET, key: row.evidenceKey });
-  if (row.quarantineKey)
-    targets.push({ bucket: QUARANTINE_BUCKET, key: row.quarantineKey });
-  await deleteTargets(targets);
-  return scope.db.transaction(async (tx): Promise<'actioned'> => {
-    if (
-      await disposalBlocked(
-        tx,
-        input.organisationId,
-        row.applicationId,
-        authorityVerified,
-      )
-    ) {
-      throw new Error('Official record became protected during retention disposal');
-    }
-    if (action === 'anonymise') {
-      await tx
-        .update(evidence)
-        .set({
-          fileName: ANONYMISED_PLACEHOLDER,
-          quarantineKey: null,
-          evidenceKey: null,
-          sha256: null,
-          anonymisedAt: now,
-          version: nextRowVersion(),
-        })
-        .where(
-          and(
-            eq(evidence.organisationId, input.organisationId),
-            eq(evidence.id, evidenceId),
-          ),
-        );
-    } else {
-      await tx
-        .update(evidence)
-        .set({ deletedAt: now, version: nextRowVersion() })
-        .where(
-          and(
-            eq(evidence.organisationId, input.organisationId),
-            eq(evidence.id, evidenceId),
-          ),
-        );
-      await registerDestruction(tx, policy, input, 'evidence', evidenceId, now);
-    }
-    await audit(tx);
-    return 'actioned';
-  });
+  return disposeUnderLock(
+    scope,
+    input.organisationId,
+    { resourceType: 'evidence', id: evidenceId, applicationId: row.applicationId },
+    authorityVerified,
+    async (tx) => {
+      await deleteTargets(tx, row.targets);
+      if (policy.action === 'anonymise') {
+        await tx
+          .update(evidence)
+          .set({
+            fileName: ANONYMISED_PLACEHOLDER,
+            quarantineKey: null,
+            evidenceKey: null,
+            sha256: null,
+            anonymisedAt: now,
+            version: nextRowVersion(),
+          })
+          .where(
+            and(
+              eq(evidence.organisationId, input.organisationId),
+              eq(evidence.id, evidenceId),
+            ),
+          );
+      } else {
+        await tx
+          .update(evidence)
+          .set({ deletedAt: now, version: nextRowVersion() })
+          .where(
+            and(
+              eq(evidence.organisationId, input.organisationId),
+              eq(evidence.id, evidenceId),
+            ),
+          );
+        await registerDestruction(tx, policy, input, 'evidence', evidenceId, now);
+      }
+      await audit(tx);
+    },
+  );
 }
 
 async function hardDeleteOneEvidence(
@@ -1936,55 +1987,26 @@ async function hardDeleteOneEvidence(
   authorityVerified: boolean,
   audit: AuditInTx,
 ): Promise<'actioned' | 'skipped'> {
-  const [row] = await scope.db
-    .select({
-      applicationId: evidence.applicationId,
-      quarantineKey: evidence.quarantineKey,
-      evidenceKey: evidence.evidenceKey,
-    })
-    .from(evidence)
-    .where(
-      and(eq(evidence.organisationId, input.organisationId), eq(evidence.id, evidenceId)),
-    )
-    .limit(1);
+  const row = await evidenceObjects(scope, input.organisationId, evidenceId);
   if (!row) return 'skipped';
-  if (
-    await disposalBlocked(
-      await reader(scope),
-      input.organisationId,
-      row.applicationId,
-      authorityVerified,
-    )
-  ) {
-    return 'skipped';
-  }
-  const targets: ObjectTarget[] = [];
-  if (row.evidenceKey) targets.push({ bucket: EVIDENCE_BUCKET, key: row.evidenceKey });
-  if (row.quarantineKey)
-    targets.push({ bucket: QUARANTINE_BUCKET, key: row.quarantineKey });
-  await deleteTargets(targets);
-  return scope.db.transaction(async (tx): Promise<'actioned'> => {
-    if (
-      await disposalBlocked(
-        tx,
-        input.organisationId,
-        row.applicationId,
-        authorityVerified,
-      )
-    ) {
-      throw new Error('Official record became protected during retention disposal');
-    }
-    await tx
-      .delete(evidence)
-      .where(
-        and(
-          eq(evidence.organisationId, input.organisationId),
-          eq(evidence.id, evidenceId),
-        ),
-      );
-    await audit(tx);
-    return 'actioned';
-  });
+  return disposeUnderLock(
+    scope,
+    input.organisationId,
+    { resourceType: 'evidence', id: evidenceId, applicationId: row.applicationId },
+    authorityVerified,
+    async (tx) => {
+      await deleteTargets(tx, row.targets);
+      await tx
+        .delete(evidence)
+        .where(
+          and(
+            eq(evidence.organisationId, input.organisationId),
+            eq(evidence.id, evidenceId),
+          ),
+        );
+      await audit(tx);
+    },
+  );
 }
 
 async function formApplicationId(
@@ -2015,47 +2037,38 @@ async function disposeFormResponse(
   now: Date,
   audit: AuditInTx,
 ): Promise<'actioned' | 'skipped'> {
-  const action = policy.action;
-  const applicationId = await formApplicationId(
+  const organisationId = input.organisationId;
+  const applicationId = await formApplicationId(scope, organisationId, formResponseId);
+  return disposeUnderLock(
     scope,
-    input.organisationId,
-    formResponseId,
-  );
-  if (
-    applicationId &&
-    (await disposalBlocked(
-      await reader(scope),
-      input.organisationId,
-      applicationId,
-      authorityVerified,
-    ))
-  ) {
-    return 'skipped';
-  }
-  return scope.db.transaction(async (tx): Promise<'actioned'> => {
-    if (
-      applicationId &&
-      (await disposalBlocked(tx, input.organisationId, applicationId, authorityVerified))
-    ) {
-      throw new Error('Official record became protected during retention disposal');
-    }
-    if (action === 'anonymise') {
-      await anonymiseFormResponseRow(tx, input.organisationId, formResponseId, now);
-    } else {
-      await tx
-        .update(formResponses)
-        .set({ deletedAt: now })
-        .where(
-          and(
-            eq(formResponses.organisationId, input.organisationId),
-            eq(formResponses.id, formResponseId),
-          ),
+    organisationId,
+    { resourceType: 'form_response', id: formResponseId, applicationId },
+    authorityVerified,
+    async (tx) => {
+      if (policy.action === 'anonymise') {
+        await anonymiseFormResponseRow(tx, organisationId, formResponseId, now);
+      } else {
+        await tx
+          .update(formResponses)
+          .set({ deletedAt: now })
+          .where(
+            and(
+              eq(formResponses.organisationId, organisationId),
+              eq(formResponses.id, formResponseId),
+            ),
+          );
+        await registerDestruction(
+          tx,
+          policy,
+          input,
+          'form_response',
+          formResponseId,
+          now,
         );
-      await registerDestruction(tx, policy, input, 'form_response', formResponseId, now);
-    }
-    await audit(tx);
-    return 'actioned';
-  });
+      }
+      await audit(tx);
+    },
+  );
 }
 
 async function hardDeleteOneFormResponse(
@@ -2065,38 +2078,23 @@ async function hardDeleteOneFormResponse(
   authorityVerified: boolean,
   audit: AuditInTx,
 ): Promise<'actioned' | 'skipped'> {
-  const applicationId = await formApplicationId(
+  const organisationId = input.organisationId;
+  const applicationId = await formApplicationId(scope, organisationId, formResponseId);
+  return disposeUnderLock(
     scope,
-    input.organisationId,
-    formResponseId,
+    organisationId,
+    { resourceType: 'form_response', id: formResponseId, applicationId },
+    authorityVerified,
+    async (tx) => {
+      await tx
+        .delete(formResponses)
+        .where(
+          and(
+            eq(formResponses.organisationId, organisationId),
+            eq(formResponses.id, formResponseId),
+          ),
+        );
+      await audit(tx);
+    },
   );
-  if (
-    applicationId &&
-    (await disposalBlocked(
-      await reader(scope),
-      input.organisationId,
-      applicationId,
-      authorityVerified,
-    ))
-  ) {
-    return 'skipped';
-  }
-  return scope.db.transaction(async (tx): Promise<'actioned'> => {
-    if (
-      applicationId &&
-      (await disposalBlocked(tx, input.organisationId, applicationId, authorityVerified))
-    ) {
-      throw new Error('Official record became protected during retention disposal');
-    }
-    await tx
-      .delete(formResponses)
-      .where(
-        and(
-          eq(formResponses.organisationId, input.organisationId),
-          eq(formResponses.id, formResponseId),
-        ),
-      );
-    await audit(tx);
-    return 'actioned';
-  });
 }

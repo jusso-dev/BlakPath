@@ -29,6 +29,7 @@ import {
   disposalClassFor,
   type DisposalCatalogue,
 } from './disposal';
+import { lockAgainstDisposal } from './disposal-lock';
 import { RetentionError } from './errors';
 import { DESTRUCTION_REGISTER_COLUMNS, destructionRegisterRows } from './register';
 import {
@@ -458,10 +459,12 @@ export async function placeHold(rawInput: PlaceHoldInput): Promise<LegalHoldRow>
 
   const input = placeHoldSchema.parse(rawInput);
   const scope = currentScope();
-  if (!(await retentionTargetExists(scope, input.resourceType, input.resourceId))) {
-    throw new RetentionTargetError();
-  }
   return scope.db.transaction(async (tx) => {
+    // A sweep may be disposing of this record. Wait, then check it still exists.
+    await lockAgainstDisposal(tx, scope.organisationId);
+    if (!(await retentionTargetExists(tx, scope, input.resourceType, input.resourceId))) {
+      throw new RetentionTargetError();
+    }
     const inserted = await tx
       .insert(legalHolds)
       .values(
@@ -571,12 +574,13 @@ export async function previewRetention(): Promise<RetentionPreviewItem[]> {
 }
 
 async function retentionTargetExists(
+  qx: Pick<TenantScope['db'], 'select'>,
   scope: TenantScope,
   resourceType: SweepResourceType,
   resourceId: string,
 ): Promise<boolean> {
   if (resourceType === 'application') {
-    const rows = await scope.db
+    const rows = await qx
       .select({ id: applications.id })
       .from(applications)
       .where(scope.where(applications.organisationId, eq(applications.id, resourceId)))
@@ -584,7 +588,7 @@ async function retentionTargetExists(
     return rows.length > 0;
   }
   if (resourceType === 'evidence') {
-    const rows = await scope.db
+    const rows = await qx
       .select({ id: evidence.id })
       .from(evidence)
       .where(scope.where(evidence.organisationId, eq(evidence.id, resourceId)))
@@ -592,7 +596,7 @@ async function retentionTargetExists(
     return rows.length > 0;
   }
   if (resourceType === 'form_response') {
-    const rows = await scope.db
+    const rows = await qx
       .select({ id: formResponses.id })
       .from(formResponses)
       .where(scope.where(formResponses.organisationId, eq(formResponses.id, resourceId)))

@@ -12,6 +12,10 @@ vi.mock('@/db/tenant-db', async () => {
   const { ORG_ID: orgId } = await import('./helpers/tenant');
   return scriptedTenantModule(orgId);
 });
+// Waiting for a disposal needs real locks: see retention-sweep.test.ts.
+const lockAgainstDisposal = vi.hoisted(() => vi.fn(async () => undefined));
+vi.mock('@/domains/retention/disposal-lock', () => ({ lockAgainstDisposal }));
+
 vi.mock('@/domains/audit/service', () => ({ recordAudit: audit.recordAudit }));
 
 // Sealing itself is covered by tenant-fields and the integration test. Here it

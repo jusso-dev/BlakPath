@@ -24,6 +24,7 @@ import {
 import { currentScope } from '@/db/tenant-db';
 import { getApplication } from '@/domains/applications';
 import { recordAudit } from '@/domains/audit/service';
+import { lockAgainstDisposal } from '@/domains/retention/disposal-lock';
 import {
   beforeConditionalWrite,
   nextRowVersion,
@@ -391,6 +392,23 @@ export async function createRightsRequest(raw: unknown): Promise<RightsRequestDe
   });
 
   await scope.db.transaction(async (tx) => {
+    // Retention may be disposing of this case. Wait for it, then make sure
+    // there is still a record to answer the request from.
+    await lockAgainstDisposal(tx, scope.organisationId);
+    if (applicationId) {
+      const live = await tx
+        .select({ id: applications.id })
+        .from(applications)
+        .where(
+          scope.where(
+            applications.organisationId,
+            eq(applications.id, applicationId),
+            isNull(applications.deletedAt),
+          ),
+        )
+        .limit(1);
+      if (live.length === 0) throw new AuthorizationError('POLICY_DENIED');
+    }
     await tx.insert(rightsRequests).values(
       scope.insertValues({
         ...sealed,
