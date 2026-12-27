@@ -1,6 +1,7 @@
 import { relations } from 'drizzle-orm';
 import {
   boolean,
+  index,
   integer,
   pgTable,
   text,
@@ -82,6 +83,7 @@ export const accounts = pgTable(
   },
   (table) => [
     uniqueIndex('accounts_provider_account_unique').on(table.providerId, table.accountId),
+    index('accounts_user_id_idx').on(table.userId),
   ],
 );
 
@@ -112,20 +114,31 @@ export const sessions = pgTable(
     }),
     ...timestamps,
   },
-  (table) => [uniqueIndex('sessions_token_unique').on(table.token)],
+  (table) => [
+    uniqueIndex('sessions_token_unique').on(table.token),
+    index('sessions_user_id_idx').on(table.userId),
+    index('sessions_expires_at_idx').on(table.expiresAt),
+  ],
 );
 
 /**
  * Short-lived verification values (email verification, password reset, OTP).
  * Maps to Better Auth's `verification`. Values are single-use and expiring.
  */
-export const verifications = pgTable('verifications', {
-  id: primaryId(),
-  identifier: text('identifier').notNull(),
-  value: text('value').notNull(),
-  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
-  ...timestamps,
-});
+export const verifications = pgTable(
+  'verifications',
+  {
+    id: primaryId(),
+    identifier: text('identifier').notNull(),
+    value: text('value').notNull(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    ...timestamps,
+  },
+  (table) => [
+    index('verifications_identifier_idx').on(table.identifier),
+    index('verifications_expires_at_idx').on(table.expiresAt),
+  ],
+);
 
 /**
  * WebAuthn / passkey credential (Better Auth passkey plugin).
@@ -152,7 +165,10 @@ export const passkeys = pgTable(
     aaguid: text('aaguid'),
     ...timestamps,
   },
-  (table) => [uniqueIndex('passkeys_credential_id_unique').on(table.credentialID)],
+  (table) => [
+    uniqueIndex('passkeys_credential_id_unique').on(table.credentialID),
+    index('passkeys_user_id_idx').on(table.userId),
+  ],
 );
 
 /**
@@ -164,27 +180,31 @@ export const passkeys = pgTable(
  * `ENCRYPTION_MASTER_KEY`, and not a KMS data key. Plaintext exists in the
  * auth process during enrolment and verification.
  */
-export const twoFactors = pgTable('two_factors', {
-  id: primaryId(),
-  userId: refId('user_id')
-    .notNull()
-    .references(() => users.id, { onDelete: 'cascade' }),
-  /** Better Auth ciphertext of the TOTP secret. Not a KMS envelope. */
-  secret: text('secret').notNull(),
-  /** Better Auth ciphertext of the recovery codes. Not a KMS envelope. */
-  backupCodes: text('backup_codes').notNull(),
-  /**
-   * True once the user has proved they can produce a code for this secret.
-   * Defaults to true so rows written before this column existed stay valid.
-   * A new enrolment is inserted with `verified` false until that proof.
-   */
-  verified: boolean('verified').notNull().default(true),
-  /** Consecutive failed second-factor checks. Reset after a success. */
-  failedVerificationCount: integer('failed_verification_count').notNull().default(0),
-  /** When set and still in the future, second-factor verification is refused. */
-  lockedUntil: timestamp('locked_until', { withTimezone: true }),
-  ...timestamps,
-});
+export const twoFactors = pgTable(
+  'two_factors',
+  {
+    id: primaryId(),
+    userId: refId('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    /** Better Auth ciphertext of the TOTP secret. Not a KMS envelope. */
+    secret: text('secret').notNull(),
+    /** Better Auth ciphertext of the recovery codes. Not a KMS envelope. */
+    backupCodes: text('backup_codes').notNull(),
+    /**
+     * True once the user has proved they can produce a code for this secret.
+     * Defaults to true so rows written before this column existed stay valid.
+     * A new enrolment is inserted with `verified` false until that proof.
+     */
+    verified: boolean('verified').notNull().default(true),
+    /** Consecutive failed second-factor checks. Reset after a success. */
+    failedVerificationCount: integer('failed_verification_count').notNull().default(0),
+    /** When set and still in the future, second-factor verification is refused. */
+    lockedUntil: timestamp('locked_until', { withTimezone: true }),
+    ...timestamps,
+  },
+  (table) => [index('two_factors_user_id_idx').on(table.userId)],
+);
 
 export const usersRelations = relations(users, ({ many }) => ({
   accounts: many(accounts),

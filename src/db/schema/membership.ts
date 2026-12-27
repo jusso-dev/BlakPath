@@ -1,4 +1,4 @@
-import { relations } from 'drizzle-orm';
+import { relations, sql } from 'drizzle-orm';
 import {
   boolean,
   index,
@@ -47,7 +47,12 @@ export const roles = pgTable(
     isSystem: boolean('is_system').notNull().default(false),
     ...timestamps,
   },
-  (table) => [uniqueIndex('roles_org_slug_unique').on(table.organisationId, table.slug)],
+  (table) => [
+    uniqueIndex('roles_org_slug_unique').on(table.organisationId, table.slug),
+    uniqueIndex('roles_platform_slug_unique')
+      .on(table.slug)
+      .where(sql`${table.organisationId} is null`),
+  ],
 );
 
 /**
@@ -135,6 +140,7 @@ export const membershipRoles = pgTable(
       table.membershipId,
       table.roleId,
     ),
+    index('membership_roles_role_idx').on(table.roleId),
   ],
 );
 
@@ -184,6 +190,7 @@ export const membershipInvitations = pgTable(
     uniqueIndex('membership_invitations_token_hash_unique').on(table.tokenHash),
     index('membership_invitations_org_status_idx').on(table.organisationId, table.status),
     index('membership_invitations_org_email_idx').on(table.organisationId, table.email),
+    index('membership_invitations_org_role_idx').on(table.organisationId, table.roleId),
   ],
 );
 

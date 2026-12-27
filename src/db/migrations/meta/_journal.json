@@ -372,6 +372,13 @@
       "when": 1798345659487,
       "tag": "0052_application_external_reference",
       "breakpoints": true
+    },
+    {
+      "idx": 53,
+      "version": "7",
+      "when": 1798346660267,
+      "tag": "0053_hot_auth_tenancy_fk_indexes",
+      "breakpoints": true
     }
   ]
 }

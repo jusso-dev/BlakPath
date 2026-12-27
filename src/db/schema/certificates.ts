@@ -178,6 +178,7 @@ export const certificates = pgTable(
       table.organisationId,
       table.applicationId,
     ),
+    index('certificates_decision_idx').on(table.decisionId),
   ],
 );
 

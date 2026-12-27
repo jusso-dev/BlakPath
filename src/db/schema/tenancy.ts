@@ -134,7 +134,10 @@ export const organisationDomains = pgTable(
     verificationToken: text('verification_token'),
     ...timestamps,
   },
-  (table) => [uniqueIndex('organisation_domains_domain_unique').on(table.domain)],
+  (table) => [
+    uniqueIndex('organisation_domains_domain_unique').on(table.domain),
+    index('organisation_domains_org_idx').on(table.organisationId),
+  ],
 );
 
 /**
@@ -158,10 +161,10 @@ export const featureFlags = pgTable(
     ...timestamps,
   },
   (table) => [
-    // NOTE: null organisation_id rows collide under a single unique index in
-    // Postgres only when non-null; platform defaults (null) are enforced unique
-    // per-key at the application layer. Tenant overrides are unique per (org,key).
     uniqueIndex('feature_flags_org_key_unique').on(table.organisationId, table.key),
+    uniqueIndex('feature_flags_platform_key_unique')
+      .on(table.key)
+      .where(sql`${table.organisationId} is null`),
   ],
 );
 
