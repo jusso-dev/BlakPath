@@ -1,4 +1,5 @@
 import { Queue, type JobsOptions, type QueueOptions } from 'bullmq';
+import { QUEUE_WAIT_MS, withinDeadline } from '@/lib/deadline';
 import { redis } from '@/lib/redis';
 import { logger } from '@/lib/observability/logger';
 import { malwareScanJobOptions } from '@/lib/queues/scan-policy';
@@ -109,7 +110,8 @@ export interface AddJobOptions extends JobsOptions {
 /**
  * Add a job to a queue after validating the tenant invariant. Prefer supplying
  * a deterministic `jobId` (e.g. derived from the entity id) so retries and
- * duplicate triggers do not create duplicate work.
+ * duplicate triggers do not create duplicate work. Rejects if Redis does not
+ * answer in time; the job may still be added once it returns.
  */
 export async function addJob<T extends TenantJob>(
   name: QueueName,
@@ -124,7 +126,10 @@ export async function addJob<T extends TenantJob>(
   const queue = getQueue(name);
   // BullMQ refuses custom ids containing `:` (it reserves them for repeat jobs).
   const jobId = options.jobId?.replaceAll(':', '-');
-  const job = await queue.add(jobName, safe, jobId ? { ...options, jobId } : options);
+  const job = await withinDeadline(
+    queue.add(jobName, safe, jobId ? { ...options, jobId } : options),
+    QUEUE_WAIT_MS,
+  );
   logger.debug(
     {
       queue: name,

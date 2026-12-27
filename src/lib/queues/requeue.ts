@@ -1,3 +1,4 @@
+import { QUEUE_WAIT_MS, withinDeadline } from '@/lib/deadline';
 import { getQueue, type QueueName } from '@/lib/queues';
 
 /**
@@ -5,26 +6,8 @@ import { getQueue, type QueueName } from '@/lib/queues';
  * Redis is only a nudge: case letters and invitation emails.
  */
 
-/** The queue client waits indefinitely while Redis is down, so stop waiting here. */
-export const QUEUE_WAIT_MS = 5_000;
-
 /** Work that failed every attempt is tried again after this. */
 export const FAILED_RETRY_MS = 60 * 60 * 1000;
-
-export async function withinDeadline<T>(work: Promise<T>): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(
-      () => reject(new Error('The queue did not answer in time')),
-      QUEUE_WAIT_MS,
-    );
-  });
-  try {
-    return await Promise.race([work, deadline]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
 
 /**
  * Make way for a job to be added again. A finished job keeps its id, and adding
@@ -36,7 +19,7 @@ export async function clearFinishedJob(
   jobId: string,
   now: Date,
 ): Promise<boolean> {
-  const job = await getQueue(name).getJob(jobId);
+  const job = await withinDeadline(getQueue(name).getJob(jobId), QUEUE_WAIT_MS);
   if (!job) return true;
   const state = await job.getState();
   if (state === 'failed') {

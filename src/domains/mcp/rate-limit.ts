@@ -1,5 +1,6 @@
 import { env } from '@/lib/env';
 import { logger } from '@/lib/observability/logger';
+import { REDIS_LIMIT_WAIT_MS, withinDeadline } from '@/lib/deadline';
 import { redis, tenantKey } from '@/lib/redis';
 import { mcpRateAllows, mcpRateWindow } from './policy';
 
@@ -35,7 +36,12 @@ export async function consumeMcpRateLimit(
   const { bucket, retryAfterSeconds } = mcpRateWindow(nowMs);
   const redisKey = tenantKey(organisationId, 'mcp-rl', keyId, bucket);
   try {
-    const count = Number(await redis.eval(INCR_WITH_TTL, 1, redisKey, '120'));
+    const count = Number(
+      await withinDeadline(
+        redis.eval(INCR_WITH_TTL, 1, redisKey, '120'),
+        REDIS_LIMIT_WAIT_MS,
+      ),
+    );
     if (!Number.isFinite(count) || !mcpRateAllows(count, env.MCP_RATE_LIMIT_PER_MINUTE)) {
       throw new McpRateLimitError(retryAfterSeconds);
     }

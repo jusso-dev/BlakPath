@@ -8,7 +8,7 @@ import {
 } from '@/lib/email/queue';
 import { logger } from '@/lib/observability/logger';
 import { QueueName } from '@/lib/queues';
-import { clearFinishedJob, withinDeadline } from '@/lib/queues/requeue';
+import { clearFinishedJob } from '@/lib/queues/requeue';
 
 /**
  * Queue invitations whose email never went out (worker side, per tenant).
@@ -104,7 +104,7 @@ export async function sweepWaitingInvitations(input: {
   for (const invitation of waiting) {
     // The queue stores ids with `-` in place of `:` (see `addJob`).
     const jobId = invitationEmailJobId(invitation).replaceAll(':', '-');
-    if (await withinDeadline(clearFinishedJob(QueueName.Email, jobId, now))) {
+    if (await clearFinishedJob(QueueName.Email, jobId, now)) {
       await queueInvitationEmail(invitation);
       queued += 1;
     }

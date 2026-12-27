@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { logger } from '@/lib/observability/logger';
+import { REDIS_LIMIT_WAIT_MS, withinDeadline } from '@/lib/deadline';
 import { platformKey, redis } from '@/lib/redis';
 
 /**
@@ -43,11 +44,11 @@ async function allow(
   windowSeconds: number,
 ): Promise<boolean> {
   try {
-    const count = Number(await redis.incr(key));
+    const count = Number(await withinDeadline(redis.incr(key), REDIS_LIMIT_WAIT_MS));
     if (!Number.isFinite(count)) return false;
     if (count === 1) {
       try {
-        await redis.expire(key, windowSeconds);
+        await withinDeadline(redis.expire(key, windowSeconds), REDIS_LIMIT_WAIT_MS);
       } catch (err) {
         logger.error({ err }, 'certificate verification rate limit expiry failed');
       }
