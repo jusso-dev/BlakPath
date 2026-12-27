@@ -117,7 +117,9 @@ integration('email burst pacing', () => {
       jobs: 500,
       senderQuota: 100,
       configuredQuota: 100,
-      throttleBackoffMs: 500,
+      // A pause replaces the limiter's current window. A shorter one, unlike
+      // production's, would let a stalled run finish faster than the limit.
+      throttleBackoffMs: 1_000,
     });
     expect(failed).toBe(0);
     expect(completed).toBe(500);
