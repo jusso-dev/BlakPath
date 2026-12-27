@@ -10,5 +10,7 @@ export const GET = tenantHandler(async function GET(
 ): Promise<Response> {
   const { id } = await params;
   const { url } = await withRequestTenant(() => getLetterDownloadUrl(id));
-  return NextResponse.redirect(url);
+  const response = NextResponse.redirect(url);
+  response.headers.set('Cache-Control', 'no-store');
+  return response;
 });

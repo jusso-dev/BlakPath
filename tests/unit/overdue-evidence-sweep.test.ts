@@ -21,7 +21,8 @@ vi.mock('@/db/tenant-db', async () => {
   return { ...tenant, scopeFor: () => scope };
 });
 
-const { processOverdueEvidenceSweep } = await import('@/domains/notifications/dispatch');
+const { notifyWorkflowEvent, processOverdueEvidenceSweep } =
+  await import('@/domains/notifications/dispatch');
 
 const now = new Date('2026-10-15T00:00:00Z');
 
@@ -100,5 +101,67 @@ describe('processOverdueEvidenceSweep', () => {
       processOverdueEvidenceSweep({ organisationId: 'org-1', correlationId: 'c-1', now }),
     ).resolves.toEqual({ notified: 0 });
     expect(deps.createNotification).toHaveBeenCalledTimes(2);
+  });
+
+  it('suppresses overdue evidence reminders and leaves requests unmarked while communications are paused', async () => {
+    script.results.push(
+      [
+        {
+          id: 'req-paused',
+          applicationId: 'app-paused',
+          requestedByUserId: 'requester',
+          status: 'open',
+          dueAt: new Date('2026-10-01T00:00:00Z'),
+          fulfilledAt: null,
+          cancelledAt: null,
+          overdueNotifiedAt: null,
+        },
+      ],
+      [
+        {
+          userId: 'requester',
+          permissionKey: 'application:read-any',
+          emailNotifications: true,
+        },
+      ],
+      [
+        {
+          applicantUserId: null,
+          clientId: null,
+          currentAssigneeUserId: 'requester',
+          communicationsPausedAt: new Date('2026-10-10T00:00:00Z'),
+        },
+      ],
+    );
+
+    await expect(
+      processOverdueEvidenceSweep({ organisationId: 'org-1', correlationId: 'c-1', now }),
+    ).resolves.toEqual({ notified: 0 });
+    expect(deps.createNotification).not.toHaveBeenCalled();
+    expect(script.ops).not.toContain('update');
+  });
+
+  it('suppresses workflow notifications while case communications are paused', async () => {
+    script.results.push([
+      {
+        applicantUserId: 'applicant-1',
+        clientId: null,
+        currentAssigneeUserId: 'assignee',
+        communicationsPausedAt: new Date('2026-10-10T00:00:00Z'),
+      },
+    ]);
+
+    const sent = await notifyWorkflowEvent({
+      organisationId: 'org-1',
+      correlationId: 'c-1',
+      event: {
+        kind: 'assignment',
+        applicationId: 'app-paused',
+        assigneeUserId: 'assignee',
+        actorUserId: 'other-staff',
+      },
+    });
+    expect(sent).toBe(0);
+    expect(deps.createNotification).not.toHaveBeenCalled();
   });
 });

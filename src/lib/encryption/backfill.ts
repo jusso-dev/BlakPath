@@ -13,6 +13,7 @@ import {
   formResponses,
   membershipInvitations,
   organisationSettings,
+  rightsRequests,
   webhookEndpoints,
 } from '@/db/schema';
 import { recordAudit } from '@/domains/audit/service';
@@ -50,6 +51,7 @@ const ORDER = [
   'consent_records',
   'membership_invitations',
   'form_invitations',
+  'rights_requests',
 ] as const;
 
 type BackfillTable = (typeof ORDER)[number];
@@ -528,7 +530,12 @@ async function backfillConsent(
     .limit(1);
   const wording = wordingRows[0]?.consentWording ?? null;
   const rows = await tenant.db
-    .select({ id: consentRecords.id, wordingSnapshot: consentRecords.wordingSnapshot })
+    .select({
+      id: consentRecords.id,
+      wordingSnapshot: consentRecords.wordingSnapshot,
+      witnessName: consentRecords.witnessName,
+      guardianName: consentRecords.guardianName,
+    })
     .from(consentRecords)
     .where(
       tenant.where(
@@ -540,36 +547,44 @@ async function backfillConsent(
     .limit(BATCH);
   let count = 0;
   for (const row of rows) {
+    const patch: Partial<typeof consentRecords.$inferInsert> = {};
     if (row.wordingSnapshot == null) {
-      if (wording == null) continue;
-      const sealed = await resaveText(
+      if (wording != null) {
+        const sealed = await resaveText(
+          scope,
+          bind('consent_records', 'wording_snapshot', row.id),
+          JSON.stringify(wording),
+        );
+        if (sealed.value) patch.wordingSnapshot = sealed.value;
+      }
+    } else if (!isTenantCiphertext(row.wordingSnapshot)) {
+      const saved = await resaveText(
         scope,
         bind('consent_records', 'wording_snapshot', row.id),
-        JSON.stringify(wording),
+        row.wordingSnapshot,
       );
-      if (!sealed.value) continue;
-      await tenant.db
-        .update(consentRecords)
-        .set({ wordingSnapshot: sealed.value })
-        .where(
-          and(
-            eq(consentRecords.organisationId, organisationId),
-            eq(consentRecords.id, row.id),
-          ),
-        );
-      count += 1;
-      continue;
+      if (saved.changed && saved.value !== null) patch.wordingSnapshot = saved.value;
     }
-    if (isTenantCiphertext(row.wordingSnapshot)) continue;
-    const saved = await resaveText(
-      scope,
-      bind('consent_records', 'wording_snapshot', row.id),
-      row.wordingSnapshot,
-    );
-    if (!saved.changed || saved.value === null) continue;
+    if (row.witnessName != null && !isTenantCiphertext(row.witnessName)) {
+      const saved = await resaveText(
+        scope,
+        bind('consent_records', 'witness_name', row.id),
+        row.witnessName,
+      );
+      if (saved.changed && saved.value !== null) patch.witnessName = saved.value;
+    }
+    if (row.guardianName != null && !isTenantCiphertext(row.guardianName)) {
+      const saved = await resaveText(
+        scope,
+        bind('consent_records', 'guardian_name', row.id),
+        row.guardianName,
+      );
+      if (saved.changed && saved.value !== null) patch.guardianName = saved.value;
+    }
+    if (Object.keys(patch).length === 0) continue;
     await tenant.db
       .update(consentRecords)
-      .set({ wordingSnapshot: saved.value })
+      .set(patch)
       .where(
         and(
           eq(consentRecords.organisationId, organisationId),
@@ -675,6 +690,66 @@ async function backfillFormInvitations(
   return { count, lastId: rows.at(-1)?.id ?? null, full: rows.length === BATCH };
 }
 
+async function backfillRightsRequests(
+  organisationId: string,
+  afterId: string | null,
+  scope: EncryptionScope,
+): Promise<Step> {
+  const tenant = tenantScope(organisationId);
+  const columns = {
+    requesterName: 'requester_name',
+    requesterContact: 'requester_contact',
+    notes: 'notes',
+    extensionNote: 'extension_note',
+    outcomeNote: 'outcome_note',
+  } as const;
+  const keys = Object.keys(columns) as (keyof typeof columns)[];
+  const rows = await tenant.db
+    .select({
+      id: rightsRequests.id,
+      requesterName: rightsRequests.requesterName,
+      requesterContact: rightsRequests.requesterContact,
+      notes: rightsRequests.notes,
+      extensionNote: rightsRequests.extensionNote,
+      outcomeNote: rightsRequests.outcomeNote,
+    })
+    .from(rightsRequests)
+    .where(
+      tenant.where(
+        rightsRequests.organisationId,
+        afterId ? gt(rightsRequests.id, afterId) : undefined,
+      ),
+    )
+    .orderBy(asc(rightsRequests.id))
+    .limit(BATCH);
+  let count = 0;
+  for (const row of rows) {
+    const patch: Partial<Record<keyof typeof columns, string>> = {};
+    for (const key of keys) {
+      const stored = row[key];
+      if (stored == null || isTenantCiphertext(stored)) continue;
+      const saved = await resaveText(
+        scope,
+        bind('rights_requests', columns[key], row.id),
+        stored,
+      );
+      if (saved.changed && saved.value !== null) patch[key] = saved.value;
+    }
+    if (Object.keys(patch).length === 0) continue;
+    await tenant.db
+      .update(rightsRequests)
+      .set(patch)
+      .where(
+        and(
+          eq(rightsRequests.organisationId, organisationId),
+          eq(rightsRequests.id, row.id),
+        ),
+      );
+    count += 1;
+  }
+  return { count, lastId: rows.at(-1)?.id ?? null, full: rows.length === BATCH };
+}
+
 async function runStep(
   table: BackfillTable,
   organisationId: string,
@@ -704,6 +779,8 @@ async function runStep(
       return backfillMembershipInvitations(organisationId, afterId, scope);
     case 'form_invitations':
       return backfillFormInvitations(organisationId, afterId, scope);
+    case 'rights_requests':
+      return backfillRightsRequests(organisationId, afterId, scope);
     default: {
       const unreachable: never = table;
       return unreachable;

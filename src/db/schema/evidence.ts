@@ -1,5 +1,13 @@
 import { relations } from 'drizzle-orm';
-import { bigint, date, index, pgTable, text, timestamp } from 'drizzle-orm/pg-core';
+import {
+  bigint,
+  boolean,
+  date,
+  index,
+  pgTable,
+  text,
+  timestamp,
+} from 'drizzle-orm/pg-core';
 import {
   organisationId as organisationIdCol,
   primaryId,
@@ -131,6 +139,12 @@ export const evidence = pgTable(
       onDelete: 'set null',
     }),
     classifiedAt: timestamp('classified_at', { withTimezone: true }),
+    /**
+     * Cultural-safety flag indicating this document may contain the name or
+     * image of a deceased person. Surfaces the organisation's warning before
+     * staff open or download the file.
+     */
+    containsDeceasedPerson: boolean('contains_deceased_person').notNull().default(false),
     /** Set once retention has anonymised this item. A later sweep skips it. */
     anonymisedAt: timestamp('anonymised_at', { withTimezone: true }),
     ...timestamps,

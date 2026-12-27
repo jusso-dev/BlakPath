@@ -34,7 +34,7 @@ services:
   # --- Web (Next.js standalone) --------------------------------------------
   web:
     # Release tag for this repo version. Set WEB_IMAGE to the published digest.
-    image: ${WEB_IMAGE:-ghcr.io/yumaitau/blakpath:0.1.0}
+    image: ${WEB_IMAGE:-ghcr.io/jusso-dev/blakpath:0.1.0}
     build:
       context: .
       dockerfile: Dockerfile
@@ -80,7 +80,7 @@ services:
   # --- Background worker (BullMQ) ------------------------------------------
   worker:
     # Set WORKER_IMAGE to the published digest for the same release.
-    image: ${WORKER_IMAGE:-ghcr.io/yumaitau/blakpath-worker:0.1.0}
+    image: ${WORKER_IMAGE:-ghcr.io/jusso-dev/blakpath-worker:0.1.0}
     build:
       context: .
       dockerfile: Dockerfile

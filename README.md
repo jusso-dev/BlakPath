@@ -1,7 +1,7 @@
 # BlakPath
 
 > **Public code. Open for audit.** This repository is public under
-> [`yumaitau`](https://github.com/yumaitau) so any community member, council,
+> [`jusso-dev`](https://github.com/jusso-dev) so any community member, council,
 > auditor or researcher can read, review and verify exactly what the software
 > does. No hidden logic. No hidden determination. The source is licensed under
 > the GNU Affero General Public License, version 3 only
@@ -252,11 +252,10 @@ lives at the repository root.
 ## Licence & governance — open code, community authority
 
 BlakPath source code is licensed under the GNU Affero General Public License,
-version 3 only ([`LICENSE`](LICENSE), SPDX `AGPL-3.0-only`). Copyright (C)
-2026 Yuma IT. That licence is the legal grant behind "public code, open for
-audit": you may run, study, modify and share the program, including when a
-modified version is offered as a network service, and corresponding source
-stays available to its users.
+version 3 only ([`LICENSE`](LICENSE), SPDX `AGPL-3.0-only`). That licence is the
+legal grant behind "public code, open for audit": you may run, study, modify and
+share the program, including when a modified version is offered as a network
+service, and corresponding source stays available to its users.
 
 Version 3 only. Later versions of the GNU licence do not apply unless the
 copyright holder adds that permission. This README is not legal advice; the

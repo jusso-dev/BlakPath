@@ -20,6 +20,7 @@ export {
 } from './schemas';
 
 export {
+  FormNoticeStaleError,
   FormResponseLinkError,
   FormTokenError,
   attachResponseToCase,
@@ -30,6 +31,7 @@ export {
   createInvitation,
   getForm,
   getPublicForm,
+  hashConsentWording,
   listForms,
   listInvitations,
   listResponses,
@@ -42,9 +44,11 @@ export {
   updateForm,
   type CaseFormResponse,
   type FormInvitationRow,
-  type PublicFormInvitation,
   type FormResponseRow,
   type FormRow,
+  type NoticeAcknowledgementInput,
   type PublicForm,
+  type PublicFormConsentWording,
   type PublicFormDraft,
+  type PublicFormInvitation,
 } from './service';

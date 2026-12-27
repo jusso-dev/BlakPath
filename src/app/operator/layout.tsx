@@ -46,13 +46,32 @@ export default async function OperatorLayout({ children }: { children: ReactNode
 
   return (
     <div className="mx-auto flex min-h-dvh w-full max-w-3xl flex-col px-4 py-8 sm:px-6">
-      <header className="mb-8 flex items-center justify-between gap-3">
-        <Link
-          href="/operator/break-glass"
-          className="text-lg font-semibold tracking-tight"
-        >
-          <span className="text-primary">Blak</span>Path operator
-        </Link>
+      <header className="mb-8 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-6">
+          <Link
+            href="/operator/break-glass"
+            className="text-lg font-semibold tracking-tight"
+          >
+            <span className="text-primary">Blak</span>Path operator
+          </Link>
+          <nav
+            aria-label="Operator navigation"
+            className="flex items-center gap-4 text-sm"
+          >
+            <Link
+              href="/operator/break-glass"
+              className="text-muted-foreground hover:text-foreground underline-offset-4 hover:underline"
+            >
+              Emergency access
+            </Link>
+            <Link
+              href="/operator/feature-flags"
+              className="text-muted-foreground hover:text-foreground underline-offset-4 hover:underline"
+            >
+              Feature flags
+            </Link>
+          </nav>
+        </div>
         <SignOutButton variant="outline" size="sm" />
       </header>
       <main id="main-content" tabIndex={-1}>

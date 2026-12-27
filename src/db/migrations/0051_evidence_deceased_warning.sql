@@ -1,0 +1,1 @@
+ALTER TABLE "evidence" ADD COLUMN "contains_deceased_person" boolean DEFAULT false NOT NULL;

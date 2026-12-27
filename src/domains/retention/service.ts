@@ -1,4 +1,5 @@
 import { desc, eq, isNull } from 'drizzle-orm';
+import { z } from 'zod';
 import {
   applications,
   destructionRegister,
@@ -58,6 +59,12 @@ export type RetentionPolicyRow = typeof retentionPolicies.$inferSelect;
 export type LegalHoldRow = typeof legalHolds.$inferSelect;
 export type DisposalAuthoritySignoffRow = typeof disposalAuthoritySignoffs.$inferSelect;
 export type DestructionRegisterRow = typeof destructionRegister.$inferSelect;
+
+const uuidSchema = z.uuid();
+
+function isUuid(value: string): boolean {
+  return uuidSchema.safeParse(value).success;
+}
 
 /** The hold target is not a row in this tenant. */
 export class RetentionTargetError extends Error {
@@ -204,6 +211,7 @@ export async function createPolicy(
 export async function activatePolicy(id: string): Promise<RetentionPolicyRow> {
   const ctx = requireTenantContext();
   requirePermission(subjectFromContext(ctx), 'retention:manage');
+  if (!isUuid(id)) throw new AuthorizationError('POLICY_DENIED');
 
   const scope = currentScope();
   const existing = await scope.db
@@ -408,6 +416,7 @@ export async function listPolicies(): Promise<RetentionPolicyRow[]> {
 export async function deletePolicy(id: string): Promise<void> {
   const ctx = requireTenantContext();
   requirePermission(subjectFromContext(ctx), 'retention:manage');
+  if (!isUuid(id)) throw new AuthorizationError('POLICY_DENIED');
   const scope = currentScope();
   await scope.db.transaction(async (tx) => {
     const updated = await tx
@@ -486,6 +495,7 @@ export async function placeHold(rawInput: PlaceHoldInput): Promise<LegalHoldRow>
 export async function releaseHold(id: string): Promise<LegalHoldRow> {
   const ctx = requireTenantContext();
   requirePermission(subjectFromContext(ctx), 'retention:manage');
+  if (!isUuid(id)) throw new AuthorizationError('POLICY_DENIED');
   const scope = currentScope();
   return scope.db.transaction(async (tx) => {
     const updated = await tx
@@ -499,7 +509,8 @@ export async function releaseHold(id: string): Promise<LegalHoldRow> {
         ),
       )
       .returning();
-    const row = expectRow(updated[0], 'legal hold');
+    const row = updated[0];
+    if (!row) throw new AuthorizationError('POLICY_DENIED');
 
     await recordAudit(
       {

@@ -1,6 +1,7 @@
 'use client';
 
 import {
+  AlertTriangle,
   CheckCircle2,
   Circle,
   Clock3,
@@ -19,6 +20,12 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import {
+  COMMUNICATION_PAUSE_LABELS,
+  COMMUNICATION_PAUSE_REASONS,
+  communicationPauseLabel,
+  type CommunicationPauseReason,
+} from '@/domains/applications/communications-pause';
+import {
   inferUploadContentType,
   UPLOAD_ACCEPT,
   uploadProblem,
@@ -30,6 +37,7 @@ interface CaseEvidence {
   fileName: string;
   status: string;
   classification: string | null;
+  containsDeceasedPerson?: boolean | undefined;
   sizeBytes: number;
   createdAt: string;
   receiptChannel: string | null;
@@ -75,6 +83,10 @@ interface WorkspacePermissions {
   classifyEvidence: boolean;
   /** Staff recording a file received for the applicant, not their own upload. */
   uploadOnBehalf: boolean;
+  /** Staff authorised to export an APP 12 Subject Access Bundle for this case. */
+  exportSubjectBundle?: boolean | undefined;
+  /** Whether the viewer holds genealogy read access (family-links section in exports). */
+  readFamilyLinks?: boolean | undefined;
 }
 
 interface CaseClient {
@@ -93,6 +105,10 @@ export interface ApplicationCaseWorkspaceProps {
   applicantName: string;
   priority: string;
   status: string;
+  communicationsPausedAt?: string | null | undefined;
+  communicationsPauseReason?: string | null | undefined;
+  /** Cultural-safety warning text shown before opening files flagged as containing a deceased person. */
+  deceasedWarning?: string | undefined;
   assignedToCurrentUser: boolean;
   /** Linked client record; omitted when the viewer cannot link clients. */
   clientId?: string | null;
@@ -214,9 +230,22 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
   const fileInput = useRef<HTMLInputElement>(null);
   const [receiptChannel, setReceiptChannel] = useState('');
   const [receivedOn, setReceivedOn] = useState('');
+  const [uploadContainsDeceased, setUploadContainsDeceased] = useState(false);
   const [classifications, setClassifications] = useState<Record<string, string>>({});
+  const [deceasedFlags, setDeceasedFlags] = useState<Record<string, boolean>>({});
+  const [acknowledgedEvidence, setAcknowledgedEvidence] = useState<
+    Record<string, boolean>
+  >({});
   const [clientId, setClientId] = useState(props.clientId ?? '');
   const [assigneeUserId, setAssigneeUserId] = useState('');
+  const [pauseReason, setPauseReason] =
+    useState<CommunicationPauseReason>('sorry_business');
+  const [bundleIncludeDeceasedNames, setBundleIncludeDeceasedNames] = useState(false);
+  const canPauseCommunications =
+    props.permissions.updateIntake || props.permissions.assign;
+  const evidenceDeceasedWarning =
+    props.deceasedWarning?.trim() ||
+    'Warning: Aboriginal and Torres Strait Islander viewers are advised that this document may contain the name or image of a person who has passed away.';
 
   function chooseFiles(files: FileList | null) {
     const chosen = Array.from(files ?? []);
@@ -251,6 +280,7 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
           contentType,
           sizeBytes: file.size,
           ...(props.permissions.uploadOnBehalf ? { receiptChannel, receivedOn } : {}),
+          ...(uploadContainsDeceased ? { containsDeceasedPerson: true } : {}),
         }),
       });
       if (!request.ok) {
@@ -305,6 +335,7 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
     }
     setBusy(null);
     setSelectedFiles([]);
+    setUploadContainsDeceased(false);
     if (fileInput.current) fileInput.current.value = '';
     if (failures.length > 0) setError(failures.join(' '));
     if (succeeded === 1) {
@@ -425,8 +456,66 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
     }
   }
 
+  async function downloadSubjectBundle(format: 'json' | 'pdf') {
+    setBusy(`subject-bundle:${format}`);
+    setError(null);
+    setMessage(null);
+    try {
+      const query = new URLSearchParams({ format });
+      if (props.permissions.readFamilyLinks && bundleIncludeDeceasedNames) {
+        query.set('includeDeceasedNames', 'true');
+      }
+      const response = await withStepUp(
+        () =>
+          fetch(
+            `/api/applications/${props.applicationId}/subject-bundle?${query.toString()}`,
+          ),
+        () => stepUp.request(),
+      );
+      if (!response.ok) {
+        setError(
+          response.status === 401
+            ? 'Confirm it is you to export this personal information bundle. You stay signed in.'
+            : response.status === 403
+              ? 'You do not have permission to export this subject access bundle.'
+              : 'The subject access bundle could not be downloaded.',
+        );
+        return;
+      }
+      const blob = await response.blob();
+      const disposition = response.headers.get('Content-Disposition') ?? '';
+      const nameMatch = disposition.match(/filename="([^"]+)"/);
+      const filename =
+        nameMatch?.[1] ?? `subject-access-${props.applicationId}.${format}`;
+      const objectUrl = URL.createObjectURL(blob);
+      try {
+        const anchor = document.createElement('a');
+        anchor.href = objectUrl;
+        anchor.download = filename;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+      } finally {
+        URL.revokeObjectURL(objectUrl);
+      }
+      setMessage(
+        `Subject access bundle (${format.toUpperCase()}) downloaded and recorded in the audit trail.`,
+      );
+    } catch {
+      setError(
+        'The subject access bundle could not be downloaded. Check your connection.',
+      );
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  const linkedClientName = props.clientId
+    ? (clients.find((client) => client.id === props.clientId)?.displayName ?? null)
+    : null;
+
   return (
-    <div className="grid gap-8 lg:grid-cols-[minmax(0,1fr)_20rem]">
+    <div className="grid gap-8 lg:grid-cols-[minmax(0,1fr)_20rem] print:block print:space-y-6">
       <StepUpDialog open={stepUp.open} onFinish={stepUp.finish} />
       <div className="flex min-w-0 flex-col gap-8">
         {error ? (
@@ -435,6 +524,37 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
           </Alert>
         ) : null}
         {message ? <Alert tone="success">{message}</Alert> : null}
+
+        {props.communicationsPausedAt ? (
+          <Alert
+            tone="warning"
+            title={`Communications paused — ${communicationPauseLabel(props.communicationsPauseReason)}`}
+          >
+            <p>
+              Outbound letters, emails, and automated reminders are paused on this case
+              (since {displayDate(props.communicationsPausedAt)}). Staff can still record
+              internal notes and draft letters without contacting the applicant or family.
+            </p>
+            {canPauseCommunications ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="mt-3 print:hidden"
+                disabled={!hydrated || busy !== null}
+                onClick={() =>
+                  void mutate(
+                    'resume-comms',
+                    { operation: 'resume_communications' },
+                    'Outbound communications resumed for this case.',
+                  )
+                }
+              >
+                {busy === 'resume-comms' ? 'Resuming…' : 'Resume communications'}
+              </Button>
+            ) : null}
+          </Alert>
+        ) : null}
 
         <section
           aria-labelledby="case-overview-heading"
@@ -447,44 +567,65 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
             Record only information supplied by the person or their representative.
           </p>
           {props.permissions.updateIntake ? (
-            <form
-              className="mt-5 grid gap-4 sm:grid-cols-[minmax(0,1fr)_12rem_auto] sm:items-end"
-              onSubmit={async (event) => {
-                event.preventDefault();
-                await mutate(
-                  'intake',
-                  { operation: 'update_intake', applicantName, priority },
-                  'Intake details saved.',
-                );
-              }}
-            >
-              <div className="grid gap-2">
-                <Label htmlFor="case-applicant-name">Name as provided</Label>
-                <Input
-                  id="case-applicant-name"
-                  value={applicantName}
-                  onChange={(event) => setApplicantName(event.target.value)}
-                  required
-                  maxLength={200}
-                />
-              </div>
-              <div className="grid gap-2">
-                <Label htmlFor="case-priority">Handling priority</Label>
-                <select
-                  id="case-priority"
-                  value={priority}
-                  onChange={(event) => setPriority(event.target.value)}
-                  className="border-input bg-surface h-10 rounded-md border px-3 text-sm"
-                >
-                  <option value="low">Low</option>
-                  <option value="normal">Normal</option>
-                  <option value="high">High</option>
-                </select>
-              </div>
-              <Button type="submit" disabled={busy !== null}>
-                {busy === 'intake' ? 'Saving…' : 'Save details'}
-              </Button>
-            </form>
+            <>
+              <form
+                className="mt-5 grid gap-4 sm:grid-cols-[minmax(0,1fr)_12rem_auto] sm:items-end print:hidden"
+                onSubmit={async (event) => {
+                  event.preventDefault();
+                  await mutate(
+                    'intake',
+                    { operation: 'update_intake', applicantName, priority },
+                    'Intake details saved.',
+                  );
+                }}
+              >
+                <div className="grid gap-2">
+                  <Label htmlFor="case-applicant-name">Name as provided</Label>
+                  <Input
+                    id="case-applicant-name"
+                    value={applicantName}
+                    onChange={(event) => setApplicantName(event.target.value)}
+                    required
+                    maxLength={200}
+                  />
+                </div>
+                <div className="grid gap-2">
+                  <Label htmlFor="case-priority">Handling priority</Label>
+                  <select
+                    id="case-priority"
+                    value={priority}
+                    onChange={(event) => setPriority(event.target.value)}
+                    className="border-input bg-surface h-10 rounded-md border px-3 text-sm"
+                  >
+                    <option value="low">Low</option>
+                    <option value="normal">Normal</option>
+                    <option value="high">High</option>
+                  </select>
+                </div>
+                <Button type="submit" disabled={busy !== null}>
+                  {busy === 'intake' ? 'Saving…' : 'Save details'}
+                </Button>
+              </form>
+              <dl
+                data-testid="print-intake-summary"
+                className="mt-4 hidden grid-cols-2 gap-3 text-sm print:grid"
+              >
+                <div>
+                  <dt className="text-muted-foreground">Name as provided</dt>
+                  <dd className="font-medium">{props.applicantName}</dd>
+                </div>
+                <div>
+                  <dt className="text-muted-foreground">Priority</dt>
+                  <dd className="font-medium">{displayLabel(props.priority)}</dd>
+                </div>
+                {linkedClientName ? (
+                  <div>
+                    <dt className="text-muted-foreground">Client record</dt>
+                    <dd className="font-medium">{linkedClientName}</dd>
+                  </div>
+                ) : null}
+              </dl>
+            </>
           ) : (
             <dl className="mt-4 grid gap-3 text-sm sm:grid-cols-2">
               <div>
@@ -499,7 +640,7 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
           )}
           {props.permissions.updateIntake ? (
             <form
-              className="mt-5 grid gap-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end"
+              className="mt-5 grid gap-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end print:hidden"
               aria-label="Link client"
               onSubmit={async (event) => {
                 event.preventDefault();
@@ -592,6 +733,11 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
                 const downloadable =
                   item.status === 'clean' && props.permissions.downloadEvidence;
                 const received = receiptSummary(item.receiptChannel, item.receivedOn);
+                const flaggedDeceased = item.containsDeceasedPerson === true;
+                const warningAcknowledged =
+                  !flaggedDeceased || acknowledgedEvidence[item.id] === true;
+                const pendingDeceasedFlag = deceasedFlags[item.id] ?? flaggedDeceased;
+                const deceasedFlagChanged = pendingDeceasedFlag !== flaggedDeceased;
                 return (
                   <li key={item.id} className="flex flex-col gap-3 py-3">
                     <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
@@ -605,7 +751,12 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
                           {received ? ` · ${received}` : ''}
                         </span>
                       </span>
-                      <span className="flex items-center gap-3">
+                      <span className="flex flex-wrap items-center gap-2">
+                        {flaggedDeceased ? (
+                          <Badge tone="warning" icon={AlertTriangle}>
+                            Contains deceased person
+                          </Badge>
+                        ) : null}
                         <Badge
                           tone={evidenceTone(item.status)}
                           icon={evidenceIcon(item.status)}
@@ -614,10 +765,10 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
                             ? 'Scan clean'
                             : displayLabel(item.status)}
                         </Badge>
-                        {downloadable ? (
+                        {downloadable && warningAcknowledged ? (
                           <button
                             type="button"
-                            className="text-primary inline-flex items-center gap-1 text-sm font-semibold underline-offset-4 hover:underline disabled:opacity-60"
+                            className="text-primary inline-flex items-center gap-1 text-sm font-semibold underline-offset-4 hover:underline disabled:opacity-60 print:hidden"
                             disabled={busy !== null}
                             onClick={() => void downloadEvidence(item.id)}
                           >
@@ -627,16 +778,40 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
                         ) : null}
                       </span>
                     </div>
+                    {flaggedDeceased && downloadable && !warningAcknowledged ? (
+                      <Alert
+                        tone="warning"
+                        title="Cultural safety warning"
+                        className="print:hidden"
+                      >
+                        <p>{evidenceDeceasedWarning}</p>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="mt-2"
+                          disabled={!hydrated || busy !== null}
+                          onClick={() =>
+                            setAcknowledgedEvidence((current) => ({
+                              ...current,
+                              [item.id]: true,
+                            }))
+                          }
+                        >
+                          Continue to download {item.fileName}
+                        </Button>
+                      </Alert>
+                    ) : null}
                     {props.permissions.classifyEvidence ? (
                       <form
-                        className="flex flex-col gap-2 sm:flex-row sm:items-end"
+                        className="flex flex-col gap-3 print:hidden"
                         onSubmit={(event) => {
                           event.preventDefault();
                           void (async () => {
                             const classification = (
                               classifications[item.id] ?? ''
                             ).trim();
-                            if (!classification) return;
+                            if (!classification && !deceasedFlagChanged) return;
                             setBusy(`classify:${item.id}`);
                             setError(null);
                             setMessage(null);
@@ -646,7 +821,12 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
                                 {
                                   method: 'POST',
                                   headers: { 'Content-Type': 'application/json' },
-                                  body: JSON.stringify({ classification }),
+                                  body: JSON.stringify({
+                                    ...(classification ? { classification } : {}),
+                                    ...(deceasedFlagChanged
+                                      ? { containsDeceasedPerson: pendingDeceasedFlag }
+                                      : {}),
+                                  }),
                                 },
                               );
                               if (!response.ok) {
@@ -661,7 +841,17 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
                                 ...current,
                                 [item.id]: '',
                               }));
-                              setMessage(`Classification recorded for ${item.fileName}.`);
+                              setDeceasedFlags((current) => {
+                                if (!(item.id in current)) return current;
+                                const next = { ...current };
+                                delete next[item.id];
+                                return next;
+                              });
+                              setMessage(
+                                classification
+                                  ? `Classification recorded for ${item.fileName}.`
+                                  : `Cultural-safety warning updated for ${item.fileName}.`,
+                              );
                               router.refresh();
                             } catch {
                               setError(
@@ -673,33 +863,57 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
                           })();
                         }}
                       >
-                        <div className="grid min-w-0 flex-1 gap-2">
-                          <Label htmlFor={`classify-${item.id}`}>
-                            Classification for {item.fileName}
-                          </Label>
-                          <Input
-                            id={`classify-${item.id}`}
-                            value={classifications[item.id] ?? ''}
-                            maxLength={120}
-                            required
+                        <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+                          <div className="grid min-w-0 flex-1 gap-2">
+                            <Label htmlFor={`classify-${item.id}`}>
+                              Classification for {item.fileName}
+                            </Label>
+                            <Input
+                              id={`classify-${item.id}`}
+                              value={classifications[item.id] ?? ''}
+                              maxLength={120}
+                              required={!deceasedFlagChanged}
+                              onChange={(event) =>
+                                setClassifications((current) => ({
+                                  ...current,
+                                  [item.id]: event.target.value,
+                                }))
+                              }
+                            />
+                          </div>
+                          <Button
+                            type="submit"
+                            size="sm"
+                            variant="outline"
+                            disabled={busy !== null}
+                          >
+                            {busy === `classify:${item.id}`
+                              ? 'Saving…'
+                              : 'Save classification'}
+                          </Button>
+                        </div>
+                        <label
+                          htmlFor={`deceased-flag-${item.id}`}
+                          className="text-muted-foreground flex items-center gap-2 text-xs"
+                        >
+                          <input
+                            id={`deceased-flag-${item.id}`}
+                            type="checkbox"
+                            checked={pendingDeceasedFlag}
+                            disabled={busy !== null}
                             onChange={(event) =>
-                              setClassifications((current) => ({
+                              setDeceasedFlags((current) => ({
                                 ...current,
-                                [item.id]: event.target.value,
+                                [item.id]: event.target.checked,
                               }))
                             }
+                            className="border-input text-primary focus-visible:ring-ring size-4 rounded"
                           />
-                        </div>
-                        <Button
-                          type="submit"
-                          size="sm"
-                          variant="outline"
-                          disabled={busy !== null}
-                        >
-                          {busy === `classify:${item.id}`
-                            ? 'Saving…'
-                            : 'Save classification'}
-                        </Button>
+                          <span>
+                            Contains name or image of a deceased person (show cultural
+                            safety warning before opening)
+                          </span>
+                        </label>
                       </form>
                     ) : null}
                   </li>
@@ -709,7 +923,10 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
           )}
 
           {props.permissions.uploadEvidence ? (
-            <form className="border-border mt-6 border-t pt-5" onSubmit={uploadEvidence}>
+            <form
+              className="border-border mt-6 border-t pt-5 print:hidden"
+              onSubmit={uploadEvidence}
+            >
               <Label htmlFor="evidence-file">
                 {props.permissions.uploadOnBehalf
                   ? 'Record evidence received'
@@ -762,6 +979,23 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
                   </div>
                 </div>
               ) : null}
+              <label
+                htmlFor="evidence-contains-deceased"
+                className="mt-3 flex items-start gap-2 text-sm"
+              >
+                <input
+                  id="evidence-contains-deceased"
+                  type="checkbox"
+                  checked={uploadContainsDeceased}
+                  disabled={busy !== null}
+                  onChange={(event) => setUploadContainsDeceased(event.target.checked)}
+                  className="border-input text-primary focus-visible:ring-ring mt-0.5 size-4 rounded"
+                />
+                <span>
+                  This file contains the name or image of a deceased person (display a
+                  cultural-safety warning before staff open it).
+                </span>
+              </label>
               <p id="evidence-file-hint" className="text-muted-foreground mt-2 text-xs">
                 PDF, photos (JPEG, PNG, TIFF or HEIC) or Word documents, up to 25 MB each.
                 You can choose several files.
@@ -844,7 +1078,7 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
           {props.permissions.requestEvidence ? (
             <form
               onSubmit={requestEvidence}
-              className="mt-6 grid gap-4 sm:grid-cols-[minmax(0,1fr)_11rem_auto] sm:items-end"
+              className="mt-6 grid gap-4 sm:grid-cols-[minmax(0,1fr)_11rem_auto] sm:items-end print:hidden"
             >
               <div className="grid gap-2">
                 <Label htmlFor="evidence-request">Request further evidence</Label>
@@ -893,7 +1127,7 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
           )}
           {props.permissions.addNote ? (
             <form
-              className="mt-5 grid gap-4 sm:grid-cols-[minmax(0,1fr)_9rem_auto] sm:items-end"
+              className="mt-5 grid gap-4 sm:grid-cols-[minmax(0,1fr)_9rem_auto] sm:items-end print:hidden"
               onSubmit={async (event) => {
                 event.preventDefault();
                 const saved = await mutate(
@@ -936,7 +1170,7 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
 
       <aside
         aria-label="Case workflow"
-        className="flex flex-col gap-7 lg:border-l lg:pl-6"
+        className="flex flex-col gap-7 lg:border-l lg:pl-6 print:border-t print:border-l-0 print:pt-6 print:pl-0"
       >
         <section>
           <h2 className="text-sm font-semibold">Current stage</h2>
@@ -958,7 +1192,7 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
           </p>
           {props.permissions.assign && !props.assignedToCurrentUser ? (
             <Button
-              className="mt-3 w-full"
+              className="mt-3 w-full print:hidden"
               variant="outline"
               disabled={busy !== null}
               onClick={() =>
@@ -974,7 +1208,7 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
           ) : null}
           {props.permissions.assign && staff.length > 0 ? (
             <form
-              className="mt-4 grid gap-2"
+              className="mt-4 grid gap-2 print:hidden"
               aria-label="Assign case to a colleague"
               onSubmit={async (event) => {
                 event.preventDefault();
@@ -1022,7 +1256,7 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
                 'Case stage updated.',
               );
             }}
-            className="grid gap-3"
+            className="grid gap-3 print:hidden"
           >
             <h2 className="text-sm font-semibold">Record next step</h2>
             <div className="grid gap-2">
@@ -1053,6 +1287,115 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
               {busy === 'transition' ? 'Recording…' : 'Record next step'}
             </Button>
           </form>
+        ) : null}
+
+        {!props.communicationsPausedAt && canPauseCommunications ? (
+          <section className="print:hidden">
+            <h2 className="text-sm font-semibold">Cultural safety — pause contact</h2>
+            <p className="text-muted-foreground mt-1 text-xs">
+              Pause outbound letters, emails, and automated reminders (for example, during
+              Sorry Business). Internal work can continue.
+            </p>
+            <form
+              className="mt-3 grid gap-2"
+              aria-label="Pause outbound communications"
+              onSubmit={async (event) => {
+                event.preventDefault();
+                await mutate(
+                  'pause-comms',
+                  { operation: 'pause_communications', reason: pauseReason },
+                  'Outbound communications paused for this case.',
+                );
+              }}
+            >
+              <Label htmlFor="case-pause-reason">Reason for pause</Label>
+              <select
+                id="case-pause-reason"
+                value={pauseReason}
+                disabled={!hydrated || busy !== null}
+                onChange={(event) =>
+                  setPauseReason(event.target.value as CommunicationPauseReason)
+                }
+                className="border-input bg-surface h-10 rounded-md border px-3 text-sm"
+              >
+                {COMMUNICATION_PAUSE_REASONS.map((reason) => (
+                  <option key={reason} value={reason}>
+                    {COMMUNICATION_PAUSE_LABELS[reason]}
+                  </option>
+                ))}
+              </select>
+              <Button
+                type="submit"
+                variant="outline"
+                disabled={!hydrated || busy !== null}
+              >
+                {busy === 'pause-comms' ? 'Pausing…' : 'Pause communications'}
+              </Button>
+            </form>
+          </section>
+        ) : null}
+
+        {props.permissions.exportSubjectBundle ? (
+          <section className="border-border border-t pt-5 print:hidden">
+            <h2 className="text-sm font-semibold">Individual rights export (APP 12)</h2>
+            <p className="text-muted-foreground mt-1 text-xs">
+              Compile this applicant’s recorded case information for an Australian Privacy
+              Principle 12 access request. Staff-only notes, committee votes, and unsent
+              drafts are excluded automatically. Every export requires recent sign-in
+              confirmation and is recorded in the audit trail.
+            </p>
+            {props.communicationsPausedAt ? (
+              <p className="text-foreground mt-2 text-xs font-medium">
+                Communications are paused on this case (
+                {communicationPauseLabel(props.communicationsPauseReason)}). Check
+                cultural protocols before posting or emailing this bundle.
+              </p>
+            ) : null}
+            {props.permissions.readFamilyLinks ? (
+              <label className="mt-3 flex items-start gap-2 text-xs">
+                <input
+                  type="checkbox"
+                  checked={bundleIncludeDeceasedNames}
+                  disabled={!hydrated || busy !== null}
+                  onChange={(event) =>
+                    setBundleIncludeDeceasedNames(event.target.checked)
+                  }
+                  className="mt-0.5 size-4 rounded border"
+                />
+                <span>
+                  Include deceased relative names in family links (withheld by default for
+                  cultural safety)
+                </span>
+              </label>
+            ) : (
+              <p className="text-muted-foreground mt-2 text-xs">
+                Family links are omitted unless exported by a role holding genealogy
+                permission.
+              </p>
+            )}
+            <div className="mt-3 flex flex-wrap gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                disabled={!hydrated || busy !== null}
+                onClick={() => downloadSubjectBundle('pdf')}
+              >
+                <Download className="mr-1.5 size-4" aria-hidden="true" />
+                {busy === 'subject-bundle:pdf' ? 'Preparing PDF…' : 'Download PDF bundle'}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={!hydrated || busy !== null}
+                onClick={() => downloadSubjectBundle('json')}
+              >
+                <Download className="mr-1.5 size-4" aria-hidden="true" />
+                {busy === 'subject-bundle:json'
+                  ? 'Preparing JSON…'
+                  : 'Download JSON bundle'}
+              </Button>
+            </div>
+          </section>
         ) : null}
 
         <section>

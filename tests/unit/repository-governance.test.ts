@@ -37,7 +37,7 @@ describe('repository governance', () => {
     expect(policy).toContain('10 business days');
     expect(policy).toContain('90 days from assessment');
     expect(read('.github/ISSUE_TEMPLATE/config.yml')).toContain(
-      'https://github.com/yumaitau/BlakPath/security/advisories/new',
+      'https://github.com/jusso-dev/BlakPath/security/advisories/new',
     );
   });
 

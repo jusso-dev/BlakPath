@@ -1,5 +1,6 @@
-import { asc, eq, isNull, sql } from 'drizzle-orm';
-import { tasks, users } from '@/db/schema';
+import { and, asc, eq, isNull, sql } from 'drizzle-orm';
+import { z } from 'zod';
+import { applications, memberships, tasks, users } from '@/db/schema';
 import { currentScope } from '@/db/tenant-db';
 import { expectRow } from '@/db/expect-row';
 import { recordAudit } from '@/domains/audit/service';
@@ -38,9 +39,49 @@ const TASK_READ = ['application:read-assigned', 'application:read-any'] as const
 
 /** Capabilities that permit changing the board. */
 const TASK_WRITE = ['application:read-any', 'application:assign'] as const;
+const uuidSchema = z.uuid();
+
+function isUuid(value: string): boolean {
+  return uuidSchema.safeParse(value).success;
+}
+
+/** Assignee must be an active member of the active tenant. */
+async function assertActiveMember(userId: string): Promise<void> {
+  const scope = currentScope();
+  const [member] = await scope.db
+    .select({ id: memberships.id })
+    .from(memberships)
+    .where(
+      scope.where(
+        memberships.organisationId,
+        eq(memberships.userId, userId),
+        eq(memberships.status, 'active'),
+      ),
+    )
+    .limit(1);
+  if (!member) throw new AuthorizationError('POLICY_DENIED');
+}
+
+/** Application link must point to a live application in the active tenant. */
+async function assertTenantApplication(applicationId: string): Promise<void> {
+  const scope = currentScope();
+  const [app] = await scope.db
+    .select({ id: applications.id })
+    .from(applications)
+    .where(
+      scope.where(
+        applications.organisationId,
+        eq(applications.id, applicationId),
+        isNull(applications.deletedAt),
+      ),
+    )
+    .limit(1);
+  if (!app) throw new AuthorizationError('POLICY_DENIED');
+}
 
 /** Load a single live task within the active tenant, or null. */
 async function loadTask(id: string): Promise<TaskRow | null> {
+  if (!isUuid(id)) return null;
   const scope = currentScope();
   const rows = await scope.db
     .select()
@@ -80,7 +121,14 @@ export async function listBoardTasks(): Promise<BoardTaskView[]> {
   const rows = await scope.db
     .select({ task: tasks, assigneeName: users.name })
     .from(tasks)
-    .leftJoin(users, eq(tasks.assigneeUserId, users.id))
+    .leftJoin(
+      memberships,
+      and(
+        eq(memberships.organisationId, scope.organisationId),
+        eq(memberships.userId, tasks.assigneeUserId),
+      ),
+    )
+    .leftJoin(users, eq(memberships.userId, users.id))
     .where(scope.where(tasks.organisationId, isNull(tasks.deletedAt)))
     .orderBy(asc(tasks.status), asc(tasks.position));
 
@@ -110,6 +158,12 @@ export async function createTask(rawInput: CreateTaskInput): Promise<TaskRow> {
   requireAny(subjectFromContext(ctx), TASK_WRITE);
 
   const input = createTaskSchema.parse(rawInput);
+  if (input.assigneeUserId && input.assigneeUserId !== ctx.userId) {
+    await assertActiveMember(input.assigneeUserId);
+  }
+  if (input.applicationId) {
+    await assertTenantApplication(input.applicationId);
+  }
   const status: BoardColumn = 'todo';
   const position = await nextPositionInColumn(status);
 
@@ -163,6 +217,12 @@ export async function updateTask(
   const input = updateTaskSchema.parse(rawInput);
   const existing = await loadTask(id);
   if (!existing) throw new AuthorizationError('POLICY_DENIED');
+  if (input.assigneeUserId && input.assigneeUserId !== ctx.userId) {
+    await assertActiveMember(input.assigneeUserId);
+  }
+  if (input.applicationId) {
+    await assertTenantApplication(input.applicationId);
+  }
 
   const scope = currentScope();
   return scope.db.transaction(async (tx) => {
@@ -210,6 +270,9 @@ export async function assignTask(
   const input = assignTaskSchema.parse(rawInput);
   const existing = await loadTask(id);
   if (!existing) throw new AuthorizationError('POLICY_DENIED');
+  if (input.assigneeUserId && input.assigneeUserId !== ctx.userId) {
+    await assertActiveMember(input.assigneeUserId);
+  }
 
   const scope = currentScope();
   return scope.db.transaction(async (tx) => {

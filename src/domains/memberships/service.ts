@@ -306,27 +306,37 @@ export async function listAssignableRoles(): Promise<AssignableRole[]> {
     description: roles.description,
     slug: roles.slug,
   };
-  const tenantRoles = await db
-    .select(columns)
-    .from(roles)
-    .where(eq(roles.organisationId, scope.organisationId))
-    .orderBy(roles.name);
-  const source =
-    tenantRoles.length > 0
-      ? tenantRoles
-      : await db
-          .select(columns)
-          .from(roles)
-          .where(
-            and(
-              isNull(roles.organisationId),
-              eq(roles.isSystem, true),
-              ne(roles.slug, 'platform-operator'),
-            ),
-          )
-          .orderBy(roles.name);
-  return source
+  const [tenantRoles, templateRoles] = await Promise.all([
+    db
+      .select(columns)
+      .from(roles)
+      .where(
+        and(
+          eq(roles.organisationId, scope.organisationId),
+          ne(roles.slug, 'platform-operator'),
+        ),
+      )
+      .orderBy(roles.name),
+    db
+      .select(columns)
+      .from(roles)
+      .where(
+        and(
+          isNull(roles.organisationId),
+          eq(roles.isSystem, true),
+          ne(roles.slug, 'platform-operator'),
+        ),
+      )
+      .orderBy(roles.name),
+  ]);
+  const tenantSlugs = new Set(tenantRoles.map((role) => role.slug));
+  const merged = [
+    ...tenantRoles,
+    ...templateRoles.filter((role) => !tenantSlugs.has(role.slug)),
+  ];
+  return merged
     .filter((role) => role.slug !== 'platform-operator')
+    .sort((a, b) => a.name.localeCompare(b.name))
     .map(({ id, name, description }) => ({ id, name, description }));
 }
 

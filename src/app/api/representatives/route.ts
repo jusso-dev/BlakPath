@@ -19,18 +19,11 @@ export const GET = tenantHandler(async function GET(): Promise<Response> {
 export const POST = tenantHandler(async function POST(
   request: NextRequest,
 ): Promise<Response> {
-  const body = (await request.json()) as {
-    subjectUserId: string;
-    representativeUserId: string;
-    purpose: string;
-    consentRecordId: string;
-    expiresAt?: string;
-  };
+  const body: unknown = await request.json().catch(() => null);
   const row = await withRequestTenant(() =>
-    requestRepresentativeAccess({
-      ...body,
-      ...(body.expiresAt ? { expiresAt: new Date(body.expiresAt) } : {}),
-    }),
+    requestRepresentativeAccess(
+      body as Parameters<typeof requestRepresentativeAccess>[0],
+    ),
   );
   return NextResponse.json({ authorisation: row }, { status: 201 });
 });

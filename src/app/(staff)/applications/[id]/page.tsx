@@ -29,6 +29,7 @@ import {
   FamilyLinksPanel,
   type FamilyLinksPanelProps,
 } from '@/components/applications/family-links-panel';
+import { PrintButton } from '@/components/ui/print-button';
 import {
   availableActions,
   getApplicationCaseRecord,
@@ -139,7 +140,7 @@ export default async function ApplicationDetailPage({
         listCertificates(id),
         listResponsesForApplication(id),
         readFamilyLinks ? listFamilyLinks(id) : Promise.resolve(null),
-        readFamilyLinks ? loadDeceasedNameWarning() : Promise.resolve(''),
+        loadDeceasedNameWarning(),
         readEvidenceRequirements(),
         mayAssign ? listActiveStaff() : Promise.resolve([]),
         mayLinkClient ? listClients() : Promise.resolve([]),
@@ -183,6 +184,10 @@ export default async function ApplicationDetailPage({
           applicantName: application.applicantName,
           priority: application.priority,
           status: application.status,
+          communicationsPausedAt:
+            application.communicationsPausedAt?.toISOString() ?? null,
+          communicationsPauseReason: application.communicationsPauseReason ?? null,
+          deceasedWarning,
           assignedToCurrentUser: application.currentAssigneeUserId === ctx.userId,
           clientId: application.clientId,
           clients: clients.map((client) => ({
@@ -196,6 +201,7 @@ export default async function ApplicationDetailPage({
             fileName: item.fileName,
             status: item.status,
             classification: item.classification,
+            containsDeceasedPerson: item.containsDeceasedPerson,
             sizeBytes: item.sizeBytes,
             createdAt: item.createdAt.toISOString(),
             receiptChannel: item.receiptChannel,
@@ -244,6 +250,10 @@ export default async function ApplicationDetailPage({
                 application.applicantUserId === ctx.userId &&
                 hasPermission(subject, 'evidence:upload-own')
               ),
+            exportSubjectBundle:
+              hasAny(subject, ['report:export', 'correspondence:send']) &&
+              hasAny(subject, ['application:read-any', 'application:read-assigned']),
+            readFamilyLinks,
           },
         },
         familyLinks: familyLinks && {
@@ -328,6 +338,8 @@ export default async function ApplicationDetailPage({
         correspondence: {
           allowedKinds: [...allowedKinds],
           canManageTemplates,
+          communicationsPaused: application.communicationsPausedAt != null,
+          communicationsPauseReason: application.communicationsPauseReason ?? null,
           letters: letters.map((letter) => ({
             id: letter.id,
             kind: letter.kind,
@@ -373,6 +385,8 @@ export default async function ApplicationDetailPage({
           respondentEmail: response.respondentEmail,
           submittedAt: response.submittedAt.toISOString(),
           answers: response.answers,
+          noticeAcknowledgedAt: response.noticeAcknowledgedAt?.toISOString() ?? null,
+          noticeVersion: response.noticeVersion,
         })),
       };
     });
@@ -399,16 +413,31 @@ export default async function ApplicationDetailPage({
   }
 
   return (
-    <div className="mx-auto flex w-full max-w-6xl flex-col gap-10 px-4 py-8 sm:px-6">
+    <div className="mx-auto flex w-full max-w-6xl flex-col gap-10 px-4 py-8 sm:px-6 print:max-w-none print:gap-6 print:px-0 print:py-0">
       <header>
         <Link
           href="/applications"
-          className="text-muted-foreground text-sm font-semibold underline-offset-4 hover:underline"
+          className="text-muted-foreground text-sm font-semibold underline-offset-4 hover:underline print:hidden"
         >
           Applications
         </Link>
-        <p className="text-muted-foreground mt-4 text-sm font-medium">Case workspace</p>
-        <h1 className="mt-1 text-3xl font-semibold tracking-tight">{data.reference}</h1>
+        <div className="mt-4 flex flex-wrap items-end justify-between gap-3 print:mt-0">
+          <div>
+            <p className="text-muted-foreground text-sm font-medium">Case workspace</p>
+            <h1 className="mt-1 text-3xl font-semibold tracking-tight">
+              {data.reference}
+            </h1>
+          </div>
+          <PrintButton label="Print case summary" />
+        </div>
+        <div className="border-border mt-4 hidden rounded-md border p-3 text-xs print:block">
+          <p className="font-semibold">BlakPath case summary — {data.reference}</p>
+          <p className="text-muted-foreground mt-1">
+            This record summarises administrative work and decisions recorded by
+            authorised people. BlakPath never determines Aboriginality. Handle with care:
+            deceased-person names remain hidden unless revealed before printing.
+          </p>
+        </div>
       </header>
 
       <CaseFormResponses responses={data.formResponses} />

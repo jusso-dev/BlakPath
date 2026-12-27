@@ -44,6 +44,7 @@ function chain(): Record<string, unknown> {
     'innerJoin',
     'leftJoin',
     'onConflictDoNothing',
+    'for',
   ]) {
     builder[method] = passthrough;
   }

@@ -163,7 +163,7 @@ export function FamilyLinksPanel({
 
       {permissions.request ? (
         <form
-          className="border-border mt-8 grid max-w-xl gap-4 border-t pt-6"
+          className="border-border mt-8 grid max-w-xl gap-4 border-t pt-6 print:hidden"
           autoComplete="off"
           onSubmit={async (event) => {
             event.preventDefault();
@@ -333,7 +333,7 @@ function FamilyLinkItem({
         </p>
       ) : null}
       {canDecide ? (
-        <div className="mt-4 grid max-w-xl gap-3">
+        <div className="mt-4 grid max-w-xl gap-3 print:hidden">
           <div className="grid gap-2">
             <Label htmlFor={noteId}>Note for this decision</Label>
             <Textarea
@@ -368,7 +368,7 @@ function FamilyLinkItem({
       ) : null}
       {canWithdraw ? (
         <Button
-          className="mt-4"
+          className="mt-4 print:hidden"
           type="button"
           size="sm"
           variant="outline"
@@ -425,7 +425,7 @@ function LinkDetails({
           type="button"
           size="sm"
           variant="outline"
-          className="mt-3"
+          className="mt-3 print:hidden"
           aria-describedby={warningId}
           disabled={!hydrated}
           onClick={() => setShown(true)}

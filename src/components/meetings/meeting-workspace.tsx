@@ -9,6 +9,7 @@ import {
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
+import { PrintButton } from '@/components/ui/print-button';
 import { Textarea } from '@/components/ui/textarea';
 import { useHydrated } from '@/lib/hooks/use-hydrated';
 
@@ -143,8 +144,15 @@ export function MeetingWorkspace({
   return (
     <div className="flex flex-col gap-10">
       <header>
-        <p className="text-muted-foreground text-sm font-medium">Committee meeting</p>
-        <h1 className="mt-1 text-3xl font-semibold tracking-tight">{meeting.title}</h1>
+        <div className="flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <p className="text-muted-foreground text-sm font-medium">Committee meeting</p>
+            <h1 className="mt-1 text-3xl font-semibold tracking-tight">
+              {meeting.title}
+            </h1>
+          </div>
+          <PrintButton label="Print meeting summary" />
+        </div>
         <p className="text-muted-foreground mt-2 text-sm">
           {new Date(meeting.scheduledStart).toLocaleString('en-AU')}
           {meeting.scheduledEnd
@@ -174,7 +182,7 @@ export function MeetingWorkspace({
         </h2>
         {permissions.agenda && availableCases.length > 0 ? (
           <form
-            className="flex flex-wrap items-end gap-3"
+            className="flex flex-wrap items-end gap-3 print:hidden"
             onSubmit={(event) => {
               event.preventDefault();
               void send(
@@ -277,6 +285,7 @@ export function MeetingWorkspace({
                                 type="button"
                                 size="sm"
                                 variant="outline"
+                                className="print:hidden"
                                 disabled={!hydrated || busy !== null}
                                 onClick={() =>
                                   void send(
@@ -297,7 +306,7 @@ export function MeetingWorkspace({
                     )}
                     {permissions.declareConflict && !activeConflict ? (
                       <form
-                        className="mt-3 flex flex-wrap items-end gap-3"
+                        className="mt-3 flex flex-wrap items-end gap-3 print:hidden"
                         onSubmit={(event) => {
                           event.preventDefault();
                           void send(
@@ -360,7 +369,7 @@ export function MeetingWorkspace({
                     <Button
                       type="button"
                       variant="ghost"
-                      className="mt-2"
+                      className="mt-2 print:hidden"
                       disabled={!hydrated || busy !== null}
                       onClick={() =>
                         void send(
@@ -407,7 +416,7 @@ export function MeetingWorkspace({
                     : 'Not yet recorded'}
                 </span>
                 {canRecord ? (
-                  <>
+                  <span className="flex gap-2 print:hidden">
                     <Button
                       type="button"
                       size="sm"
@@ -442,7 +451,7 @@ export function MeetingWorkspace({
                     >
                       Absent
                     </Button>
-                  </>
+                  </span>
                 ) : null}
               </li>
             );
@@ -468,8 +477,13 @@ export function MeetingWorkspace({
           ) : (
             <p className="text-muted-foreground text-sm">Quorum has not been attested.</p>
           )}
+          {meeting.quorumNote ? (
+            <p className="hidden text-sm whitespace-pre-wrap print:block">
+              Quorum note: {meeting.quorumNote}
+            </p>
+          ) : null}
           <form
-            className="grid gap-3"
+            className="grid gap-3 print:hidden"
             onSubmit={(event) => {
               event.preventDefault();
               if (quorum !== 'yes' && quorum !== 'no') return;
@@ -534,36 +548,41 @@ export function MeetingWorkspace({
           Minutes
         </h2>
         {permissions.recordRoll ? (
-          <form
-            className="grid gap-3"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void send(
-                'minutes',
-                `/api/meetings/${meeting.id}/minutes`,
-                'POST',
-                { minutes },
-                'Minutes recorded.',
-              );
-            }}
-          >
-            <Label htmlFor="minutes">Minutes written by a person</Label>
-            <Textarea
-              id="minutes"
-              value={minutes}
-              onChange={(event) => setMinutes(event.target.value)}
-              maxLength={20000}
-              rows={8}
-              required
-            />
-            <Button
-              type="submit"
-              disabled={!hydrated || busy !== null || minutes.trim().length === 0}
-              className="w-fit"
+          <>
+            <form
+              className="grid gap-3 print:hidden"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void send(
+                  'minutes',
+                  `/api/meetings/${meeting.id}/minutes`,
+                  'POST',
+                  { minutes },
+                  'Minutes recorded.',
+                );
+              }}
             >
-              {busy === 'minutes' ? 'Saving…' : 'Save minutes'}
-            </Button>
-          </form>
+              <Label htmlFor="minutes">Minutes written by a person</Label>
+              <Textarea
+                id="minutes"
+                value={minutes}
+                onChange={(event) => setMinutes(event.target.value)}
+                maxLength={20000}
+                rows={8}
+                required
+              />
+              <Button
+                type="submit"
+                disabled={!hydrated || busy !== null || minutes.trim().length === 0}
+                className="w-fit"
+              >
+                {busy === 'minutes' ? 'Saving…' : 'Save minutes'}
+              </Button>
+            </form>
+            <p className="hidden text-sm whitespace-pre-wrap print:block">
+              {meeting.minutes ?? 'Minutes have not been recorded.'}
+            </p>
+          </>
         ) : (
           <p className="text-sm whitespace-pre-wrap">
             {meeting.minutes ?? 'Minutes have not been recorded.'}

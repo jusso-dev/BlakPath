@@ -162,6 +162,7 @@ export const DISPOSAL_CLASS_BY_RESOURCE = {
   record: 'application_matter',
   family_link: 'family_record',
   consent: 'consent_record',
+  rights_request: 'person_record',
   representative_authorisation: 'consent_record',
   workflow: 'application_matter',
   assignment: 'application_matter',

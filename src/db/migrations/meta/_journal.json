@@ -344,6 +344,62 @@
       "when": 1792034834785,
       "tag": "0048_notification_dedupe",
       "breakpoints": true
+    },
+    {
+      "idx": 49,
+      "version": "7",
+      "when": 1798339410562,
+      "tag": "0049_sorry_business_communication_pause",
+      "breakpoints": true
+    },
+    {
+      "idx": 50,
+      "version": "7",
+      "when": 1798343568080,
+      "tag": "0050_form_response_notice_acknowledgement",
+      "breakpoints": true
+    },
+    {
+      "idx": 51,
+      "version": "7",
+      "when": 1798344997969,
+      "tag": "0051_evidence_deceased_warning",
+      "breakpoints": true
+    },
+    {
+      "idx": 52,
+      "version": "7",
+      "when": 1798345659487,
+      "tag": "0052_application_external_reference",
+      "breakpoints": true
+    },
+    {
+      "idx": 53,
+      "version": "7",
+      "when": 1798346660267,
+      "tag": "0053_hot_auth_tenancy_fk_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 54,
+      "version": "7",
+      "when": 1798350555798,
+      "tag": "0054_consent_ledger_v2",
+      "breakpoints": true
+    },
+    {
+      "idx": 55,
+      "version": "7",
+      "when": 1798368961164,
+      "tag": "0055_governance_records_survive_user_delete",
+      "breakpoints": true
+    },
+    {
+      "idx": 56,
+      "version": "7",
+      "when": 1798370899028,
+      "tag": "0056_rights_requests",
+      "breakpoints": true
     }
   ]
 }

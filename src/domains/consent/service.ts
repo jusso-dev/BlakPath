@@ -1,7 +1,13 @@
-import { asc, eq, gt, isNull, or } from 'drizzle-orm';
+import { createHash } from 'node:crypto';
+import { and, asc, eq, gt, inArray, isNull, or } from 'drizzle-orm';
 import { z } from 'zod';
 import { uuidv7 } from 'uuidv7';
-import { consentRecords, organisationSettings } from '@/db/schema';
+import {
+  clients,
+  consentRecords,
+  organisationSettings,
+  representativeAuthorisations,
+} from '@/db/schema';
 import { currentScope } from '@/db/tenant-db';
 import { expectRow } from '@/db/expect-row';
 import { recordAudit } from '@/domains/audit/service';
@@ -9,37 +15,126 @@ import { requireTenantContext, type TenantContext } from '@/lib/tenancy/context'
 import { requireAny, subjectFromContext } from '@/lib/permissions/check';
 import { AuthorizationError } from '@/lib/permissions/errors';
 import { isApplicantOnlyRoleSet } from '@/lib/permissions/roles';
-import { openConsentRows, sealWordingSnapshot } from '@/lib/encryption/tenant-fields';
+import {
+  openConsentRows,
+  sealConsentNames,
+  sealWordingSnapshot,
+} from '@/lib/encryption/tenant-fields';
+import { CONSENT_METHODS, GUARDIAN_RELATIONSHIPS, type ConsentMethod } from './methods';
 import { CONSENT_READ_PERMISSIONS, CONSENT_WRITE_PERMISSIONS } from './permissions';
 
 /**
- * Consent service — tenant-scoped, permission-checked, audited.
- * Records explicit consent grants/withdrawals. Representative access links
- * here; grants are time-boxed and revocable, never inferred.
+ * Consent service — tenant-scoped, permission-checked, versioned, audited (#41, #50).
+ *
+ * Records explicit consent grants and withdrawals with collection method,
+ * wording version/SHA-256 digest, and optional witness/guardian details.
+ * Supports both portal user accounts (`subjectUserId`) and non-account client
+ * person records (`clientId`). Withdrawing a consent atomically revokes any
+ * pending or active `representative_authorisations` linked to that consent.
+ * Grants are time-boxed and revocable, never inferred.
  */
 
 export type ConsentRow = typeof consentRecords.$inferSelect;
 
-const recordSchema = z.object({
-  subjectUserId: z.uuid(),
-  purpose: z.string().trim().min(1).max(200),
-  expiresAt: z.coerce.date().optional(),
-  notes: z.string().trim().max(2000).optional(),
-});
+const recordSchema = z
+  .object({
+    subjectUserId: z.uuid().optional(),
+    clientId: z.uuid().optional(),
+    purpose: z.string().trim().min(1).max(200),
+    method: z.enum(CONSENT_METHODS).optional(),
+    witnessName: z.string().trim().min(1).max(200).optional(),
+    guardianName: z.string().trim().min(1).max(200).optional(),
+    guardianRelationship: z.enum(GUARDIAN_RELATIONSHIPS).optional(),
+    expiresAt: z.coerce.date().optional(),
+    notes: z.string().trim().max(2000).optional(),
+  })
+  .superRefine((data, ctx) => {
+    if (!data.subjectUserId && !data.clientId) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['subjectUserId'],
+        message: 'Provide either an account ID or a client record ID.',
+      });
+    }
+    if (data.method === 'verbal_witnessed' && !data.witnessName) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['witnessName'],
+        message: 'Record the witness name for verbal consent.',
+      });
+    }
+    if (data.method === 'guardian_representative') {
+      if (!data.guardianName) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['guardianName'],
+          message: 'Record the parent, guardian or representative name.',
+        });
+      }
+      if (!data.guardianRelationship) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['guardianRelationship'],
+          message: 'Select the guardian or representative relationship.',
+        });
+      }
+    }
+  });
+
+function extractWordingMetadata(wording: unknown): {
+  wordingVersion: string | null;
+  wordingSha256: string | null;
+} {
+  if (wording === null || wording === undefined) {
+    return { wordingVersion: null, wordingSha256: null };
+  }
+  if (typeof wording === 'object') {
+    const record = wording as Record<string, unknown>;
+    const rawVersion = record.version;
+    const wordingVersion =
+      typeof rawVersion === 'string' && rawVersion.trim().length > 0
+        ? rawVersion.trim().slice(0, 40)
+        : typeof rawVersion === 'number' && Number.isFinite(rawVersion)
+          ? String(rawVersion)
+          : null;
+    if (typeof record.body === 'string') {
+      // Match `hashConsentWording` canonical JSON digest so consent grants and
+      // APP 5 public-form acknowledgements share identical wording hashes.
+      const canonical = JSON.stringify({
+        title: typeof record.title === 'string' ? record.title : null,
+        version: wordingVersion,
+        body: record.body,
+      });
+      return {
+        wordingVersion,
+        wordingSha256: createHash('sha256').update(canonical).digest('hex'),
+      };
+    }
+    return {
+      wordingVersion,
+      wordingSha256: createHash('sha256').update(JSON.stringify(wording)).digest('hex'),
+    };
+  }
+  return {
+    wordingVersion: null,
+    wordingSha256: createHash('sha256').update(JSON.stringify(wording)).digest('hex'),
+  };
+}
 
 /**
  * Applicant portal accounts may only act on consent about themselves. Staff
  * record consent on a person's behalf; an applicant may not do that for
- * someone else.
+ * someone else or for an arbitrary client record.
  */
 async function refuseForeignSubject(
   ctx: TenantContext,
   subjectUserId: string | null | undefined,
   action: 'consent.recorded' | 'consent.viewed' | 'consent.withdrawn',
   resourceId: string | null,
+  hasClientId = false,
 ): Promise<void> {
   if (!isApplicantOnlyRoleSet(ctx.roles)) return;
-  if (subjectUserId === ctx.userId) return;
+  if (!hasClientId && subjectUserId === ctx.userId) return;
   await recordAudit({
     action,
     resourceType: 'consent',
@@ -50,37 +145,80 @@ async function refuseForeignSubject(
   throw new AuthorizationError('POLICY_DENIED');
 }
 
+async function assertTenantClient(clientId: string): Promise<void> {
+  const scope = currentScope();
+  const rows = await scope.db
+    .select({ id: clients.id })
+    .from(clients)
+    .where(
+      scope.where(
+        clients.organisationId,
+        eq(clients.id, clientId),
+        isNull(clients.deletedAt),
+      ),
+    )
+    .limit(1);
+  if (!rows[0]) throw new AuthorizationError('POLICY_DENIED');
+}
+
 export async function recordConsent(
   raw: z.input<typeof recordSchema>,
 ): Promise<ConsentRow> {
   const ctx = requireTenantContext();
   requireAny(subjectFromContext(ctx), CONSENT_WRITE_PERMISSIONS);
   const input = recordSchema.parse(raw);
-  await refuseForeignSubject(ctx, input.subjectUserId, 'consent.recorded', null);
+  await refuseForeignSubject(
+    ctx,
+    input.subjectUserId,
+    'consent.recorded',
+    null,
+    input.clientId !== undefined,
+  );
+  if (input.clientId) {
+    await assertTenantClient(input.clientId);
+  }
   const scope = currentScope();
   const wordingRows = await scope.db
     .select({ consentWording: organisationSettings.consentWording })
     .from(organisationSettings)
     .where(eq(organisationSettings.organisationId, scope.organisationId))
     .limit(1);
+  const wording = wordingRows[0]?.consentWording ?? null;
+  const { wordingVersion, wordingSha256 } = extractWordingMetadata(wording);
+  const method: ConsentMethod =
+    input.method ??
+    (isApplicantOnlyRoleSet(ctx.roles) ? 'online_portal' : 'staff_recorded');
+
   const id = uuidv7();
-  const wordingSnapshot = await sealWordingSnapshot(
-    scope.organisationId,
-    id,
-    wordingRows[0]?.consentWording ?? null,
-  );
+  const wordingSnapshot = await sealWordingSnapshot(scope.organisationId, id, wording);
+  const hasSealedNames =
+    input.witnessName !== undefined || input.guardianName !== undefined;
+  const sealedNames = hasSealedNames
+    ? await sealConsentNames(scope.organisationId, id, {
+        witnessName: input.witnessName ?? null,
+        guardianName: input.guardianName ?? null,
+      })
+    : { witnessName: null, guardianName: null };
+
   const stored = await scope.db.transaction(async (tx) => {
     const inserted = await tx
       .insert(consentRecords)
       .values(
         scope.insertValues({
           id,
-          subjectUserId: input.subjectUserId,
+          subjectUserId: input.subjectUserId ?? null,
+          clientId: input.clientId ?? null,
           recordedByUserId: ctx.userId,
           purpose: input.purpose,
+          method,
+          witnessName: sealedNames.witnessName,
+          guardianName: sealedNames.guardianName,
+          guardianRelationship: input.guardianRelationship ?? null,
           status: 'granted',
           expiresAt: input.expiresAt ?? null,
           notes: input.notes ?? null,
+          wordingVersion,
+          wordingSha256,
           wordingSnapshot,
         }),
       )
@@ -92,6 +230,22 @@ export async function recordConsent(
         resourceType: 'consent',
         resourceId: created.id,
         result: 'success',
+        after: {
+          data: {
+            method,
+            wordingVersion,
+            wordingSha256,
+            guardianRelationship: input.guardianRelationship ?? null,
+            hasClient: input.clientId !== undefined,
+          },
+          allow: [
+            'method',
+            'wordingVersion',
+            'wordingSha256',
+            'guardianRelationship',
+            'hasClient',
+          ],
+        },
       },
       tx,
     );
@@ -114,23 +268,57 @@ export async function withdrawConsent(id: string): Promise<ConsentRow> {
     // A missing row is refused the same way as a foreign one.
     await refuseForeignSubject(ctx, owner[0]?.subjectUserId, 'consent.withdrawn', id);
   }
+  const now = new Date();
   const stored = await scope.db.transaction(async (tx) => {
     const updated = await tx
       .update(consentRecords)
-      .set({ status: 'withdrawn', revokedAt: new Date() })
+      .set({ status: 'withdrawn', revokedAt: now })
       .where(scope.where(consentRecords.organisationId, eq(consentRecords.id, id)))
       .returning();
     const withdrawn = updated[0];
     if (!withdrawn) throw new AuthorizationError('POLICY_DENIED');
+
+    // Downstream effect (#41): withdrawing a consent immediately revokes any
+    // pending or active representative authorisations backed by that grant.
+    const revokedReps = await tx
+      .update(representativeAuthorisations)
+      .set({ status: 'revoked', revokedAt: now })
+      .where(
+        and(
+          eq(representativeAuthorisations.organisationId, scope.organisationId),
+          eq(representativeAuthorisations.consentRecordId, id),
+          inArray(representativeAuthorisations.status, ['pending', 'active']),
+        ),
+      )
+      .returning({ id: representativeAuthorisations.id });
+
     await recordAudit(
       {
         action: 'consent.withdrawn',
         resourceType: 'consent',
         resourceId: id,
         result: 'success',
+        after: {
+          data: { revokedRepresentativeCount: revokedReps.length },
+          allow: ['revokedRepresentativeCount'],
+        },
       },
       tx,
     );
+
+    for (const rep of revokedReps) {
+      await recordAudit(
+        {
+          action: 'representative.revoked',
+          resourceType: 'representative_authorisation',
+          resourceId: rep.id,
+          result: 'success',
+          reason: 'consent.withdrawn',
+        },
+        tx,
+      );
+    }
+
     return withdrawn;
   });
   const [row] = await openConsentRows(scope.organisationId, [stored]);
@@ -150,6 +338,23 @@ export async function listConsents(subjectUserId: string): Promise<ConsentRow[]>
         consentRecords.organisationId,
         eq(consentRecords.subjectUserId, subjectUserId),
       ),
+    )
+    .orderBy(asc(consentRecords.grantedAt));
+  return openConsentRows(scope.organisationId, rows);
+}
+
+/** List consent grants recorded against a non-account client person record (staff only). */
+export async function listConsentsForClient(clientId: string): Promise<ConsentRow[]> {
+  const ctx = requireTenantContext();
+  requireAny(subjectFromContext(ctx), CONSENT_READ_PERMISSIONS);
+  await refuseForeignSubject(ctx, null, 'consent.viewed', null, true);
+  await assertTenantClient(clientId);
+  const scope = currentScope();
+  const rows = await scope.db
+    .select()
+    .from(consentRecords)
+    .where(
+      scope.where(consentRecords.organisationId, eq(consentRecords.clientId, clientId)),
     )
     .orderBy(asc(consentRecords.grantedAt));
   return openConsentRows(scope.organisationId, rows);

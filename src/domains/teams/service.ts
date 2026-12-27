@@ -1,5 +1,6 @@
 import { and, asc, eq, exists, isNull, or } from 'drizzle-orm';
 import { uuidv7 } from 'uuidv7';
+import { z } from 'zod';
 import {
   clients,
   groupMemberships,
@@ -76,6 +77,11 @@ const TEAM_READ = ['team:manage', 'membership:manage'] as const;
 const TEAM_PICK = [...TEAM_READ, 'client:assign-team'] as const;
 const STAFF_DIRECTORY = ['team:manage', 'group:manage', 'application:assign'] as const;
 const CLIENT_READ = ['client:read-any', 'client:read-assigned'] as const;
+const uuidSchema = z.uuid();
+
+function isUuid(value: string): boolean {
+  return uuidSchema.safeParse(value).success;
+}
 
 /** Team must already belong to the active tenant. */
 async function assertTeam(teamId: string): Promise<void> {
@@ -286,6 +292,7 @@ export async function createGroup(raw: CreateGroupInput): Promise<GroupRow> {
   requirePermission(subjectFromContext(ctx), 'group:create');
   const input = createGroupSchema.parse(raw);
   const scope = currentScope();
+  if (input.teamId) await assertTeam(input.teamId);
   return scope.db.transaction(async (tx) => {
     const inserted = await tx
       .insert(groups)
@@ -418,6 +425,9 @@ export async function createClient(raw: CreateClientInput): Promise<ClientRow> {
   const input = createClientSchema.parse(raw);
   const scope = currentScope();
   if (input.assignedTeamId) await assertTeam(input.assignedTeamId);
+  if (input.linkedUserId && input.linkedUserId !== ctx.userId) {
+    await assertActiveMember(input.linkedUserId);
+  }
   const id = uuidv7();
   const sealed = await sealClientContacts(scope.organisationId, id, {
     contactEmail: input.contactEmail ?? null,
@@ -500,6 +510,7 @@ export async function assignClient(
 ): Promise<ClientRow> {
   const ctx = requireTenantContext();
   requirePermission(subjectFromContext(ctx), 'client:assign-team');
+  if (!isUuid(id)) throw new AuthorizationError('POLICY_DENIED');
   const input = assignClientSchema.parse(raw);
   const scope = currentScope();
   await assertTeam(input.assignedTeamId);

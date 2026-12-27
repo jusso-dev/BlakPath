@@ -162,4 +162,129 @@ describe('application case workspace', () => {
       }),
     );
   });
+
+  it('gates downloads behind the configured cultural-safety warning for deceased-person evidence', async () => {
+    const fetchMock = vi.mocked(fetch);
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ evidence: { id: 'ev-clean', containsDeceasedPerson: false } }),
+        {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        },
+      ),
+    );
+
+    render(
+      workspace({
+        deceasedWarning: 'Custom warning: this file may show a passed Elder.',
+        evidence: [
+          {
+            id: 'ev-clean',
+            fileName: 'family-photo.jpg',
+            status: 'clean',
+            classification: 'Family photograph',
+            containsDeceasedPerson: true,
+            sizeBytes: 2048,
+            createdAt: '2026-10-01T01:00:00.000Z',
+            receiptChannel: null,
+            receivedOn: null,
+          },
+        ],
+      }),
+    );
+
+    // Warning shown, download hidden until staff explicitly acknowledge
+    expect(screen.getByText('Contains deceased person')).toBeTruthy();
+    expect(
+      screen.getByText('Custom warning: this file may show a passed Elder.'),
+    ).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /^download$/i })).toBeNull();
+
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Continue to download family-photo.jpg' }),
+    );
+    expect(screen.getByRole('button', { name: /^download$/i })).toBeTruthy();
+
+    // Toggling the cultural-safety checkbox saves without requiring a new label
+    const checkboxes = screen.getAllByRole('checkbox');
+    const itemCheckbox = checkboxes.find((box) => box.id === 'deceased-flag-ev-clean')!;
+    fireEvent.click(itemCheckbox);
+    fireEvent.click(screen.getByRole('button', { name: 'Save classification' }));
+    expect(
+      await screen.findByText('Cultural-safety warning updated for family-photo.jpg.'),
+    ).toBeTruthy();
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/evidence/ev-clean/classification',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ containsDeceasedPerson: false }),
+      }),
+    );
+  });
+
+  it('exports an APP 12 subject access bundle and only forwards deceased-name opt-in when checked', async () => {
+    const fetchMock = vi.mocked(fetch);
+    const createObjectUrl = vi.fn(() => 'blob:subject-bundle');
+    const revokeObjectUrl = vi.fn();
+    vi.stubGlobal('URL', {
+      ...URL,
+      createObjectURL: createObjectUrl,
+      revokeObjectURL: revokeObjectUrl,
+    });
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {});
+
+    fetchMock.mockResolvedValueOnce(
+      new Response('{"schemaVersion":"1.0"}', {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="subject-access-APP-1.json"',
+        },
+      }),
+    );
+    fetchMock.mockResolvedValueOnce(
+      new Response(new Uint8Array([0x25, 0x50, 0x44, 0x46]), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/pdf',
+          'Content-Disposition': 'attachment; filename="subject-access-APP-1.pdf"',
+        },
+      }),
+    );
+
+    render(
+      workspace({
+        permissions: {
+          ...permissions,
+          exportSubjectBundle: true,
+          readFamilyLinks: true,
+        },
+      }),
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Download JSON bundle' }));
+    expect(
+      await screen.findByText(/Subject access bundle \(JSON\) downloaded/i),
+    ).toBeTruthy();
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/applications/app-1/subject-bundle?format=json',
+    );
+
+    const optIn = screen.getByLabelText(
+      /Include deceased relative names in family links/i,
+    );
+    fireEvent.click(optIn);
+    fireEvent.click(screen.getByRole('button', { name: 'Download PDF bundle' }));
+    expect(
+      await screen.findByText(/Subject access bundle \(PDF\) downloaded/i),
+    ).toBeTruthy();
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/api/applications/app-1/subject-bundle?format=pdf&includeDeceasedNames=true',
+    );
+    expect(revokeObjectUrl).toHaveBeenCalledWith('blob:subject-bundle');
+    clickSpy.mockRestore();
+  });
 });

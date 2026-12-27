@@ -46,7 +46,7 @@ test('calendar: create, views, attendees, reminder, reschedule, ICS, conflict', 
     await page.getByLabel('Event title', { exact: true }).fill(title);
     await page.getByLabel('Start', { exact: true }).fill(localDateTimeInput(start));
     await page.getByRole('button', { name: 'Create event' }).click();
-    await expect(page.getByText('Event created. Refresh to see it.')).toBeVisible();
+    await expect(page.getByText('Event created.')).toBeVisible();
   });
 
   await page.reload();
@@ -54,6 +54,12 @@ test('calendar: create, views, attendees, reminder, reschedule, ICS, conflict', 
   await test.step('week view', async () => {
     await page.getByRole('button', { name: 'Week', exact: true }).click();
     await expect(page.getByLabel('Week view')).toBeVisible();
+    await expect(page.getByText(title, { exact: false }).first()).toBeVisible();
+  });
+
+  await test.step('day view', async () => {
+    await page.getByRole('button', { name: 'Day', exact: true }).click();
+    await expect(page.getByLabel('Day view')).toBeVisible();
     await expect(page.getByText(title, { exact: false }).first()).toBeVisible();
   });
 
@@ -68,7 +74,7 @@ test('calendar: create, views, attendees, reminder, reschedule, ICS, conflict', 
     await page.getByLabel('Event', { exact: true }).selectOption({ label: title });
     await page.getByLabel('New date', { exact: true }).fill(localDateInput(moved));
     await page.getByRole('button', { name: 'Move event' }).click();
-    await expect(page.getByText('Event moved. Refresh to see it.')).toBeVisible();
+    await expect(page.getByText('Event moved.')).toBeVisible();
     await page.reload();
     await page.getByRole('button', { name: 'Week', exact: true }).click();
 
@@ -109,9 +115,7 @@ test('calendar: create, views, attendees, reminder, reschedule, ICS, conflict', 
       mimeType: 'text/calendar',
       buffer: Buffer.from(ics),
     });
-    await expect(page.getByRole('status')).toHaveText(
-      'Imported 1 meeting(s). Refresh to see them.',
-    );
+    await expect(page.getByRole('status')).toHaveText('Imported 1 meeting(s).');
     await page.reload();
     await expect(page.getByText(meetingTitle, { exact: false }).first()).toBeVisible({
       timeout: 15_000,

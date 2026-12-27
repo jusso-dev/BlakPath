@@ -1,0 +1,2 @@
+ALTER TABLE "applications" ADD COLUMN "external_reference" text;--> statement-breakpoint
+CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS "applications_org_external_ref_unique" ON "applications" USING btree ("organisation_id","external_reference") WHERE ("applications"."external_reference" is not null and "applications"."deleted_at" is null);

@@ -3,6 +3,9 @@ import { z } from 'zod';
 import {
   addNote,
   assignApplication,
+  COMMUNICATION_PAUSE_REASONS,
+  pauseApplicationCommunications,
+  resumeApplicationCommunications,
   transitionApplication,
   updateIntake,
 } from '@/domains/applications';
@@ -44,6 +47,13 @@ const mutationSchema = z.discriminatedUnion('operation', [
     body: z.string().trim().min(1).max(5000),
     visibility: z.enum(['staff', 'shared']),
   }),
+  z.object({
+    operation: z.literal('pause_communications'),
+    reason: z.enum(COMMUNICATION_PAUSE_REASONS).default('sorry_business'),
+  }),
+  z.object({
+    operation: z.literal('resume_communications'),
+  }),
 ]);
 
 export const PATCH = tenantHandler(async function PATCH(
@@ -73,6 +83,10 @@ export const PATCH = tenantHandler(async function PATCH(
         return transitionApplication(id, input.action, { note: input.note });
       case 'add_note':
         return addNote(id, { body: input.body, visibility: input.visibility });
+      case 'pause_communications':
+        return pauseApplicationCommunications(id, { reason: input.reason });
+      case 'resume_communications':
+        return resumeApplicationCommunications(id);
     }
   });
   return NextResponse.json({ result, statuses: APPLICATION_STATUSES });

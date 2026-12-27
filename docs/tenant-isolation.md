@@ -5,8 +5,10 @@ and **their data must never leak across the tenant boundary.** This is the
 single most important security property in the system after "the software never
 determines Aboriginality".
 
-The model is **defence in depth**: no one control is trusted on its own. A row
-would have to defeat several independent guards to cross tenants.
+The model is **defence in depth**: no one control is trusted on its own. Today
+every guard on a database query lives in the application. PostgreSQL does not
+filter rows by tenant: Row-Level Security is planned under #72 and is **not in
+place** (section 7).
 
 ## Non-negotiables
 
@@ -34,7 +36,7 @@ flowchart TD
     scope["4 Tenant-scoped data access<br/>scopeFor / currentScope → where(org_id = ...)"]
     assert["5 assertOwned / assertTenant re-check on fetched rows"]
     idx["6 DB: organisation_id NOT NULL + FK + tenant-leading composite indexes"]
-    rls["7 DB: Row-Level Security policies (defence in depth)"]
+    rls["7 DB: Row-Level Security<br/>(planned, #72: not in place)"]
     obj["8 Object storage: per-tenant key namespace"]
     queue["9 Queue payloads: Zod-validated, org id re-verified"]
     cache["10 Cache/rate-limit keys: per-tenant prefix"]
@@ -43,7 +45,8 @@ flowchart TD
 
   input --> session --> verify --> ctx
   ctx --> scope --> assert
-  scope --> idx --> rls
+  scope --> idx
+  idx -. planned .-> rls
   ctx --> obj
   input -. via worker .-> queue --> verify
   ctx --> cache
@@ -92,13 +95,21 @@ predicate is applied **centrally** and cannot be forgotten at a call site:
   hot paths and tests.
 
 The raw `db` client (`src/db/client.ts`) is reserved for auth, platform-level
-tables, migrations and infrastructure — **not** for tenant-owned data.
+tables, migrations and infrastructure — **not** for tenant-owned data. ESLint
+refuses a new file in `src/domains/**` that imports it. The files that may are
+listed with a reason in `RAW_DB_CLIENT_ALLOWLIST` (`eslint.config.mjs`), and
+`tests/unit/raw-db-client-lint.test.ts` fails when an entry is no longer needed.
+Some of those files still query tenant-owned tables with a hand-written
+`organisation_id` predicate. The rule does not check those predicates.
 
 ### 6. Database constraints & indexes
 
 - `organisation_id` is `NOT NULL` on tenant tables and carries a foreign key to
-  `organisations.id` with `ON DELETE CASCADE`, so orphaned tenant rows cannot
-  exist and closing a tenant removes its data.
+  `organisations.id` with `ON DELETE CASCADE`, so deleting a tenant removes its
+  data. Tables that also hold platform rows (such as `roles`, `feature_flags` and
+  `audit_events`) allow a null. `audit_events`, `audit_integrity_checkpoints` and
+  `destruction_certificates` have no foreign key: that evidence outlives the
+  tenant.
 - Uniqueness that must be per-tenant is expressed as a **composite** unique index
   leading with `organisation_id` (e.g. `memberships_org_user_unique`,
   `organisation_settings_org_unique`, `roles_org_slug_unique`).
@@ -107,13 +118,15 @@ tables, migrations and infrastructure — **not** for tenant-owned data.
   `representative_authorisations_org_subject_idx`,
   `audit_events_org_timestamp_idx`) so scoped queries are both correct and fast.
 
-### 7. Row-Level Security (defence in depth)
+### 7. Row-Level Security (planned, not in place)
 
-RLS policies on tenant tables restrict rows to the current tenant using a
-session variable (e.g. `app.current_organisation` set from the verified context).
-This is a **backstop**: even a query that somehow omitted the application
-predicate would still be filtered by the database. Application-layer scoping
-remains the primary control; RLS is the second wall.
+There are **no** RLS policies in the database. No migration creates one, no table
+has row security enabled, and nothing sets a tenant session variable. A query
+that omits the `organisation_id` predicate returns every tenant's rows.
+
+RLS is planned under #72 as a second wall behind the application predicate.
+Until it ships, sections 4 to 6 are the only protection for a database read or
+write, and a missing predicate must be treated as a leak.
 
 ### 8. Object-storage namespace
 
@@ -145,32 +158,68 @@ actor, and indexed tenant-first. A null `organisation_id` denotes a
 platform-level event only. This means the audit trail is itself tenant-scoped and
 cannot be read across the boundary (`docs/audit-log-design.md`).
 
-## Automated isolation tests that must pass
+## Isolation gates and the tests that prove them
 
-These tests are treated as release gates. Any change that would let one fail must
-not merge.
+Any change that would let one of these tests fail must not merge. A gate marked
+**no test** or **partly** is a known gap, not a passing gate. The integration
+tests need a migrated Postgres and run only with `RUN_INTEGRATION=true`.
 
-1. **Row insert always stamps the tenant.** `scope.insertValues` sets
-   `organisation_id`; inserting without a scope is impossible for tenant tables.
-2. **Cross-tenant read returns nothing.** A query built with tenant A's scope
-   returns zero of tenant B's rows even when B's ids are supplied directly.
+| #   | Gate                                         | Status      |
+| --- | -------------------------------------------- | ----------- |
+| 1   | Row insert stamps the tenant                 | Tested      |
+| 2   | Cross-tenant access returns nothing          | Tested      |
+| 3   | `assertOwned` rejects foreign rows           | **No test** |
+| 4   | `assertTenant` mismatch throws               | **No test** |
+| 5   | Missing context throws                       | Tested      |
+| 6   | Browser-supplied organisation id is verified | Tested      |
+| 7   | RLS stops a query with no predicate          | **No RLS**  |
+| 8   | Object-key namespace enforced                | **Partly**  |
+| 9   | Queue payload with a bad organisation        | Tested      |
+| 10  | Cache keys are tenant-prefixed               | **No test** |
+| 11  | Audit reads are tenant-scoped                | Tested      |
+| 12  | Closing a tenant removes its rows            | **No test** |
+
+1. **Row insert stamps the tenant.** `scope.insertValues` sets `organisation_id`
+   and overrides one supplied by the caller. The database refuses a row with no
+   organisation, but not one stamped with the wrong organisation.
+   _Proved by_ `tests/integration/security-boundaries.test.ts`.
+2. **Cross-tenant access returns nothing.** A domain function called in tenant
+   A's context with tenant B's ids is refused or comes back empty, and B's rows
+   are unchanged. _Proved by_ `tests/integration/cross-tenant-domains.test.ts`,
+   which also lists what it does not cover and why, and by
+   `security-boundaries.test.ts` and `tenant-scope.test.ts` beside it.
 3. **`assertOwned` rejects foreign rows.** Handing a tenant-B row to tenant A's
-   scope throws `TenantIsolationError`.
-4. **`assertTenant` mismatch throws.** Mismatched expected/actual org ids throw.
-5. **Missing context throws.** Calling `currentScope()` /
-   `requireTenantContext()` with no active context throws `TenantContextError`.
-6. **Browser-supplied org id is ignored.** A request carrying an
-   `organisation_id` for a tenant the user is not a member of is refused; the
-   context is built only from the DB-verified membership.
-7. **RLS backstop blocks a predicate-less query.** With RLS enabled, a raw query
-   missing the tenant predicate still returns only the current tenant's rows.
-8. **Object-key namespace enforced.** Presigning or reading an object key outside
-   the caller's `{organisation_id}/` prefix is refused.
-9. **Queue payload with foreign/invalid org is rejected.** A job message whose
-   org id fails Zod validation or membership re-verification is not processed.
-10. **Cache keys are tenant-prefixed.** Cached/rate-limit entries created under
-    tenant A are not readable under tenant B.
+   scope throws `TenantIsolationError`. **No test proves this.** The unit tests
+   replace the scope with a mock, and in the integration tests the predicate
+   has already removed the foreign row.
+4. **`assertTenant` mismatch throws.** **No test proves this**, and no code
+   calls `assertTenant`.
+5. **Missing context throws.** `requireTenantContext()` with no active context
+   throws `TenantContextError`. `currentScope()` starts with that call.
+   _Proved by_ `tests/unit/tenancy-context.test.ts`.
+6. **Browser-supplied organisation id is verified.** Naming a tenant the user is
+   not an active member of is refused; the context is built only from the
+   DB-verified membership. _Proved by_ `tests/unit/tenancy-resolve.test.ts` and
+   `tests/unit/tenancy-selection.test.ts`.
+7. **RLS stops a query with no predicate.** **Not in place.** There is no RLS to
+   test (section 7). Planned under #72.
+8. **Object-key namespace enforced.** Presigning a key outside the caller's
+   `{organisation_id}/` prefix is refused. `tests/unit/s3-presign.test.ts`
+   _proves this for uploads only._ Presigned downloads and the move out of
+   quarantine make the same check without a test.
+9. **Queue payload with a bad organisation is rejected.** A job whose
+   organisation id fails Zod validation, or names a missing, suspended or closed
+   organisation, is dropped and audited. The worker has no user, so it does not
+   check a membership. _Proved by_ `tests/unit/tenant-job.test.ts`,
+   `tests/unit/worker-processors.test.ts` and
+   `tests/integration/tenant-scope.test.ts`.
+10. **Cache keys are tenant-prefixed.** Entries created under tenant A are not
+    readable under tenant B. **No test proves this.** `tenantKey()` in
+    `src/lib/redis.ts` builds the prefix.
 11. **Audit reads are tenant-scoped.** Tenant A cannot read tenant B's audit
-    events; platform-level (null-org) events are not exposed to tenants.
-12. **Cascade on tenant close.** Deleting an organisation cascades to all its
-    tenant-owned rows, leaving no orphans.
+    events, and platform-level (null-organisation) events are not shown to
+    tenants. _Proved by_ `tests/integration/audit-log-viewer.test.ts`.
+12. **Closing a tenant removes its rows.** Deleting an organisation cascades to
+    its tenant-owned rows. **No test proves this.** The audit trail, its integrity
+    checkpoints and key destruction certificates are exceptions: they have no
+    foreign key to `organisations`, so they stay.

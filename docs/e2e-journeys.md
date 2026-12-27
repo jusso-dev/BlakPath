@@ -2,11 +2,12 @@
 
 Playwright, chromium, one worker. `pnpm test:e2e` runs `tests/e2e` against
 `next dev` locally. With `PLAYWRIGHT_SERVER=production` it serves an existing
-`pnpm build` output with `next start`; CI does that. `pnpm test:e2e:smoke`
+`pnpm build` output with `next start`. `pnpm test:e2e:smoke`
 runs `tests/e2e-smoke` through `playwright.smoke.config.ts` against an already
 running production `runner` image (set `PLAYWRIGHT_BASE_URL`). The image runs
 the production release gate at boot and refuses to start without real KMS, SES
-and managed S3, so point it at staging. CI does not run it.
+and managed S3, so point it at staging. CI runs unit, integration, build, and
+security checks rather than browser E2E.
 
 Helpers: `tests/e2e/helpers/auth.ts` (isolated client IP, Origin header,
 cookie reuse), `tests/e2e/helpers/accessibility.ts` (axe, WCAG 2.2 AA),
@@ -16,7 +17,6 @@ watches `pageerror` and runs the axe helper on a primary view.
 
 Evidence upload needs object storage. Set `RUN_EVIDENCE_E2E=true` and point
 S3 at MinIO or staging buckets. Without that flag the evidence step skips.
-CI sets the flag and starts MinIO.
 
 ## auth-onboarding.spec.ts
 
@@ -71,6 +71,7 @@ CI sets the flag and starts MinIO.
 - month navigation
 - create event
 - week view
+- day view
 - agenda view
 - reschedule persists across reload
 - ICS import and export
@@ -123,9 +124,11 @@ Seed creates a second council (`dev-org-b`) and an org A team fixture. Isolation
 steps use those rows. Outcomes stay recorded human acts. Nothing in these
 journeys scores, ranks, or decides identity.
 
-No separate day view. Week view shows each day. No committee meeting agenda
-HTTP route. Meetings are the calendar and ICS import. The invitation email-mismatch step asserts the 403 denial the
-service records. Reschedule uses the week-view Move control, which calls the
-same `moveEvent` handler as dragging an event. HTML5 drag is not automated.
-Resource overlap warns (201 plus a conflicts list) unless the hard-block flag
-is on.
+Day view renders an all-day banner plus hourly slots; recurring calendar events
+expand across Month, Week, Day, and Agenda views. Committee meeting agendas are
+managed through `/api/meetings/[id]/agenda` and `/api/meetings/[id]/agenda/bulk`,
+and meetings also export/import via `.ics`. The invitation email-mismatch step
+asserts the 403 denial the service records. Reschedule uses the week-view Move
+control, which calls the same `moveEvent` handler as dragging a single event.
+HTML5 drag is not automated. Resource overlap warns (201 plus a conflicts list)
+unless the hard-block flag is on.

@@ -1,8 +1,6 @@
-import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
-import * as fontkitNamespace from '@pdf-lib/fontkit';
 import { PDFDocument, rgb, type PDFFont, type PDFPage } from 'pdf-lib';
 import { toBuffer as qrPng } from 'qrcode';
+import { embedNotoSans } from '@/lib/pdf/noto-sans';
 import { formatAbn } from './template';
 
 /**
@@ -67,34 +65,6 @@ const LOGO_MAX_HEIGHT = 64;
 const LOGO_MAX_WIDTH = 180;
 
 type Ink = ReturnType<typeof rgb>;
-type FontkitInstance = Parameters<PDFDocument['registerFontkit']>[0];
-
-/** `@pdf-lib/fontkit` types omit the default export the package actually ships. */
-function loadFontkit(): FontkitInstance {
-  const ns = fontkitNamespace as unknown as FontkitInstance & {
-    default?: FontkitInstance;
-  };
-  if (typeof ns.create === 'function') return ns;
-  if (ns.default && typeof ns.default.create === 'function') return ns.default;
-  throw new Error('Certificate font engine failed to load.');
-}
-
-let fontBytes: Promise<{ regular: Buffer; bold: Buffer }> | undefined;
-
-function loadFontBytes(): Promise<{ regular: Buffer; bold: Buffer }> {
-  fontBytes ??= (async () => {
-    const dir = join(process.cwd(), 'src/domains/certificates/fonts');
-    const [regular, bold] = await Promise.all([
-      readFile(join(dir, 'NotoSans-Regular.ttf')),
-      readFile(join(dir, 'NotoSans-Bold.ttf')),
-    ]);
-    return { regular, bold };
-  })().catch((error: unknown) => {
-    fontBytes = undefined;
-    throw error;
-  });
-  return fontBytes;
-}
 
 /** Parse a `#rrggbb` hex colour to pdf-lib rgb, or null if malformed. */
 function parseHexColor(hex: string | null | undefined): Ink | null {
@@ -228,10 +198,7 @@ async function renderAt(
   wordingSize: number,
 ): Promise<Buffer> {
   const doc = await PDFDocument.create();
-  doc.registerFontkit(loadFontkit());
-  const { regular: regularBytes, bold: boldBytes } = await loadFontBytes();
-  const body = await doc.embedFont(new Uint8Array(regularBytes), { subset: true });
-  const title = await doc.embedFont(new Uint8Array(boldBytes), { subset: true });
+  const { regular: body, bold: title } = await embedNotoSans(doc);
 
   const page = doc.addPage([CERTIFICATE_PAGE_WIDTH_PT, CERTIFICATE_PAGE_HEIGHT_PT]);
   const { width, height } = page.getSize();

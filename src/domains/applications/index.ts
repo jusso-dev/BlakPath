@@ -26,16 +26,27 @@ export {
 } from './workflow';
 
 export {
+  COMMUNICATION_PAUSE_LABELS,
+  COMMUNICATION_PAUSE_REASONS,
+  communicationPauseLabel,
+  type CommunicationPauseReason,
+} from './communications-pause';
+
+export {
   addNoteSchema,
   assignApplicationSchema,
+  bulkAssignApplicationsSchema,
   createApplicationSchema,
   listApplicationsSchema,
+  pauseCommunicationsSchema,
   transitionApplicationSchema,
   updateIntakeSchema,
   type AddNoteInput,
   type AssignApplicationInput,
+  type BulkAssignApplicationsInput,
   type CreateApplicationInput,
   type ListApplicationsInput,
+  type PauseCommunicationsInput,
   type TransitionApplicationInput,
   type UpdateIntakeInput,
 } from './schemas';
@@ -51,26 +62,51 @@ export {
 } from './policies';
 
 export {
+  ExternalReferenceConflictError,
   addNote,
   applyApplicationTransition,
   assignApplication,
+  bulkAssignApplications,
   createApplication,
   getApplication,
   getApplicationCaseRecord,
   listApplicationParticipants,
   listApplications,
   listRegisterAssignees,
+  pauseApplicationCommunications,
   recordApplicationTransitionAudit,
+  resumeApplicationCommunications,
   transitionApplication,
   updateIntake,
   type AppliedApplicationTransition,
   type ApplicationAssignmentRow,
   type ApplicationCaseRecord,
+  type ApplicationCommunicationPauseState,
   type ApplicationDetail,
   type ApplicationListResult,
   type ApplicationNoteRow,
   type ApplicationParticipant,
   type ApplicationRow,
   type ApplicationStatusHistoryRow,
+  type BulkAssignResult,
   type RegisterAssignee,
 } from './service';
+
+export {
+  DECEASED_RELATIVE_REDACTED_LABEL,
+  SUBJECT_BUNDLE_PERMISSIONS,
+  buildApplicationSubjectBundle,
+  subjectBundleFilename,
+  type ApplicationSubjectBundle,
+  type BuildSubjectBundleOptions,
+  type SubjectBundleFamilyLink,
+  type SubjectBundleFormat,
+  type SubjectBundleOmittedSection,
+} from './subject-bundle';
+
+export {
+  BUNDLE_MARGIN_PT,
+  BUNDLE_PAGE_HEIGHT_PT,
+  BUNDLE_PAGE_WIDTH_PT,
+  renderSubjectBundlePdf,
+} from './subject-bundle-pdf';

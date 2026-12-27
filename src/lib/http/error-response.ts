@@ -84,6 +84,21 @@ const BY_NAME: Record<string, { status: number; code: string; error: string }> =
     code: 'INVALID_TRANSITION',
     error: 'Invalid transition',
   },
+  RightsRequestWorkflowError: {
+    status: 409,
+    code: 'INVALID_TRANSITION',
+    error: 'Invalid transition',
+  },
+  RightsRequestDueDateError: {
+    status: 400,
+    code: 'DUE_DATE_NOT_LATER',
+    error: 'Choose a date after the current due date that has not already passed.',
+  },
+  ExternalReferenceConflictError: {
+    status: 409,
+    code: 'EXTERNAL_REFERENCE_CONFLICT',
+    error: 'An application with this external reference already exists.',
+  },
   // A legal hold named a record that is not in this organisation.
   RetentionTargetError: {
     status: 404,
@@ -127,8 +142,41 @@ const BY_NAME: Record<string, { status: number; code: string; error: string }> =
     code: 'FORM_RESPONSE_ALREADY_LINKED',
     error: 'This response is already linked to a case.',
   },
-  // Platform-operator lifecycle routes only; tenant routes never throw it.
+  FormNoticeStaleError: {
+    status: 409,
+    code: 'STALE_PRIVACY_NOTICE',
+    error:
+      'The collection notice was updated while you were completing this form. Save your draft and reload the page to review and acknowledge the updated notice.',
+  },
+  // Platform-operator lifecycle & feature-flag routes only; tenant routes never throw these.
   OrganisationNotFoundError: { status: 404, code: 'NOT_FOUND', error: 'Not found' },
+  FeatureFlagOrganisationNotFoundError: {
+    status: 404,
+    code: 'NOT_FOUND',
+    error: 'Not found',
+  },
+  FeatureFlagGovernanceError: {
+    status: 403,
+    code: 'AI_GOVERNANCE_REQUIRED',
+    error:
+      'AI features can only be enabled by an organisation administrator with governance approval.',
+  },
+  RoleSeparationOfDutiesError: {
+    status: 400,
+    code: 'SEPARATION_OF_DUTIES',
+    error: 'This combination of permissions conflicts with separation of duties.',
+  },
+  RoleInUseError: {
+    status: 409,
+    code: 'ROLE_IN_USE',
+    error:
+      'This role cannot be deleted while it is assigned to members or referenced by organisation invitations.',
+  },
+  RoleSlugConflictError: {
+    status: 409,
+    code: 'ROLE_SLUG_CONFLICT',
+    error: 'A role with that identifier already exists.',
+  },
   BreakGlassError: { status: 403, code: 'FORBIDDEN', error: 'Forbidden' },
   // A write attempted under a read-only break-glass grant.
   BreakGlassWriteError: { status: 403, code: 'FORBIDDEN', error: 'Forbidden' },

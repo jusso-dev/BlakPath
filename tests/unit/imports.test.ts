@@ -6,16 +6,39 @@ const apps = vi.hoisted(() => ({
 }));
 const audit = vi.hoisted(() => ({ recordAudit: vi.fn(async () => undefined) }));
 
+class MockExternalReferenceConflictError extends Error {
+  readonly code = 'EXTERNAL_REFERENCE_CONFLICT' as const;
+  constructor(cause?: unknown) {
+    super('An application with this external reference already exists.', { cause });
+    this.name = 'ExternalReferenceConflictError';
+  }
+}
+
 vi.mock('@/domains/applications/service', () => ({
   createApplication: apps.createApplication,
+  ExternalReferenceConflictError: MockExternalReferenceConflictError,
 }));
 
 vi.mock('@/domains/audit/service', () => ({
   recordAudit: audit.recordAudit,
 }));
 
+const existingRefRows = vi.hoisted(() => ({
+  rows: [] as { externalReference: string | null }[],
+}));
+
 vi.mock('@/db/tenant-db', () => ({
-  currentScope: () => ({ organisationId: 'org-1' }),
+  currentScope: () => ({
+    organisationId: 'org-1',
+    where: (_col: unknown, ...extra: unknown[]) => extra,
+    db: {
+      select: () => ({
+        from: () => ({
+          where: async () => existingRefRows.rows,
+        }),
+      }),
+    },
+  }),
 }));
 
 const { runApplicationImport } = await import('@/domains/imports');
@@ -29,6 +52,7 @@ beforeEach(() => {
   apps.createApplication.mockReset();
   apps.createApplication.mockResolvedValue({ id: 'app-1' });
   audit.recordAudit.mockClear();
+  existingRefRows.rows = [];
 });
 
 describe('application import', () => {
@@ -77,10 +101,10 @@ describe('application import', () => {
     );
   });
 
-  it('creates each valid row through intake and records per-row failures', async () => {
+  it('creates each valid row through intake and records client-safe per-row failures', async () => {
     apps.createApplication
       .mockResolvedValueOnce({ id: 'app-1' })
-      .mockRejectedValueOnce(new Error('client is not in this organisation'));
+      .mockRejectedValueOnce(new Error('internal postgres detail: secret_table'));
 
     const result = await runWithTenantContext(tenantContext(['application:create']), () =>
       runApplicationImport({
@@ -92,7 +116,7 @@ describe('application import', () => {
       dryRun: false,
       total: 2,
       created: 1,
-      failures: [{ index: 1, error: 'client is not in this organisation' }],
+      failures: [{ index: 1, error: 'Could not import this row.' }],
     });
     expect(apps.createApplication).toHaveBeenCalledTimes(2);
     expect(apps.createApplication).toHaveBeenNthCalledWith(1, {
@@ -106,5 +130,100 @@ describe('application import', () => {
         reason: 'import.committed',
       }),
     );
+  });
+
+  it('skips already-imported and duplicate externalReference rows idempotently in dry-run and commit', async () => {
+    existingRefRows.rows = [{ externalReference: 'LEGACY-001' }];
+
+    const dry = await runWithTenantContext(tenantContext(['application:create']), () =>
+      runApplicationImport({
+        dryRun: true,
+        rows: [
+          { applicantName: 'Existing Person', externalReference: 'LEGACY-001' },
+          { applicantName: 'New Person', externalReference: 'LEGACY-002' },
+          { applicantName: 'Duplicate In Batch', externalReference: 'LEGACY-002' },
+        ],
+      }),
+    );
+    expect(dry).toEqual({
+      dryRun: true,
+      total: 3,
+      created: 0,
+      skipped: 2,
+      failures: [],
+    });
+    expect(apps.createApplication).not.toHaveBeenCalled();
+
+    // Commit skips DB duplicate, creates first occurrence, skips in-batch duplicate,
+    // and treats a concurrent unique-index collision (23505) as an idempotent skip.
+    apps.createApplication.mockResolvedValueOnce({ id: 'app-2' }).mockRejectedValueOnce(
+      Object.assign(new Error('duplicate key'), {
+        code: '23505',
+        constraint: 'applications_org_external_ref_unique',
+      }),
+    );
+
+    const committed = await runWithTenantContext(
+      tenantContext(['application:create']),
+      () =>
+        runApplicationImport({
+          rows: [
+            { applicantName: 'Existing Person', externalReference: 'LEGACY-001' },
+            { applicantName: 'New Person', externalReference: 'LEGACY-002' },
+            { applicantName: 'Duplicate In Batch', externalReference: 'LEGACY-002' },
+            { applicantName: 'Concurrent Person', externalReference: 'LEGACY-003' },
+          ],
+        }),
+    );
+    expect(committed).toEqual({
+      dryRun: false,
+      total: 4,
+      created: 1,
+      skipped: 3,
+      failures: [],
+    });
+    expect(apps.createApplication).toHaveBeenCalledTimes(2);
+  });
+
+  it('skips only applications_org_external_ref_unique collisions and keeps unrelated 23505 failures', async () => {
+    apps.createApplication
+      .mockRejectedValueOnce(new MockExternalReferenceConflictError())
+      .mockRejectedValueOnce(
+        Object.assign(new Error('duplicate key'), {
+          code: '23505',
+          constraint_name: 'applications_org_external_ref_unique',
+        }),
+      )
+      .mockRejectedValueOnce(
+        Object.assign(new Error('duplicate generated ref'), {
+          code: '23505',
+          constraint_name: 'applications_org_reference_bidx_unique',
+        }),
+      )
+      .mockRejectedValueOnce(
+        Object.assign(new Error('unnamed unique'), { code: '23505' }),
+      );
+
+    const result = await runWithTenantContext(tenantContext(['application:create']), () =>
+      runApplicationImport({
+        rows: [
+          { applicantName: 'Conflict Error', externalReference: 'EXT-1' },
+          { applicantName: 'Postgres Constraint Name', externalReference: 'EXT-2' },
+          { applicantName: 'Generated Ref Collision', externalReference: 'EXT-3' },
+          { applicantName: 'Unnamed Unique Collision', externalReference: 'EXT-4' },
+        ],
+      }),
+    );
+
+    expect(result).toEqual({
+      dryRun: false,
+      total: 4,
+      created: 0,
+      skipped: 2,
+      failures: [
+        { index: 2, error: 'Could not import this row.' },
+        { index: 3, error: 'Could not import this row.' },
+      ],
+    });
   });
 });

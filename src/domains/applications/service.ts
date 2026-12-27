@@ -1,8 +1,10 @@
 import {
   and,
+  asc,
   desc,
   eq,
   exists,
+  inArray,
   isNull,
   notInArray,
   or,
@@ -61,14 +63,18 @@ import { canReadApplication, readsAllApplications } from './policies';
 import {
   addNoteSchema,
   assignApplicationSchema,
+  bulkAssignApplicationsSchema,
   createApplicationSchema,
   listApplicationsSchema,
+  pauseCommunicationsSchema,
   transitionApplicationSchema,
   updateIntakeSchema,
   type AddNoteInput,
   type AssignApplicationInput,
+  type BulkAssignApplicationsInput,
   type CreateApplicationInput,
   type ListApplicationsInput,
+  type PauseCommunicationsInput,
   type TransitionApplicationInput,
   type UpdateIntakeInput,
 } from './schemas';
@@ -147,6 +153,45 @@ export interface ApplicationListResult {
   readonly limit: number;
   readonly offset: number;
   readonly nextCursor: string | null;
+}
+
+export interface BulkAssignResult {
+  readonly succeeded: readonly string[];
+  readonly skipped: ReadonlyArray<{
+    readonly id: string;
+    readonly reason: 'unavailable';
+  }>;
+}
+
+/** Raised when a tenant-scoped `externalReference` already exists on a live case. */
+export class ExternalReferenceConflictError extends Error {
+  readonly code = 'EXTERNAL_REFERENCE_CONFLICT' as const;
+
+  constructor(cause?: unknown) {
+    super('An application with this external reference already exists.', { cause });
+    this.name = 'ExternalReferenceConflictError';
+  }
+}
+
+function isExternalRefUniqueConstraintError(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current && typeof current === 'object'; depth += 1) {
+    const record = current as {
+      code?: unknown;
+      constraint?: unknown;
+      constraint_name?: unknown;
+      cause?: unknown;
+    };
+    const constraint = record.constraint_name ?? record.constraint;
+    if (
+      record.code === '23505' &&
+      constraint === 'applications_org_external_ref_unique'
+    ) {
+      return true;
+    }
+    current = record.cause;
+  }
+  return false;
 }
 
 /** Roles that do not hold a case. Kept out of the assignee filter. */
@@ -441,11 +486,14 @@ export async function createApplication(
     }
   }
 
-  // Optional client link must belong to this tenant, else the matter could
-  // silently attach to another tenant's person record. Applicants cannot
-  // attach a client or name a different person as the applicant.
+  // Optional client and applicant user links must belong to this tenant, else
+  // the matter could attach to another tenant's person record. Applicants
+  // cannot attach a client or name a different person as the applicant.
   const clientId =
     !applicantOnly && input.clientId ? await resolveClientId(input.clientId) : null;
+  if (!applicantOnly && input.applicantUserId && input.applicantUserId !== ctx.userId) {
+    await assertActiveAssignee(input.applicantUserId);
+  }
 
   const id = uuidv7();
   const reference = makeReference(id);
@@ -462,53 +510,62 @@ export async function createApplication(
     throw new Error('Applicant fields were not sealed');
   }
 
-  const stored = await scope.db.transaction(async (tx) => {
-    const inserted = await tx
-      .insert(applications)
-      .values(
+  let stored: ApplicationRow;
+  try {
+    stored = await scope.db.transaction(async (tx) => {
+      const inserted = await tx
+        .insert(applications)
+        .values(
+          scope.insertValues({
+            id,
+            reference,
+            externalReference: applicantOnly ? null : (input.externalReference ?? null),
+            applicantName,
+            applicantUserId: applicantOnly ? ctx.userId : (input.applicantUserId ?? null),
+            clientId,
+            priority: applicantOnly ? 'normal' : input.priority,
+            intake: sealed.intake ?? null,
+            referenceBidx,
+            applicantNameBidx,
+            applicantNameTokenBidx,
+            createdByUserId: ctx.userId,
+            status: 'draft',
+          }),
+        )
+        .returning();
+      const created = expectRow(inserted[0], 'application');
+
+      await tx.insert(applicationStatusHistory).values(
         scope.insertValues({
-          id,
-          reference,
-          applicantName,
-          applicantUserId: applicantOnly ? ctx.userId : (input.applicantUserId ?? null),
-          clientId,
-          priority: applicantOnly ? 'normal' : input.priority,
-          intake: sealed.intake ?? null,
-          referenceBidx,
-          applicantNameBidx,
-          applicantNameTokenBidx,
-          createdByUserId: ctx.userId,
-          status: 'draft',
+          applicationId: id,
+          fromStatus: null,
+          toStatus: 'draft',
+          action: 'create',
+          actorUserId: ctx.userId,
         }),
-      )
-      .returning();
-    const created = expectRow(inserted[0], 'application');
+      );
 
-    await tx.insert(applicationStatusHistory).values(
-      scope.insertValues({
-        applicationId: id,
-        fromStatus: null,
-        toStatus: 'draft',
-        action: 'create',
-        actorUserId: ctx.userId,
-      }),
-    );
-
-    await recordAudit(
-      {
-        action: 'application.created',
-        resourceType: 'application',
-        resourceId: id,
-        result: 'success',
-        after: {
-          data: { reference, status: 'draft', priority: created.priority, clientId },
-          allow: ['reference', 'status', 'priority', 'clientId'],
+      await recordAudit(
+        {
+          action: 'application.created',
+          resourceType: 'application',
+          resourceId: id,
+          result: 'success',
+          after: {
+            data: { reference, status: 'draft', priority: created.priority, clientId },
+            allow: ['reference', 'status', 'priority', 'clientId'],
+          },
         },
-      },
-      tx,
-    );
-    return created;
-  });
+        tx,
+      );
+      return created;
+    });
+  } catch (error) {
+    if (isExternalRefUniqueConstraintError(error)) {
+      throw new ExternalReferenceConflictError(error);
+    }
+    throw error;
+  }
   const [row] = await openApplicationRows(scope.organisationId, [stored]);
   return expectRow(row, 'application');
 }
@@ -608,12 +665,23 @@ export async function assignApplication(
   await assertActiveAssignee(input.assigneeUserId);
 
   const scope = currentScope();
-  const priorAssignees = await activeAssigneeIds(id);
-  const isReassignment = priorAssignees.length > 0;
 
   const assignment = await scope.db.transaction(async (tx) => {
+    // Serialize concurrent assignments on the application row so READ COMMITTED
+    // callers cannot leave two active assignment rows for the same case.
+    const locked = await tx
+      .select({ id: applications.id })
+      .from(applications)
+      .where(
+        liveApplication(
+          scope.where(applications.organisationId, eq(applications.id, id)),
+        ),
+      )
+      .for('update');
+    if (locked.length === 0) throw new AuthorizationError('POLICY_DENIED');
+
     // Release any current active assignments — history is preserved, not edited.
-    await tx
+    const released = await tx
       .update(applicationAssignments)
       .set({ status: 'released', releasedAt: new Date() })
       .where(
@@ -622,7 +690,9 @@ export async function assignApplication(
           eq(applicationAssignments.applicationId, id),
           eq(applicationAssignments.status, 'active'),
         ),
-      );
+      )
+      .returning({ id: applicationAssignments.id });
+    const isReassignment = released.length > 0;
 
     const insertedAssignment = await tx
       .insert(applicationAssignments)
@@ -677,6 +747,128 @@ export async function assignApplication(
   });
 
   return assignment;
+}
+
+/**
+ * Bulk-assign (or reassign) up to 50 applications to one active organisation
+ * worker. Administrative batch helper only — never decides or transitions cases.
+ * Each assigned case receives its own assignment row and audit entry.
+ */
+export async function bulkAssignApplications(
+  rawInput: BulkAssignApplicationsInput,
+): Promise<BulkAssignResult> {
+  const ctx = requireTenantContext();
+  requirePermission(subjectFromContext(ctx), 'application:assign');
+
+  const input = bulkAssignApplicationsSchema.parse(rawInput);
+  await assertActiveAssignee(input.assigneeUserId);
+
+  const uniqueIds = [...new Set(input.applicationIds)];
+  const scope = currentScope();
+
+  const { foundIds, skipped } = await scope.db.transaction(async (tx) => {
+    // Lock target applications in deterministic id order to serialize
+    // concurrent assignments without deadlocking overlapping batches.
+    const lockedRows = await tx
+      .select({ id: applications.id, organisationId: applications.organisationId })
+      .from(applications)
+      .where(
+        liveApplication(
+          scope.where(applications.organisationId, inArray(applications.id, uniqueIds)),
+        ),
+      )
+      .orderBy(asc(applications.id))
+      .for('update');
+    const foundSet = new Set<string>();
+    for (const row of lockedRows) {
+      const owned = scope.assertOwned(row);
+      if (owned) foundSet.add(owned.id);
+    }
+
+    const foundIds = uniqueIds.filter((id) => foundSet.has(id));
+    const skipped = uniqueIds
+      .filter((id) => !foundSet.has(id))
+      .map((id) => ({ id, reason: 'unavailable' as const }));
+
+    if (foundIds.length === 0) {
+      return { foundIds, skipped };
+    }
+
+    const released = await tx
+      .update(applicationAssignments)
+      .set({ status: 'released', releasedAt: new Date() })
+      .where(
+        and(
+          eq(applicationAssignments.organisationId, scope.organisationId),
+          inArray(applicationAssignments.applicationId, foundIds),
+          eq(applicationAssignments.status, 'active'),
+        ),
+      )
+      .returning({ applicationId: applicationAssignments.applicationId });
+    const priorSet = new Set(released.map((row) => row.applicationId));
+
+    const insertedAssignments = await tx
+      .insert(applicationAssignments)
+      .values(
+        foundIds.map((applicationId) =>
+          scope.insertValues({
+            applicationId,
+            assigneeUserId: input.assigneeUserId,
+            assignedByUserId: ctx.userId,
+            roleContext: input.roleContext ?? null,
+            status: 'active' as const,
+          }),
+        ),
+      )
+      .returning();
+
+    await tx
+      .update(applications)
+      .set({ currentAssigneeUserId: input.assigneeUserId })
+      .where(
+        and(
+          eq(applications.organisationId, scope.organisationId),
+          inArray(applications.id, foundIds),
+        ),
+      );
+
+    for (const assignment of insertedAssignments) {
+      const isReassignment = priorSet.has(assignment.applicationId);
+      await recordAudit(
+        {
+          action: isReassignment ? 'assignment.reassigned' : 'assignment.assigned',
+          resourceType: 'assignment',
+          resourceId: assignment.id,
+          result: 'success',
+          after: {
+            data: {
+              applicationId: assignment.applicationId,
+              assigneeUserId: input.assigneeUserId,
+            },
+            allow: ['applicationId', 'assigneeUserId'],
+          },
+        },
+        tx,
+      );
+    }
+
+    return { foundIds, skipped };
+  });
+
+  for (const applicationId of foundIds) {
+    await notifyWorkflowEvent({
+      organisationId: ctx.organisationId,
+      correlationId: ctx.correlationId,
+      event: {
+        kind: 'assignment',
+        applicationId,
+        assigneeUserId: input.assigneeUserId,
+        actorUserId: ctx.userId,
+      },
+    });
+  }
+
+  return { succeeded: foundIds, skipped };
 }
 
 /** An applicant-only actor tried to move a matter they are not named on. */
@@ -1020,6 +1212,201 @@ export async function addNote(
   });
   const [note] = await openNoteRows(scope.organisationId, [stored]);
   return expectRow(note, 'note');
+}
+
+const COMMUNICATIONS_PAUSE_PERMISSIONS = [
+  'application:update-intake',
+  'application:assign',
+] as const;
+
+const APPLICATION_UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Non-PII communication-pause state returned by pause/resume operations. */
+export interface ApplicationCommunicationPauseState {
+  readonly id: string;
+  readonly communicationsPausedAt: Date | null;
+  readonly communicationsPausedByUserId: string | null;
+  readonly communicationsPauseReason: string | null;
+}
+
+/**
+ * Pause outbound correspondence and automated reminders on an application
+ * (for example, during Sorry Business). Records a closed coded reason and
+ * audits transactionally without storing free-text bereavement details or
+ * returning decrypted applicant PII.
+ */
+export async function pauseApplicationCommunications(
+  id: string,
+  rawInput: PauseCommunicationsInput = {},
+): Promise<ApplicationCommunicationPauseState> {
+  const ctx = requireTenantContext();
+  requireAny(subjectFromContext(ctx), COMMUNICATIONS_PAUSE_PERMISSIONS);
+  if (!APPLICATION_UUID_PATTERN.test(id)) throw new AuthorizationError('POLICY_DENIED');
+
+  const input = pauseCommunicationsSchema.parse(rawInput);
+  const scope = currentScope();
+  return scope.db.transaction(async (tx) => {
+    const rows = await tx
+      .select({
+        id: applications.id,
+        communicationsPausedAt: applications.communicationsPausedAt,
+        communicationsPausedByUserId: applications.communicationsPausedByUserId,
+        communicationsPauseReason: applications.communicationsPauseReason,
+      })
+      .from(applications)
+      .where(
+        liveApplication(
+          scope.where(applications.organisationId, eq(applications.id, id)),
+        ),
+      )
+      .for('update');
+    const existing = rows[0];
+    if (!existing) throw new AuthorizationError('POLICY_DENIED');
+
+    if (
+      existing.communicationsPausedAt != null &&
+      existing.communicationsPauseReason === input.reason
+    ) {
+      return {
+        id: existing.id,
+        communicationsPausedAt: existing.communicationsPausedAt,
+        communicationsPausedByUserId: existing.communicationsPausedByUserId,
+        communicationsPauseReason: existing.communicationsPauseReason,
+      };
+    }
+
+    const pausedAt = existing.communicationsPausedAt ?? new Date();
+    const updated = await tx
+      .update(applications)
+      .set({
+        communicationsPausedAt: pausedAt,
+        communicationsPausedByUserId: ctx.userId,
+        communicationsPauseReason: input.reason,
+      })
+      .where(
+        liveApplication(
+          scope.where(applications.organisationId, eq(applications.id, id)),
+        ),
+      )
+      .returning({
+        id: applications.id,
+        communicationsPausedAt: applications.communicationsPausedAt,
+        communicationsPausedByUserId: applications.communicationsPausedByUserId,
+        communicationsPauseReason: applications.communicationsPauseReason,
+      });
+    const saved = expectRow(updated[0], 'application');
+
+    await recordAudit(
+      {
+        action: 'application.updated',
+        resourceType: 'application',
+        resourceId: id,
+        result: 'success',
+        reason: 'communications.paused',
+        before: {
+          data: {
+            communicationsPaused: existing.communicationsPausedAt != null,
+            communicationsPauseReason: existing.communicationsPauseReason ?? null,
+          },
+          allow: ['communicationsPaused', 'communicationsPauseReason'],
+        },
+        after: {
+          data: {
+            communicationsPaused: true,
+            communicationsPauseReason: input.reason,
+          },
+          allow: ['communicationsPaused', 'communicationsPauseReason'],
+        },
+      },
+      tx,
+    );
+    return saved;
+  });
+}
+
+/** Resume outbound correspondence and automated reminders on an application. */
+export async function resumeApplicationCommunications(
+  id: string,
+): Promise<ApplicationCommunicationPauseState> {
+  const ctx = requireTenantContext();
+  requireAny(subjectFromContext(ctx), COMMUNICATIONS_PAUSE_PERMISSIONS);
+  if (!APPLICATION_UUID_PATTERN.test(id)) throw new AuthorizationError('POLICY_DENIED');
+
+  const scope = currentScope();
+  return scope.db.transaction(async (tx) => {
+    const rows = await tx
+      .select({
+        id: applications.id,
+        communicationsPausedAt: applications.communicationsPausedAt,
+        communicationsPausedByUserId: applications.communicationsPausedByUserId,
+        communicationsPauseReason: applications.communicationsPauseReason,
+      })
+      .from(applications)
+      .where(
+        liveApplication(
+          scope.where(applications.organisationId, eq(applications.id, id)),
+        ),
+      )
+      .for('update');
+    const existing = rows[0];
+    if (!existing) throw new AuthorizationError('POLICY_DENIED');
+
+    if (existing.communicationsPausedAt == null) {
+      return {
+        id: existing.id,
+        communicationsPausedAt: null,
+        communicationsPausedByUserId: null,
+        communicationsPauseReason: null,
+      };
+    }
+
+    const updated = await tx
+      .update(applications)
+      .set({
+        communicationsPausedAt: null,
+        communicationsPausedByUserId: null,
+        communicationsPauseReason: null,
+      })
+      .where(
+        liveApplication(
+          scope.where(applications.organisationId, eq(applications.id, id)),
+        ),
+      )
+      .returning({
+        id: applications.id,
+        communicationsPausedAt: applications.communicationsPausedAt,
+        communicationsPausedByUserId: applications.communicationsPausedByUserId,
+        communicationsPauseReason: applications.communicationsPauseReason,
+      });
+    const saved = expectRow(updated[0], 'application');
+
+    await recordAudit(
+      {
+        action: 'application.updated',
+        resourceType: 'application',
+        resourceId: id,
+        result: 'success',
+        reason: 'communications.resumed',
+        before: {
+          data: {
+            communicationsPaused: true,
+            communicationsPauseReason: existing.communicationsPauseReason ?? null,
+          },
+          allow: ['communicationsPaused', 'communicationsPauseReason'],
+        },
+        after: {
+          data: {
+            communicationsPaused: false,
+            communicationsPauseReason: null,
+          },
+          allow: ['communicationsPaused', 'communicationsPauseReason'],
+        },
+      },
+      tx,
+    );
+    return saved;
+  });
 }
 
 /** Re-export the context type for callers that thread it explicitly. */

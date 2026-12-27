@@ -107,7 +107,7 @@ export function StaffShell({
   }
 
   return (
-    <header className="border-border bg-surface border-b">
+    <header className="border-border bg-surface border-b print:hidden">
       <div className="mx-auto max-w-6xl px-4 sm:px-6">
         <div className="flex min-h-16 items-center justify-between gap-3">
           <Link

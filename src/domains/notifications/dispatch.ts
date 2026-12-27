@@ -82,16 +82,22 @@ async function loadStaff(organisationId: string): Promise<StaffMember[]> {
   }));
 }
 
+interface LoadedCaseAudience {
+  readonly audience: CaseAudience;
+  readonly communicationsPaused: boolean;
+}
+
 async function loadCaseAudience(
   organisationId: string,
   applicationId: string,
-): Promise<CaseAudience | null> {
+): Promise<LoadedCaseAudience | null> {
   const scope = scopeFor(organisationId);
   const applicationRows = await scope.db
     .select({
       applicantUserId: applications.applicantUserId,
       clientId: applications.clientId,
       currentAssigneeUserId: applications.currentAssigneeUserId,
+      communicationsPausedAt: applications.communicationsPausedAt,
     })
     .from(applications)
     .where(
@@ -104,6 +110,16 @@ async function loadCaseAudience(
     .limit(1);
   const application = applicationRows[0];
   if (!application) return null;
+  if (application.communicationsPausedAt != null) {
+    return {
+      audience: {
+        applicantUserId: application.applicantUserId,
+        assigneeUserIds: [],
+        teamMemberUserIds: [],
+      },
+      communicationsPaused: true,
+    };
+  }
 
   const assigneeRows = await scope.db
     .select({ userId: applicationAssignments.assigneeUserId })
@@ -146,9 +162,12 @@ async function loadCaseAudience(
   ];
 
   return {
-    applicantUserId: application.applicantUserId,
-    assigneeUserIds,
-    teamMemberUserIds,
+    audience: {
+      applicantUserId: application.applicantUserId,
+      assigneeUserIds,
+      teamMemberUserIds,
+    },
+    communicationsPaused: false,
   };
 }
 
@@ -207,8 +226,15 @@ async function deliver(
 export async function notifyWorkflowEvent(input: NotifyWorkflowInput): Promise<number> {
   const { organisationId, correlationId, event } = input;
   try {
-    const audience = await loadCaseAudience(organisationId, event.applicationId);
-    if (!audience) return 0;
+    const loaded = await loadCaseAudience(organisationId, event.applicationId);
+    if (!loaded) return 0;
+    if (loaded.communicationsPaused) {
+      logger.debug(
+        { organisationId, applicationId: event.applicationId, kind: event.kind },
+        'workflow notification suppressed while case communications are paused',
+      );
+      return 0;
+    }
     const staff = await loadStaff(organisationId);
     const resolved: WorkflowEvent =
       event.kind === 'vote_open'
@@ -220,7 +246,7 @@ export async function notifyWorkflowEvent(input: NotifyWorkflowInput): Promise<n
             ),
           }
         : event;
-    const planned = planWorkflowNotifications(resolved, staff, audience);
+    const planned = planWorkflowNotifications(resolved, staff, loaded.audience);
     return await deliver(organisationId, correlationId, planned);
   } catch (err) {
     logger.error(
@@ -262,6 +288,13 @@ export async function processOverdueEvidenceSweep(input: {
       overdueNotifiedAt: evidenceRequests.overdueNotifiedAt,
     })
     .from(evidenceRequests)
+    .innerJoin(
+      applications,
+      and(
+        eq(applications.id, evidenceRequests.applicationId),
+        eq(applications.organisationId, organisationId),
+      ),
+    )
     .where(
       and(
         eq(evidenceRequests.organisationId, organisationId),
@@ -271,6 +304,8 @@ export async function processOverdueEvidenceSweep(input: {
         isNull(evidenceRequests.cancelledAt),
         isNotNull(evidenceRequests.dueAt),
         lt(evidenceRequests.dueAt, now),
+        isNull(applications.deletedAt),
+        isNull(applications.communicationsPausedAt),
       ),
     )
     .limit(200);
@@ -279,18 +314,26 @@ export async function processOverdueEvidenceSweep(input: {
   if (pending.length === 0) return { notified: 0 };
 
   const staff = await loadStaff(organisationId);
-  const audiences = new Map<string, CaseAudience | null>();
+  const audiences = new Map<string, LoadedCaseAudience | null>();
   let notified = 0;
 
   for (const request of pending) {
     try {
-      let audience = audiences.get(request.applicationId);
-      if (audience === undefined) {
-        audience = await loadCaseAudience(organisationId, request.applicationId);
-        audiences.set(request.applicationId, audience);
+      let loaded = audiences.get(request.applicationId);
+      if (loaded === undefined) {
+        loaded = await loadCaseAudience(organisationId, request.applicationId);
+        audiences.set(request.applicationId, loaded);
       }
 
-      const planned = audience
+      if (loaded?.communicationsPaused) {
+        logger.debug(
+          { organisationId, applicationId: request.applicationId, requestId: request.id },
+          'overdue evidence reminder suppressed while case communications are paused',
+        );
+        continue;
+      }
+
+      const planned = loaded
         ? planWorkflowNotifications(
             {
               kind: 'evidence_overdue',
@@ -299,7 +342,7 @@ export async function processOverdueEvidenceSweep(input: {
               requestedByUserId: request.requestedByUserId,
             },
             staff,
-            audience,
+            loaded.audience,
           )
         : [];
       const sent = await deliver(

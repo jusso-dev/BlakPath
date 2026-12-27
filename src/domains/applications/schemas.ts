@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { COMMUNICATION_PAUSE_REASONS } from './communications-pause';
 import { decodeApplicationCursor } from './cursor';
 import { APPLICATION_STATUSES } from './workflow';
 
@@ -19,6 +20,16 @@ const intakeSchema = z.record(z.string(), z.unknown());
 /** Applicant's name as given — required, trimmed, bounded. */
 const applicantNameSchema = z.string().trim().min(1).max(200);
 
+/** Optional external/legacy identifier for idempotent migration imports. */
+const externalReferenceSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(120)
+  .refine((value) => !/[\x00-\x1f\x7f]/.test(value), {
+    message: 'External reference cannot contain control characters.',
+  });
+
 /** Start a new application. */
 export const createApplicationSchema = z.object({
   applicantName: applicantNameSchema,
@@ -28,6 +39,8 @@ export const createApplicationSchema = z.object({
   clientId: z.uuid().optional(),
   priority: z.enum(APPLICATION_PRIORITIES).default('normal'),
   intake: intakeSchema.optional(),
+  /** Optional legacy identifier for idempotent bulk imports. */
+  externalReference: externalReferenceSchema.optional(),
 });
 export type CreateApplicationInput = z.input<typeof createApplicationSchema>;
 
@@ -59,6 +72,14 @@ export const assignApplicationSchema = z.object({
   roleContext: z.string().trim().min(1).max(100).optional(),
 });
 export type AssignApplicationInput = z.input<typeof assignApplicationSchema>;
+
+/** Assign (or reassign) multiple applications to a single active worker. */
+export const bulkAssignApplicationsSchema = z.object({
+  applicationIds: z.array(z.uuid()).min(1).max(50),
+  assigneeUserId: z.uuid(),
+  roleContext: z.string().trim().min(1).max(100).optional(),
+});
+export type BulkAssignApplicationsInput = z.input<typeof bulkAssignApplicationsSchema>;
 
 /** Apply a workflow transition. */
 export const transitionApplicationSchema = z.object({
@@ -105,3 +126,9 @@ export const addNoteSchema = z.object({
   visibility: z.enum(['staff', 'shared']).default('staff'),
 });
 export type AddNoteInput = z.input<typeof addNoteSchema>;
+
+/** Pause outbound communications and reminders on an application. */
+export const pauseCommunicationsSchema = z.object({
+  reason: z.enum(COMMUNICATION_PAUSE_REASONS).default('sorry_business'),
+});
+export type PauseCommunicationsInput = z.input<typeof pauseCommunicationsSchema>;

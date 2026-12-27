@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { and, desc, eq, inArray, isNull } from 'drizzle-orm';
+import { z } from 'zod';
 import {
   beforeConditionalWrite,
   nextRowVersion,
@@ -96,6 +97,11 @@ function presentInvitation(row: FormInvitationRow): PublicFormInvitation {
 
 /** Capabilities allowed to author/manage forms and read responses. */
 const FORM_MANAGE = ['application:read-any', 'application:update-intake'] as const;
+const uuidSchema = z.uuid();
+
+function isUuid(value: string): boolean {
+  return uuidSchema.safeParse(value).success;
+}
 
 /** SHA-256 hex of a token. Same one-way transform on write and on lookup. */
 function hashToken(token: string): string {
@@ -110,6 +116,7 @@ async function loadForm(id: string): Promise<FormRow | null> {
 async function loadFormClaim(
   id: string,
 ): Promise<{ row: FormRow; versionText: string } | null> {
+  if (!isUuid(id)) return null;
   const scope = currentScope();
   const rows = await scope.db
     .select(versionedSelection(forms))
@@ -133,6 +140,22 @@ export async function createForm(rawInput: CreateFormInput): Promise<FormRow> {
 
   const input = createFormSchema.parse(rawInput);
   const scope = currentScope();
+  if (input.applicationId) {
+    const ownedRows = await scope.db
+      .select({ id: applications.id, organisationId: applications.organisationId })
+      .from(applications)
+      .where(
+        scope.where(
+          applications.organisationId,
+          eq(applications.id, input.applicationId),
+          isNull(applications.deletedAt),
+        ),
+      )
+      .limit(1);
+    if (!scope.assertOwned(ownedRows[0])) {
+      throw new AuthorizationError('POLICY_DENIED');
+    }
+  }
   return scope.db.transaction(async (tx) => {
     const inserted = await tx
       .insert(forms)
@@ -360,6 +383,7 @@ export async function revokeInvitation(
 ): Promise<PublicFormInvitation> {
   const ctx = requireTenantContext();
   requireAny(subjectFromContext(ctx), FORM_MANAGE);
+  if (!isUuid(invitationId)) throw new AuthorizationError('POLICY_DENIED');
 
   const scope = currentScope();
   const existingRows = await scope.db
@@ -411,6 +435,7 @@ export async function revokeInvitation(
 export async function listInvitations(formId: string): Promise<PublicFormInvitation[]> {
   const ctx = requireTenantContext();
   requireAny(subjectFromContext(ctx), FORM_MANAGE);
+  if (!isUuid(formId)) throw new AuthorizationError('POLICY_DENIED');
   const scope = currentScope();
   const rows = await scope.db
     .select()
@@ -425,6 +450,7 @@ export async function listInvitations(formId: string): Promise<PublicFormInvitat
 export async function listResponses(formId: string): Promise<FormResponseRow[]> {
   const ctx = requireTenantContext();
   requireAny(subjectFromContext(ctx), FORM_MANAGE);
+  if (!isUuid(formId)) throw new AuthorizationError('POLICY_DENIED');
   const scope = currentScope();
   const rows = await scope.db
     .select()
@@ -471,6 +497,60 @@ export interface PublicFormDraft {
   expiresAt: string;
 }
 
+export interface PublicFormConsentWording {
+  title: string | null;
+  body: string;
+  version: string | null;
+  /** SHA-256 hex digest of the canonical collection-notice wording shown to the respondent. */
+  sha256: string;
+}
+
+export interface NoticeAcknowledgementInput {
+  acknowledged: true;
+  version?: string | null | undefined;
+  sha256: string;
+}
+
+const noticeAcknowledgementSchema = z
+  .object({
+    acknowledged: z.literal(true),
+    version: z.string().max(40).nullable().optional(),
+    sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  })
+  .strict();
+
+/** Canonical SHA-256 hex digest for an organisation's collection-notice wording. */
+export function hashConsentWording(wording: {
+  title?: string | null | undefined;
+  version?: string | null | undefined;
+  body: string;
+}): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify({
+        title: wording.title ?? null,
+        version: wording.version ?? null,
+        body: wording.body,
+      }),
+    )
+    .digest('hex');
+}
+
+/**
+ * Raised when the respondent acknowledged an older collection-notice version
+ * or digest than the organisation currently publishes.
+ */
+export class FormNoticeStaleError extends Error {
+  readonly code = 'STALE_PRIVACY_NOTICE' as const;
+
+  constructor() {
+    super(
+      'The collection notice was updated while you were completing this form. Review and acknowledge the updated notice before submitting.',
+    );
+    this.name = 'FormNoticeStaleError';
+  }
+}
+
 export interface PublicForm {
   formId: string;
   title: string;
@@ -478,7 +558,7 @@ export interface PublicForm {
   fields: FormField[];
   draft: PublicFormDraft | null;
   /** Organisation consent wording, when the organisation has published any. */
-  consentWording: { title: string | null; body: string; version: string | null } | null;
+  consentWording: PublicFormConsentWording | null;
 }
 
 /** A submitted response as shown on the case it belongs to. */
@@ -491,6 +571,9 @@ export interface CaseFormResponse {
   respondentEmail: string | null;
   submittedAt: Date;
   answers: Record<string, unknown>;
+  noticeAcknowledgedAt: Date | null;
+  noticeVersion: string | null;
+  noticeSha256: string | null;
 }
 
 /** Resolve an invitation by its raw token, enforcing usability. Internal. */
@@ -585,6 +668,7 @@ export async function getPublicForm(token: string): Promise<PublicForm> {
           title: consent.title ?? null,
           body: consent.body,
           version: consent.version ?? null,
+          sha256: hashConsentWording(consent),
         }
       : null,
   };
@@ -711,6 +795,7 @@ export async function submitPublicResponse(
   token: string,
   rawAnswers: unknown,
   ipAddress?: string,
+  rawNoticeAcknowledgement?: unknown,
 ): Promise<{ ok: true }> {
   const { invitation, form } = await resolveUsableInvitation(token);
   const fields = parseFieldsJson(form.fields);
@@ -720,6 +805,33 @@ export async function submitPublicResponse(
     throw new AuthorizationError('POLICY_DENIED', 'Some answers are invalid.');
   }
   await assertFileAnswers(fields, parsed.data, invitation.id, invitation.organisationId);
+
+  // Enforce versioned, hashed collection-notice acknowledgement whenever the
+  // organisation has published APP 5 consent wording.
+  const consent = await readPublicConsentWording(form.organisationId);
+  let noticeAcknowledgedAt: Date | null = null;
+  let noticeVersion: string | null = null;
+  let noticeSha256: string | null = null;
+  if (consent) {
+    const expectedSha256 = hashConsentWording(consent);
+    const expectedVersion = consent.version ?? null;
+    const ackParsed = noticeAcknowledgementSchema.safeParse(rawNoticeAcknowledgement);
+    if (!ackParsed.success) {
+      throw new AuthorizationError(
+        'POLICY_DENIED',
+        'Acknowledge the current collection notice before submitting.',
+      );
+    }
+    if (
+      ackParsed.data.sha256 !== expectedSha256 ||
+      (ackParsed.data.version ?? null) !== expectedVersion
+    ) {
+      throw new FormNoticeStaleError();
+    }
+    noticeAcknowledgedAt = new Date();
+    noticeVersion = expectedVersion;
+    noticeSha256 = expectedSha256;
+  }
 
   const applicationId = await applicationInOrg(
     form.applicationId,
@@ -767,8 +879,23 @@ export async function submitPublicResponse(
         respondentName: invitation.recipientName,
         respondentEmail: sealed.respondentEmail,
         ipAddress: ipAddress ?? null,
+        noticeAcknowledgedAt,
+        noticeVersion,
+        noticeSha256,
       }),
     );
+
+    const auditData: Record<string, unknown> = {};
+    const auditAllow: string[] = [];
+    if (applicationId) {
+      auditData.applicationId = applicationId;
+      auditAllow.push('applicationId');
+    }
+    if (noticeSha256) {
+      auditData.noticeVersion = noticeVersion;
+      auditData.noticeSha256 = noticeSha256;
+      auditAllow.push('noticeVersion', 'noticeSha256');
+    }
 
     await recordAudit(
       {
@@ -781,8 +908,8 @@ export async function submitPublicResponse(
         actingRole: 'public',
         sessionId: null,
         ...(ipAddress ? { ipAddress } : {}),
-        ...(applicationId
-          ? { after: { data: { applicationId }, allow: ['applicationId'] as const } }
+        ...(auditAllow.length > 0
+          ? { after: { data: auditData, allow: auditAllow } }
           : {}),
       },
       tx,
@@ -812,6 +939,9 @@ export async function listResponsesForApplication(
       respondentEmail: formResponses.respondentEmail,
       submittedAt: formResponses.submittedAt,
       answers: formResponses.answers,
+      noticeAcknowledgedAt: formResponses.noticeAcknowledgedAt,
+      noticeVersion: formResponses.noticeVersion,
+      noticeSha256: formResponses.noticeSha256,
     })
     .from(formResponses)
     .innerJoin(
@@ -845,6 +975,9 @@ export async function listResponsesForApplication(
       !Array.isArray(row.answers)
         ? (row.answers as Record<string, unknown>)
         : {},
+    noticeAcknowledgedAt: row.noticeAcknowledgedAt,
+    noticeVersion: row.noticeVersion,
+    noticeSha256: row.noticeSha256,
   }));
 }
 
@@ -958,7 +1091,7 @@ async function assertFileAnswers(
     if (field.type !== 'file') continue;
     const value = answers[field.key];
     if (value == null) continue;
-    if (typeof value !== 'string') {
+    if (typeof value !== 'string' || !isUuid(value)) {
       throw new AuthorizationError('POLICY_DENIED', 'Some answers are invalid.');
     }
     const rows = await db
@@ -984,6 +1117,7 @@ async function loadResponseForForm(
   formId: string,
   responseId: string,
 ): Promise<FormResponseRow | null> {
+  if (!isUuid(formId) || !isUuid(responseId)) return null;
   const scope = currentScope();
   const rows = await scope.db
     .select()

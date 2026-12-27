@@ -11,8 +11,8 @@ import { Field, type FieldRenderProps } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
+import { CONCURRENCY_CONFLICT_MESSAGE } from '@/lib/concurrency/error';
 import { useHydrated } from '@/lib/hooks/use-hydrated';
-import { readConflictMessage } from '@/lib/http/conflict-message';
 import { cn } from '@/lib/utils';
 
 /**
@@ -202,11 +202,16 @@ export function PublicFormRenderer({ token, form }: { token: string; form: Publi
   );
   const [submit, setSubmit] = useState<SubmitState>({ status: 'idle' });
   const [invalidKeys, setInvalidKeys] = useState<ReadonlySet<string>>(new Set());
-  const [draftNote, setDraftNote] = useState<string | null>(() =>
-    form.draft
-      ? `Your answers are saved on this link until ${new Date(form.draft.expiresAt).toLocaleString()}.`
-      : null,
+  const [noticeAcknowledged, setNoticeAcknowledged] = useState(false);
+  const [noticeInvalid, setNoticeInvalid] = useState(false);
+  const [noticeStale, setNoticeStale] = useState(false);
+  const [draftExpiresAt, setDraftExpiresAt] = useState<string | null>(
+    () => form.draft?.expiresAt ?? null,
   );
+  const [draftSavedOnce, setDraftSavedOnce] = useState<boolean>(() =>
+    Boolean(form.draft),
+  );
+  const [draftError, setDraftError] = useState<string | null>(null);
   const [uploadingKeys, setUploadingKeys] = useState<ReadonlySet<string>>(new Set());
   const successRef = useRef<HTMLDivElement>(null);
   const errorRef = useRef<HTMLParagraphElement>(null);
@@ -224,19 +229,18 @@ export function PublicFormRenderer({ token, form }: { token: string; form: Publi
         });
         if (!res.ok) {
           if (!keepalive) {
-            setDraftNote('Your answers could not be saved. Please try again.');
+            setDraftError('Your answers could not be saved. Please try again.');
           }
           return;
         }
         const body = (await res.json()) as { expiresAt?: string };
-        const when = body.expiresAt
-          ? new Date(body.expiresAt).toLocaleString()
-          : 'this link expires';
-        setDraftNote(`Your answers are saved on this link until ${when}.`);
+        setDraftError(null);
+        setDraftSavedOnce(true);
+        setDraftExpiresAt(body.expiresAt ?? null);
         dirty.current = false;
       } catch {
         if (!keepalive) {
-          setDraftNote('Your answers could not be saved. Please try again.');
+          setDraftError('Your answers could not be saved. Please try again.');
         }
       }
     },
@@ -296,32 +300,51 @@ export function PublicFormRenderer({ token, form }: { token: string; form: Publi
     const missing = form.fields.filter((field) =>
       missingRequiredAnswer(field, values[field.key] ?? initialValue(field)),
     );
-    if (missing.length > 0) {
+    const needsNoticeAck = Boolean(form.consentWording) && !noticeAcknowledged;
+    if (missing.length > 0 || needsNoticeAck) {
       const keys = new Set(missing.map(({ key }) => key));
       setInvalidKeys(keys);
+      setNoticeInvalid(needsNoticeAck);
       setSubmit({
         status: 'error',
-        message: 'Some answers need another look. Please check the form and try again.',
+        message:
+          missing.length > 0
+            ? 'Some answers need another look. Please check the form and try again.'
+            : 'Please read and acknowledge the collection notice before submitting.',
       });
       const first = missing[0];
       requestAnimationFrame(() => {
-        if (!first) return;
-        const id = `${baseId}-${first.key}`;
-        const focusId = first.type === 'multiselect' ? `${id}-opt-0` : id;
-        document.getElementById(focusId)?.focus();
+        if (first) {
+          const id = `${baseId}-${first.key}`;
+          const focusId = first.type === 'multiselect' ? `${id}-opt-0` : id;
+          document.getElementById(focusId)?.focus();
+        } else if (needsNoticeAck) {
+          document.getElementById(`${baseId}-consent-ack`)?.focus();
+        }
       });
       return;
     }
 
     setInvalidKeys(new Set());
+    setNoticeInvalid(false);
     setSubmit({ status: 'submitting' });
     const answers = buildAnswers(form.fields, values);
+    const noticeAcknowledgement = form.consentWording
+      ? {
+          acknowledged: true as const,
+          version: form.consentWording.version,
+          sha256: form.consentWording.sha256,
+        }
+      : undefined;
 
     try {
       const res = await fetch(`/api/public/forms/${encodeURIComponent(token)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ answers }),
+        body: JSON.stringify({
+          answers,
+          ...(noticeAcknowledgement ? { noticeAcknowledgement } : {}),
+        }),
       });
 
       if (res.ok) {
@@ -331,9 +354,20 @@ export function PublicFormRenderer({ token, form }: { token: string; form: Publi
         return;
       }
 
-      const conflict = await readConflictMessage(res);
-      if (conflict) {
-        setSubmit({ status: 'error', message: conflict });
+      if (res.status === 409) {
+        const data = (await res.json().catch(() => null)) as {
+          error?: unknown;
+          code?: unknown;
+        } | null;
+        if (data?.code === 'STALE_PRIVACY_NOTICE') {
+          setNoticeAcknowledged(false);
+          setNoticeStale(true);
+        }
+        const message =
+          typeof data?.error === 'string' && data.error.trim().length > 0
+            ? data.error
+            : CONCURRENCY_CONFLICT_MESSAGE;
+        setSubmit({ status: 'error', message });
         requestAnimationFrame(() => errorRef.current?.focus());
         return;
       }
@@ -425,7 +459,7 @@ export function PublicFormRenderer({ token, form }: { token: string; form: Publi
               className="border-border bg-surface-muted rounded-md border p-4"
             >
               <h2 id={`${baseId}-consent`} className="text-sm font-semibold">
-                {form.consentWording.title ?? 'Consent'}
+                {form.consentWording.title ?? 'Collection notice and consent'}
               </h2>
               {form.consentWording.version ? (
                 <p className="text-muted-foreground mt-1 text-xs">
@@ -435,23 +469,90 @@ export function PublicFormRenderer({ token, form }: { token: string; form: Publi
               <p className="mt-2 text-sm whitespace-pre-wrap">
                 {form.consentWording.body}
               </p>
+              <div className="mt-4 flex flex-col gap-1.5">
+                <div className="flex items-start gap-2">
+                  <input
+                    id={`${baseId}-consent-ack`}
+                    type="checkbox"
+                    checked={noticeAcknowledged}
+                    aria-required="true"
+                    aria-invalid={noticeInvalid || undefined}
+                    aria-describedby={
+                      noticeInvalid ? `${baseId}-consent-ack-error` : undefined
+                    }
+                    onChange={(event) => {
+                      setNoticeAcknowledged(event.target.checked);
+                      if (event.target.checked) setNoticeInvalid(false);
+                    }}
+                    className="border-input text-primary focus-visible:ring-ring mt-0.5 size-5 rounded"
+                  />
+                  <Label
+                    htmlFor={`${baseId}-consent-ack`}
+                    required
+                    className="font-medium"
+                  >
+                    I have read and acknowledge this collection notice.
+                  </Label>
+                </div>
+                {noticeInvalid ? (
+                  <p
+                    id={`${baseId}-consent-ack-error`}
+                    role="alert"
+                    className="text-destructive text-sm font-medium"
+                  >
+                    Acknowledge the collection notice before submitting.
+                  </p>
+                ) : null}
+              </div>
             </section>
           ) : null}
 
           {submit.status === 'error' ? (
-            <p
-              ref={errorRef}
-              role="alert"
-              tabIndex={-1}
-              className="text-destructive text-sm font-medium focus:outline-none"
-            >
-              {submit.message}
-            </p>
+            <div className="flex flex-col gap-2">
+              <p
+                ref={errorRef}
+                role="alert"
+                tabIndex={-1}
+                className="text-destructive text-sm font-medium focus:outline-none"
+              >
+                {submit.message}
+              </p>
+              {noticeStale ? (
+                <div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={!hydrated || isSubmitting || uploadBusy}
+                    onClick={() => {
+                      void (async () => {
+                        dirty.current = true;
+                        await persistDraft();
+                        window.location.reload();
+                      })();
+                    }}
+                  >
+                    Save draft and reload updated notice
+                  </Button>
+                </div>
+              ) : null}
+            </div>
           ) : null}
 
-          {draftNote ? (
+          {draftError ? (
+            <p role="alert" className="text-destructive text-sm font-medium">
+              {draftError}
+            </p>
+          ) : draftSavedOnce ? (
             <p role="status" className="text-muted-foreground text-sm">
-              {draftNote}
+              {hydrated && draftExpiresAt
+                ? `Your answers are saved on this link until ${new Date(
+                    draftExpiresAt,
+                  ).toLocaleString('en-AU', {
+                    dateStyle: 'medium',
+                    timeStyle: 'short',
+                  })}.`
+                : 'Your answers are saved on this link.'}
             </p>
           ) : null}
 

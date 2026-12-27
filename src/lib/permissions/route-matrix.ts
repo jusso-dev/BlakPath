@@ -171,6 +171,14 @@ const CORRESPONDENCE_CASE_READ = [
   'application:read-assigned',
 ] as const satisfies readonly Permission[];
 
+const SUBJECT_BUNDLE_READ = [
+  'report:export',
+  'correspondence:send',
+] as const satisfies readonly Permission[];
+
+/** Rights-request register: the same people who may release a subject bundle. */
+const RIGHTS_REQUEST = SUBJECT_BUNDLE_READ;
+
 const CORRESPONDENCE_TEMPLATE_READ = [
   'correspondence:manage-templates',
   'correspondence:send',
@@ -245,6 +253,30 @@ export const ROUTE_MATRIX: readonly RouteMatrixEntry[] = [
       body: { address: 'deny@example.test' },
     },
   ),
+  route('GET', '/api/admin/feature-flags', { kind: 'platform-operator' }),
+  route(
+    'PUT',
+    '/api/admin/feature-flags',
+    { kind: 'platform-operator' },
+    {
+      body: {
+        key: 'calendar-resource-hard-block',
+        organisationId: null,
+        enabled: true,
+      },
+    },
+  ),
+  route(
+    'DELETE',
+    '/api/admin/feature-flags',
+    { kind: 'platform-operator' },
+    {
+      body: {
+        key: 'calendar-resource-hard-block',
+        organisationId: FAKE_ID,
+      },
+    },
+  ),
   route(
     'POST',
     '/api/admin/organisations/[id]/status',
@@ -266,6 +298,9 @@ export const ROUTE_MATRIX: readonly RouteMatrixEntry[] = [
     allowRole: 'intake-officer',
     allowProbe: true,
     body: { applicantName: 'Matrix Applicant' },
+  }),
+  route('POST', '/api/applications/bulk/assign', anyOf(['application:assign']), {
+    body: { applicationIds: [FAKE_ID], assigneeUserId: FAKE_ID },
   }),
   route('PATCH', '/api/applications/[id]', anyOf(APPLICATION_PATCH), {
     body: { operation: 'assign_self' },
@@ -298,6 +333,8 @@ export const ROUTE_MATRIX: readonly RouteMatrixEntry[] = [
     body: { operation: 'approve' },
   }),
   route('POST', '/api/applications/[id]/reviews', anyOf(['review:create'])),
+  // Step-up first, then staff release permission plus case readability.
+  route('GET', '/api/applications/[id]/subject-bundle', anyOf(SUBJECT_BUNDLE_READ)),
   // Gated in the audit domain (`src/domains/audit/log.ts`); a refusal is
   // itself recorded on the tenant chain.
   route('GET', '/api/audit/events', anyOf(['audit:view']), {
@@ -345,6 +382,7 @@ export const ROUTE_MATRIX: readonly RouteMatrixEntry[] = [
   route('PATCH', '/api/calendar/attendees/[id]', anyOf(ATTENDEE_PATCH), {
     body: { responseStatus: 'accepted' },
   }),
+  route('DELETE', '/api/calendar/attendees/[id]', anyOf(['calendar:update-any'])),
   route('GET', '/api/calendar/events', anyOf(CALENDAR_READ), {
     allowRole: 'intake-officer',
     allowProbe: true,
@@ -354,11 +392,17 @@ export const ROUTE_MATRIX: readonly RouteMatrixEntry[] = [
     allowProbe: true,
     body: CALENDAR_BODY,
   }),
+  route('GET', '/api/calendar/events/[id]', anyOf(CALENDAR_READ)),
   route('PATCH', '/api/calendar/events/[id]', anyOf(['calendar:update-any'])),
   route('DELETE', '/api/calendar/events/[id]', anyOf(['calendar:delete-any'])),
   route('POST', '/api/calendar/events/[id]/attendees', anyOf(['calendar:update-any'])),
   route('POST', '/api/calendar/events/[id]/invite', anyOf(['calendar:update-any'])),
   route('POST', '/api/calendar/events/[id]/reminders', anyOf(['calendar:update-any'])),
+  route(
+    'DELETE',
+    '/api/calendar/events/[id]/reminders/[reminderId]',
+    anyOf(['calendar:update-any']),
+  ),
   route('POST', '/api/calendar/import', anyOf(['meeting:create']), {
     body: { ics: 'BEGIN:VCALENDAR' },
   }),
@@ -538,6 +582,9 @@ export const ROUTE_MATRIX: readonly RouteMatrixEntry[] = [
   route('GET', '/api/meetings/[id]', anyOf(MEETING_READ)),
   route('GET', '/api/meetings/[id]/agenda', anyOf(MEETING_READ)),
   route('POST', '/api/meetings/[id]/agenda', anyOf(['meeting:agenda-manage'])),
+  route('POST', '/api/meetings/[id]/agenda/bulk', anyOf(['meeting:agenda-manage']), {
+    body: { applicationIds: [FAKE_ID] },
+  }),
   route('DELETE', '/api/meetings/[id]/agenda/[itemId]', anyOf(['meeting:agenda-manage'])),
   route('GET', '/api/meetings/[id]/attendance', anyOf(MEETING_READ)),
   // Agenda managers record anyone; a member may attest only their own attendance.
@@ -789,6 +836,21 @@ export const ROUTE_MATRIX: readonly RouteMatrixEntry[] = [
   }),
   route('POST', '/api/retention/holds', anyOf(['retention:manage'])),
   route('DELETE', '/api/retention/holds/[id]', anyOf(['retention:manage'])),
+  route('GET', '/api/roles', anyOf(['membership:manage']), {
+    allowRole: 'organisation-admin',
+    allowProbe: true,
+  }),
+  route('POST', '/api/roles', anyOf(['membership:manage']), {
+    body: {
+      slug: 'matrix-reviewer',
+      name: 'Matrix Reviewer',
+      permissions: ['application:read-assigned'],
+    },
+  }),
+  route('PATCH', '/api/roles/[id]', anyOf(['membership:manage']), {
+    body: { name: 'Updated Matrix Reviewer' },
+  }),
+  route('DELETE', '/api/roles/[id]', anyOf(['membership:manage'])),
   route('GET', '/api/retention/policies', anyOf(['retention:manage']), {
     allowRole: 'records-officer',
     allowProbe: true,
@@ -815,6 +877,22 @@ export const ROUTE_MATRIX: readonly RouteMatrixEntry[] = [
   route('POST', '/api/reviews/[id]/comments', anyOf(['review:create']), {
     body: { body: 'Matrix comment' },
   }),
+  route('GET', '/api/rights-requests', anyOf(RIGHTS_REQUEST), {
+    allowRole: 'intake-officer',
+    allowProbe: true,
+  }),
+  route('POST', '/api/rights-requests', anyOf(RIGHTS_REQUEST), {
+    allowRole: 'intake-officer',
+    allowProbe: true,
+    body: {
+      requestType: 'access',
+      receivedOn: '2026-10-01',
+      requesterName: 'Matrix Requester',
+    },
+  }),
+  route('GET', '/api/rights-requests/[id]', anyOf(RIGHTS_REQUEST)),
+  route('POST', '/api/rights-requests/[id]/extend', anyOf(RIGHTS_REQUEST)),
+  route('POST', '/api/rights-requests/[id]/transition', anyOf(RIGHTS_REQUEST)),
   route('GET', '/api/scim/credentials', anyOf(['tenant:configure']), {
     allowRole: 'organisation-admin',
     allowProbe: true,

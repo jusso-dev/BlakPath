@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { SettingsField } from './schemas';
 import {
+  DECEASED_NAME_WARNING_TERM_KEY,
   brandingSchema,
   consentWordingSchema,
   escalationContactsSchema,
@@ -83,11 +84,20 @@ function summarise(field: SettingsField, value: unknown): Record<string, Summary
       const terms = terminologySchema.parse(value);
       const keys = Object.keys(terms).sort();
       const labels: Record<string, SummaryValue> = {};
+      let deceasedNameWarningLength: number | undefined;
       for (const key of keys) {
+        if (key === DECEASED_NAME_WARNING_TERM_KEY) {
+          deceasedNameWarningLength = (terms[key] ?? '').length;
+          continue;
+        }
         const label = safeText(terms[key] ?? '');
         if (label) labels[key] = label;
       }
-      return { keyCount: keys.length, labels };
+      return {
+        keyCount: keys.length,
+        labels,
+        ...(deceasedNameWarningLength !== undefined ? { deceasedNameWarningLength } : {}),
+      };
     }
     case 'branding': {
       const branding = brandingSchema.parse(value);

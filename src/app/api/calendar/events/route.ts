@@ -2,6 +2,7 @@ import type { NextRequest } from 'next/server';
 import { NextResponse } from 'next/server';
 import { withRequestTenant } from '@/lib/http/tenant-route';
 import {
+  calendarRangeQuerySchema,
   createCalendarEvent,
   listCalendarEvents,
   type CreateCalendarEventInput,
@@ -18,10 +19,14 @@ export const GET = tenantHandler(async function GET(
   const url = new URL(request.url);
   const fromRaw = url.searchParams.get('from');
   const toRaw = url.searchParams.get('to');
+  const range = calendarRangeQuerySchema.parse({
+    ...(fromRaw !== null && fromRaw !== '' ? { from: fromRaw } : {}),
+    ...(toRaw !== null && toRaw !== '' ? { to: toRaw } : {}),
+  });
   const rows = await withRequestTenant(() =>
     listCalendarEvents({
-      ...(fromRaw ? { from: new Date(fromRaw) } : {}),
-      ...(toRaw ? { to: new Date(toRaw) } : {}),
+      ...(range.from ? { from: range.from } : {}),
+      ...(range.to ? { to: range.to } : {}),
     }),
   );
   return NextResponse.json({ events: rows });

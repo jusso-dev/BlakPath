@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, type FormEvent } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Field } from '@/components/ui/field';
@@ -19,20 +19,29 @@ export function StartApplicationForm({
   organisationName: string;
 }) {
   const [name, setName] = useState('');
+  const [nameError, setNameError] = useState<string | null>(null);
   const [acknowledged, setAcknowledged] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
+  const nameRef = useRef<HTMLInputElement>(null);
 
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!acknowledged) return;
+    const trimmedName = name.trim();
+    if (!trimmedName) {
+      setNameError('Enter your name to start the application.');
+      nameRef.current?.focus();
+      return;
+    }
+    setNameError(null);
     setPending(true);
     setError(null);
     try {
       const response = await fetch('/api/organisations/applications', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ slug, applicantName: name }),
+        body: JSON.stringify({ slug, applicantName: trimmedName }),
       });
       if (!response.ok) {
         setError(
@@ -73,13 +82,22 @@ export function StartApplicationForm({
           {error}
         </Alert>
       ) : null}
-      <Field id="applicant-name" label="Your name" required>
+      <Field
+        id="applicant-name"
+        label="Your name"
+        required
+        error={nameError ?? undefined}
+      >
         {(props) => (
           <Input
             {...props}
+            ref={nameRef}
             autoComplete="name"
             value={name}
-            onChange={(event) => setName(event.target.value)}
+            onChange={(event) => {
+              setName(event.target.value);
+              if (nameError) setNameError(null);
+            }}
             disabled={pending}
             required
           />

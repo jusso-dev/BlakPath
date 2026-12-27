@@ -29,10 +29,51 @@ const terminologyKey = z
   .trim()
   .regex(/^[a-z][a-z0-9_]{0,63}$/);
 
+export const DECEASED_NAME_WARNING_TERM_KEY = 'deceased_name_warning';
+export const LEGACY_DECEASED_NAME_WARNING_TERM_KEY = 'deceasedNameWarning';
+
+/**
+ * Normalise legacy stored terminology objects that used camelCase
+ * `deceasedNameWarning` into canonical `deceased_name_warning` so existing
+ * warnings load in settings and pass `terminologySchema`.
+ */
+export function normalizeStoredTerminology(value: unknown): unknown {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+  const record = value as Record<string, unknown>;
+  if (!(LEGACY_DECEASED_NAME_WARNING_TERM_KEY in record)) return value;
+  const normalized: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(record)) {
+    if (key === LEGACY_DECEASED_NAME_WARNING_TERM_KEY) {
+      if (
+        !(DECEASED_NAME_WARNING_TERM_KEY in record) &&
+        typeof entry === 'string' &&
+        entry.trim().length > 0
+      ) {
+        normalized[DECEASED_NAME_WARNING_TERM_KEY] = entry;
+      }
+      continue;
+    }
+    normalized[key] = entry;
+  }
+  return normalized;
+}
+
 export const terminologySchema = z
-  .record(terminologyKey, z.string().trim().min(1).max(200))
+  .record(terminologyKey, z.string().trim().min(1).max(500))
   .refine((value) => Object.keys(value).length <= 40, {
     message: 'At most 40 terms.',
+  })
+  .superRefine((value, ctx) => {
+    for (const [key, text] of Object.entries(value)) {
+      const limit = key === DECEASED_NAME_WARNING_TERM_KEY ? 500 : 200;
+      if (text.length > limit) {
+        ctx.addIssue({
+          code: 'custom',
+          path: [key],
+          message: `Term "${key}" must be at most ${limit} characters.`,
+        });
+      }
+    }
   });
 export type Terminology = z.infer<typeof terminologySchema>;
 

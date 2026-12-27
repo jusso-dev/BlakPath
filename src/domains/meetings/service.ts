@@ -1,4 +1,5 @@
 import { and, asc, desc, eq, inArray, isNull, ne } from 'drizzle-orm';
+import { z } from 'zod';
 import {
   applications,
   conflictDeclarations,
@@ -39,12 +40,14 @@ import { uuidv7 } from 'uuidv7';
 import {
   addAgendaItemSchema,
   attestQuorumSchema,
+  bulkAddAgendaItemsSchema,
   createMeetingSchema,
   declareConflictSchema,
   recordAttendanceSchema,
   recordMinutesSchema,
   type AddAgendaItemInput,
   type AttestQuorumInput,
+  type BulkAddAgendaItemsInput,
   type CreateMeetingInput,
   type DeclareConflictInput,
   type RecordAttendanceInput,
@@ -82,6 +85,21 @@ export interface PackAgendaEntry extends AgendaEntry {
   documents: PackDocument[];
 }
 
+export interface BulkAgendaResult {
+  readonly succeeded: readonly string[];
+  readonly skipped: ReadonlyArray<{
+    readonly id: string;
+    readonly reason: 'already_on_agenda' | 'unavailable';
+  }>;
+  readonly schedulingPending: readonly string[];
+}
+
+const uuidSchema = z.uuid();
+
+function isUuid(value: string): boolean {
+  return uuidSchema.safeParse(value).success;
+}
+
 /** Capabilities that permit reading meetings/agendas. */
 const MEETING_READ = [
   'meeting:pack-access',
@@ -106,6 +124,7 @@ async function openMeeting(organisationId: string, row: MeetingRow): Promise<Mee
 }
 
 async function loadMeeting(id: string): Promise<MeetingRow | null> {
+  if (!isUuid(id)) return null;
   const scope = currentScope();
   const rows = await scope.db
     .select()
@@ -131,7 +150,13 @@ async function loadAgendaEntries(meetingId: string): Promise<AgendaEntry[]> {
       applicationStatus: applications.status,
     })
     .from(meetingAgendaItems)
-    .innerJoin(applications, eq(applications.id, meetingAgendaItems.applicationId))
+    .innerJoin(
+      applications,
+      and(
+        eq(applications.id, meetingAgendaItems.applicationId),
+        eq(applications.organisationId, scope.organisationId),
+      ),
+    )
     .where(
       scope.where(
         meetingAgendaItems.organisationId,
@@ -255,6 +280,21 @@ export async function addAgendaItem(
   if (!meeting) throw new AuthorizationError('POLICY_DENIED');
 
   const scope = currentScope();
+  const ownedApp = await scope.db
+    .select({ id: applications.id, organisationId: applications.organisationId })
+    .from(applications)
+    .where(
+      scope.where(
+        applications.organisationId,
+        eq(applications.id, input.applicationId),
+        isNull(applications.deletedAt),
+      ),
+    )
+    .limit(1);
+  if (!scope.assertOwned(ownedApp[0])) {
+    throw new AuthorizationError('POLICY_DENIED');
+  }
+
   const existing = await scope.db
     .select({ id: meetingAgendaItems.id })
     .from(meetingAgendaItems)
@@ -337,18 +377,196 @@ export async function addAgendaItem(
   return row;
 }
 
+/**
+ * Bulk-add up to 50 live tenant applications to a committee meeting agenda.
+ * Administrative scheduling helper only — never decides or evaluates cases.
+ */
+export async function bulkAddAgendaItems(
+  meetingId: string,
+  rawInput: BulkAddAgendaItemsInput,
+): Promise<BulkAgendaResult> {
+  const ctx = requireTenantContext();
+  requirePermission(subjectFromContext(ctx), 'meeting:agenda-manage');
+
+  const input = bulkAddAgendaItemsSchema.parse(rawInput);
+  const meeting = await loadMeeting(meetingId);
+  if (!meeting || meeting.status === 'cancelled') {
+    throw new AuthorizationError('POLICY_DENIED');
+  }
+
+  const uniqueIds = [...new Set(input.applicationIds)];
+  const scope = currentScope();
+  const ownedApps = await scope.db
+    .select({
+      id: applications.id,
+      organisationId: applications.organisationId,
+      status: applications.status,
+    })
+    .from(applications)
+    .where(
+      scope.where(
+        applications.organisationId,
+        inArray(applications.id, uniqueIds),
+        isNull(applications.deletedAt),
+      ),
+    );
+  const foundSet = new Set<string>();
+  const statusById = new Map<string, string>();
+  for (const app of ownedApps) {
+    const owned = scope.assertOwned(app);
+    if (owned) {
+      foundSet.add(owned.id);
+      statusById.set(owned.id, owned.status);
+    }
+  }
+
+  const foundIds = uniqueIds.filter((id) => foundSet.has(id));
+  const skipped: Array<{ id: string; reason: 'already_on_agenda' | 'unavailable' }> =
+    uniqueIds
+      .filter((id) => !foundSet.has(id))
+      .map((id) => ({ id, reason: 'unavailable' }));
+
+  if (foundIds.length === 0) {
+    return { succeeded: [], skipped, schedulingPending: [] };
+  }
+
+  const existingRows = await scope.db
+    .select({ applicationId: meetingAgendaItems.applicationId })
+    .from(meetingAgendaItems)
+    .where(
+      scope.where(
+        meetingAgendaItems.organisationId,
+        eq(meetingAgendaItems.meetingId, meetingId),
+        inArray(meetingAgendaItems.applicationId, foundIds),
+      ),
+    );
+
+  const existingSet = new Set(existingRows.map((row) => row.applicationId));
+  const toAdd: string[] = [];
+  for (const id of foundIds) {
+    if (existingSet.has(id)) {
+      skipped.push({ id, reason: 'already_on_agenda' });
+    } else {
+      toAdd.push(id);
+    }
+  }
+
+  const succeeded: string[] = [];
+  if (toAdd.length > 0) {
+    const insertedRows = await scope.db.transaction(async (tx) => {
+      const lastRows = await tx
+        .select({ position: meetingAgendaItems.position })
+        .from(meetingAgendaItems)
+        .where(
+          scope.where(
+            meetingAgendaItems.organisationId,
+            eq(meetingAgendaItems.meetingId, meetingId),
+          ),
+        )
+        .orderBy(desc(meetingAgendaItems.position))
+        .limit(1);
+      const startPosition = lastRows[0] ? lastRows[0].position + 1 : 0;
+      const inserted = await tx
+        .insert(meetingAgendaItems)
+        .values(
+          toAdd.map((applicationId, index) =>
+            scope.insertValues({
+              meetingId,
+              applicationId,
+              position: startPosition + index,
+              notes: input.notes ?? null,
+            }),
+          ),
+        )
+        .onConflictDoNothing({
+          target: [meetingAgendaItems.meetingId, meetingAgendaItems.applicationId],
+        })
+        .returning();
+
+      for (const insertedRow of inserted) {
+        await recordAudit(
+          {
+            action: 'meeting.agenda_changed',
+            resourceType: 'agenda_item',
+            resourceId: insertedRow.id,
+            result: 'success',
+            after: {
+              data: { meetingId, applicationId: insertedRow.applicationId },
+              allow: ['meetingId', 'applicationId'],
+            },
+          },
+          tx,
+        );
+      }
+      return inserted;
+    });
+
+    const insertedSet = new Set(insertedRows.map((row) => row.applicationId));
+    for (const id of toAdd) {
+      if (insertedSet.has(id)) {
+        succeeded.push(id);
+      } else {
+        skipped.push({ id, reason: 'already_on_agenda' });
+      }
+    }
+  }
+
+  // Advance newly added items — plus any already-on-agenda items still waiting
+  // in `ready_for_committee` (e.g. a retry after a transient DB error) — into
+  // committee review. Never abort remaining items or hide committed additions
+  // if one transition fails unexpectedly.
+  const toSchedule = [
+    ...succeeded,
+    ...skipped
+      .filter(
+        (item) =>
+          item.reason === 'already_on_agenda' &&
+          statusById.get(item.id) === 'ready_for_committee',
+      )
+      .map((item) => item.id),
+  ];
+  const schedulingPending: string[] = [];
+
+  for (const applicationId of toSchedule) {
+    try {
+      await transitionApplication(applicationId, 'schedule_committee');
+    } catch (error) {
+      if (
+        error instanceof ApplicationWorkflowError ||
+        error instanceof ConcurrencyConflictError
+      ) {
+        logger.debug(
+          { applicationId, meetingId },
+          'bulk agenda add: application not in a schedulable state — leaving status unchanged',
+        );
+      } else {
+        schedulingPending.push(applicationId);
+        logger.warn(
+          { applicationId, meetingId, err: error },
+          'bulk agenda add: scheduling transition failed after agenda item committed',
+        );
+      }
+    }
+  }
+
+  return { succeeded, skipped, schedulingPending };
+}
+
 /** Remove an application from a meeting's agenda. */
 export async function removeAgendaItem(itemId: string): Promise<void> {
   const ctx = requireTenantContext();
   requirePermission(subjectFromContext(ctx), 'meeting:agenda-manage');
+  if (!isUuid(itemId)) throw new AuthorizationError('POLICY_DENIED');
 
   const scope = currentScope();
   await scope.db.transaction(async (tx) => {
-    await tx
+    const deleted = await tx
       .delete(meetingAgendaItems)
       .where(
         scope.where(meetingAgendaItems.organisationId, eq(meetingAgendaItems.id, itemId)),
-      );
+      )
+      .returning({ id: meetingAgendaItems.id });
+    if (deleted.length === 0) throw new AuthorizationError('POLICY_DENIED');
 
     await recordAudit(
       {
@@ -447,6 +665,24 @@ export async function declareConflict(
 
   const input = declareConflictSchema.parse(rawInput);
   const scope = currentScope();
+  const [ownedApp] = await scope.db
+    .select({ id: applications.id, organisationId: applications.organisationId })
+    .from(applications)
+    .where(
+      scope.where(
+        applications.organisationId,
+        eq(applications.id, input.applicationId),
+        isNull(applications.deletedAt),
+      ),
+    )
+    .limit(1);
+  if (!scope.assertOwned(ownedApp)) {
+    throw new AuthorizationError('POLICY_DENIED');
+  }
+  if (input.meetingId) {
+    const meeting = await loadMeeting(input.meetingId);
+    if (!meeting) throw new AuthorizationError('POLICY_DENIED');
+  }
   const id = uuidv7();
   const reason = await sealConflictReason(scope.organisationId, id, input.reason ?? null);
   const declared = await scope.db.transaction(async (tx) => {
@@ -486,6 +722,7 @@ export async function declareConflict(
 export async function clearConflict(conflictId: string): Promise<ConflictRow> {
   const ctx = requireTenantContext();
   requirePermission(subjectFromContext(ctx), 'meeting:agenda-manage');
+  if (!isUuid(conflictId)) throw new AuthorizationError('POLICY_DENIED');
 
   const scope = currentScope();
   const cleared = await scope.db.transaction(async (tx) => {

@@ -158,9 +158,10 @@ export const conflictDeclarations = pgTable(
     meetingId: refId('meeting_id').references(() => meetings.id, {
       onDelete: 'set null',
     }),
+    /** Restricted: deleting an account must never erase a conflict declaration. */
     declaredByUserId: refId('declared_by_user_id')
       .notNull()
-      .references(() => users.id, { onDelete: 'cascade' }),
+      .references(() => users.id, { onDelete: 'restrict' }),
     status: conflictStatus('status').notNull().default('declared'),
     reason: text('reason'),
     clearedByUserId: refId('cleared_by_user_id').references(() => users.id, {

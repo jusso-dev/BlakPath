@@ -334,9 +334,9 @@ integration('inventoried columns are tenant ciphertext', () => {
     expect(
       defs.some((def) => def.includes('applications_org_reference_bidx_unique')),
     ).toBe(true);
-    expect(
-      defs.some((def) => def.includes('reference') && !def.includes('reference_bidx')),
-    ).toBe(false);
+    // The plaintext `reference` column must never be indexed. Match the whole column
+    // name so the separate `external_reference` import key does not count.
+    expect(defs.filter((def) => /\breference\b/.test(def))).toEqual([]);
 
     const audits = await runtime.sqlClient<{ after_meta: string | null }[]>`
       select after_meta::text as after_meta

@@ -118,13 +118,20 @@ function AddRowButton({
   );
 }
 
+const DECEASED_WARNING_KEY = 'deceased_name_warning';
+
 function TerminologySection({
   initial,
 }: {
   initial: OrganisationSettingsView['terminology'];
 }) {
+  const [deceasedWarning, setDeceasedWarning] = useState(
+    () => initial?.[DECEASED_WARNING_KEY] ?? '',
+  );
   const [rows, setRows] = useState(() => {
-    const entries = Object.entries(initial ?? {});
+    const entries = Object.entries(initial ?? {}).filter(
+      ([key]) => key !== DECEASED_WARNING_KEY,
+    );
     if (entries.length === 0) return [{ id: newId(), key: '', label: '' }];
     return entries.map(([key, label]) => ({ id: newId(), key, label }));
   });
@@ -133,12 +140,23 @@ function TerminologySection({
 
   async function onSave() {
     const record: Record<string, string> = {};
+    const warningText = deceasedWarning.trim();
+    if (warningText) {
+      record[DECEASED_WARNING_KEY] = warningText;
+    }
     for (const row of rows) {
       const key = row.key.trim();
       const label = row.label.trim();
       if (!key && !label) continue;
       if (!key || !label) {
         setNotice({ tone: 'err', text: 'Each term needs a key and a label.' });
+        return;
+      }
+      if (key === DECEASED_WARNING_KEY) {
+        setNotice({
+          tone: 'err',
+          text: 'Use the deceased-name warning field above for cultural-safety copy.',
+        });
         return;
       }
       if (record[key]) {
@@ -160,9 +178,26 @@ function TerminologySection({
   return (
     <Section
       id="terminology-heading"
-      title="Terminology"
-      description="Labels this organisation prefers. Keys are short identifiers such as applicant or council."
+      title="Terminology and cultural safety"
+      description="Labels and cultural-safety guidance this organisation prefers. Keys are short identifiers such as applicant or council."
     >
+      <div className="grid gap-2">
+        <Label htmlFor="cultural-safety-deceased-warning">
+          Deceased-name warning (optional)
+        </Label>
+        <Textarea
+          id="cultural-safety-deceased-warning"
+          value={deceasedWarning}
+          onChange={(event) => setDeceasedWarning(event.target.value)}
+          maxLength={500}
+          rows={3}
+          placeholder="Shown before revealing the name of a deceased relative on family links. Leave blank for the default warning."
+        />
+        <p className="text-muted-foreground text-xs">
+          Up to 500 characters. Stored as organisation guidance and never copied into the
+          audit trail.
+        </p>
+      </div>
       {rows.map((row, index) => (
         <div key={row.id} className="grid gap-3 sm:grid-cols-2">
           <div className="grid gap-2">
