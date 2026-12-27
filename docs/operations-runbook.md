@@ -46,14 +46,24 @@ incident ticket.
 
 ### Case letters sent by email
 
-- Sending saves the letter and its email together, then queues the email. If
-  Redis is unavailable the letter still shows as sent and its email waits in
-  `correspondence_messages` with `awaiting_queue` set.
+- Sending saves the letter and its email together, with `awaiting_delivery` set in
+  `correspondence_messages`. Only a completed delivery clears it. If Redis or the
+  email provider is unavailable the letter still shows as sent, and its email waits.
 - The per-tenant `sweep` job on the `reminder` queue (every
   `REMINDER_SWEEP_INTERVAL_MS`, default 15 min) queues any left waiting for more
-  than 5 minutes and logs `queued letters left waiting`.
-- It holds letters on a case whose communications are paused, and never sends one
-  whose link has expired. Staff need to draft a new letter in that case.
+  than 5 minutes and logs `queued letters left waiting`. A letter that failed all
+  its attempts is tried again hourly until its link expires.
+- Pause and link expiry are checked when the email is delivered. A letter on a
+  paused case waits until the case resumes. One whose link has expired is never
+  sent, so staff need to draft a new letter.
+- An older worker drops these jobs without sending them. During a rollout the
+  sweep queues them again. Before rolling back past this release, wait until the
+  query below returns 0, and check it again afterwards: the older release does not
+  deliver letters that are still waiting.
+
+```sql
+SELECT count(*) FROM correspondence_messages WHERE awaiting_delivery;
+```
 
 ## `audit_integrity_failure`
 

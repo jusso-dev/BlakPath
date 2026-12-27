@@ -1,8 +1,4 @@
-import { and, eq } from 'drizzle-orm';
-import { correspondenceMessages } from '@/db/schema';
-import { scopeFor } from '@/db/tenant-db';
 import { insertSealedCorrespondence } from '@/lib/encryption/tenant-fields';
-import { logger } from '@/lib/observability/logger';
 import { addJob, QueueName } from '@/lib/queues';
 
 /**
@@ -92,64 +88,4 @@ export async function queueTenantEmail(input: QueueTenantEmailInput): Promise<st
     input.jobId ? { jobId: input.jobId } : {},
   );
   return messageId;
-}
-
-/** The queue client waits indefinitely while Redis is down, so stop waiting here. */
-const QUEUE_WAIT_MS = 5_000;
-
-async function withinDeadline<T>(work: Promise<T>): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(
-      () => reject(new Error('The email queue did not answer in time')),
-      QUEUE_WAIT_MS,
-    );
-  });
-  try {
-    return await Promise.race([work, deadline]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-/** The message is the queue's responsibility now, so the sweep leaves it alone. */
-export async function markMessageQueued(
-  organisationId: string,
-  messageId: string,
-): Promise<void> {
-  await scopeFor(organisationId)
-    .db.update(correspondenceMessages)
-    .set({ awaitingQueue: false })
-    .where(
-      and(
-        eq(correspondenceMessages.organisationId, organisationId),
-        eq(correspondenceMessages.id, messageId),
-        eq(correspondenceMessages.awaitingQueue, true),
-      ),
-    );
-}
-
-/**
- * Queue a message that was saved with `awaitingQueue`. Never throws: the message
- * is already stored, so a failure leaves it for the sweep. The message id is the
- * job id, so a late or repeated attempt does not send a second copy.
- */
-export async function queueSavedMessage(input: {
-  organisationId: string;
-  correlationId: string;
-  messageId: string;
-}): Promise<boolean> {
-  try {
-    await withinDeadline(
-      addJob(QueueName.Email, 'send', { ...input }, { jobId: input.messageId }),
-    );
-    await markMessageQueued(input.organisationId, input.messageId);
-    return true;
-  } catch (err) {
-    logger.warn(
-      { err, organisationId: input.organisationId, messageId: input.messageId },
-      'email not queued; left for the sweep',
-    );
-    return false;
-  }
 }

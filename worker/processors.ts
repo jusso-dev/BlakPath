@@ -7,6 +7,7 @@ import { sweepEvidenceScans } from '@/domains/evidence/sweep';
 import { processWebhookDelivery, sweepStaleWebhookDeliveries } from '@/domains/webhooks';
 import { processExport, processExportMaintenance } from '@/domains/reporting';
 import { processRetentionSweep } from '@/domains/retention';
+import { deliverLetter, sweepWaitingLetters } from '@/domains/correspondence/delivery';
 import { env } from '@/lib/env';
 import { scopeFor } from '@/db/tenant-db';
 import { calendarEvents, memberships, notifications, users } from '@/db/schema';
@@ -15,7 +16,6 @@ import {
   invitationKindFromJobName,
 } from '@/lib/email/invitation-delivery';
 import { sendEmail } from '@/lib/email/mailer';
-import { markMessageQueued } from '@/lib/email/queue';
 import { openCorrespondence } from '@/lib/encryption/tenant-fields';
 import {
   enqueueEncryptionBackfillCursor,
@@ -103,6 +103,11 @@ const emailProcessor: ProcessorFn = async (job, logger) => {
     return;
   }
   const { organisationId } = job.data;
+  const letterMessageId = (job.data as { letterMessageId?: unknown }).letterMessageId;
+  if (typeof letterMessageId === 'string' && letterMessageId.length > 0) {
+    await deliverLetter({ organisationId, messageId: letterMessageId, logger });
+    return;
+  }
   const messageId = (job.data as { messageId?: unknown }).messageId;
   if (typeof messageId !== 'string' || messageId.length === 0) {
     // Invitation jobs carry an id. Other tenant mail carries a sealed message id.
@@ -115,7 +120,6 @@ const emailProcessor: ProcessorFn = async (job, logger) => {
     logger.error({ jobId: job.id, organisationId }, 'email message not found — dropping');
     return;
   }
-  await markMessageQueued(organisationId, messageId);
   await sendEmail({
     to: message.to,
     subject: message.subject,
@@ -333,21 +337,31 @@ const encryptionBackfillProcessor: ProcessorFn = async (job, logger) => {
 };
 
 /**
- * Reminder processor. Dispatches due calendar reminders, then overdue evidence
- * requests, for the tenant, then queues any sent letter whose email never
- * reached the queue. The first two record in-app notices and queue an email
+ * Reminder processor. Dispatches due calendar reminders and overdue evidence
+ * requests for the tenant. Both paths record in-app notices and queue an email
  * copy only when the member has asked for one. Each source is idempotent: a
  * calendar reminder is marked sent, and an evidence request is claimed once.
+ * It also queues case letters whose email is still waiting. One failing does not
+ * stop the others, and the job still fails so BullMQ retries it.
  */
 const reminderProcessor: ProcessorFn = async (job) => {
   const { organisationId, correlationId } = job.data;
   const { processReminderSweep } = await import('@/domains/calendar/service');
-  await processReminderSweep({ organisationId, correlationId });
   const { processOverdueEvidenceSweep } =
     await import('@/domains/notifications/dispatch');
-  await processOverdueEvidenceSweep({ organisationId, correlationId });
-  const { sweepWaitingLetters } = await import('@/domains/correspondence/sweep');
-  await sweepWaitingLetters({ organisationId, correlationId });
+  const errors: unknown[] = [];
+  for (const sweep of [
+    processReminderSweep,
+    processOverdueEvidenceSweep,
+    sweepWaitingLetters,
+  ]) {
+    try {
+      await sweep({ organisationId, correlationId });
+    } catch (err) {
+      errors.push(err);
+    }
+  }
+  if (errors.length > 0) throw errors[0];
 };
 
 /**

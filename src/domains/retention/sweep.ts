@@ -666,7 +666,7 @@ async function anonymiseCorrespondence(
             row.messageId,
             ANONYMISED_PLACEHOLDER,
           )),
-          awaitingQueue: false,
+          awaitingDelivery: false,
         })
         .where(
           and(

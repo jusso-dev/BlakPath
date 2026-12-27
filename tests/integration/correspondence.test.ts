@@ -12,13 +12,50 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 const integration =
   process.env.RUN_INTEGRATION === 'true' ? describe.sequential : describe.skip;
 
-const queue = vi.hoisted(() => ({
-  addJob: vi.fn(async (..._args: unknown[]): Promise<string | undefined> => 'job'),
-}));
+interface FakeJob {
+  data: Record<string, string>;
+  state: 'waiting' | 'completed' | 'failed';
+  finishedOn?: number;
+}
+
+/** Like BullMQ: a finished job keeps its id, and adding that id again does nothing. */
+const queue = vi.hoisted(() => {
+  const jobs = new Map<string, FakeJob>();
+  return {
+    jobs,
+    addJob: vi.fn(
+      async (
+        _queue: string,
+        _name: string,
+        data: Record<string, string>,
+        options: { jobId: string },
+      ): Promise<string> => {
+        if (!jobs.has(options.jobId)) jobs.set(options.jobId, { data, state: 'waiting' });
+        return options.jobId;
+      },
+    ),
+    getJob: async (id: string) => {
+      const job = jobs.get(id);
+      return (
+        job && {
+          finishedOn: job.finishedOn,
+          getState: async () => job.state,
+          remove: async () => void jobs.delete(id),
+        }
+      );
+    },
+  };
+});
 vi.mock('@/lib/queues', async (importOriginal) => ({
   ...(await importOriginal<object>()),
   addJob: queue.addJob,
+  getQueue: () => ({ getJob: queue.getJob }),
 }));
+
+const mailer = vi.hoisted(() => ({
+  sendEmail: vi.fn(async (_email: { to: string; text: string }) => undefined),
+}));
+vi.mock('@/lib/email/mailer', () => mailer);
 
 async function loadRuntime() {
   const [client, schema, tenancy, applications, evidence, correspondence, fields] =
@@ -31,7 +68,9 @@ async function loadRuntime() {
       import('@/domains/correspondence'),
       import('@/lib/encryption/tenant-fields'),
     ]);
-  const sweep = await import('@/domains/correspondence/sweep');
+  const delivery = await import('@/domains/correspondence/delivery');
+  const worker = await import('@worker/processors');
+  const { logger } = await import('@/lib/observability/logger');
   return {
     ...client,
     schema,
@@ -40,7 +79,9 @@ async function loadRuntime() {
     evidence,
     correspondence,
     fields,
-    sweep,
+    delivery,
+    worker,
+    logger,
   };
 }
 
@@ -231,13 +272,13 @@ integration('correspondence', () => {
     ).toBeNull();
   });
 
-  describe('when the email queue is unavailable', () => {
-    const later = () => new Date(Date.now() + 10 * 60 * 1000);
-    const sweep = (now = later()) =>
-      runtime.sweep.sweepWaitingLetters({
+  describe('emailing a letter', () => {
+    const MINUTE = 60_000;
+    const sweep = (minutesFromNow = 10) =>
+      runtime.delivery.sweepWaitingLetters({
         organisationId,
         correlationId: randomUUID(),
-        now,
+        now: new Date(Date.now() + minutesFromNow * MINUTE),
       });
 
     async function sendLetter() {
@@ -248,83 +289,151 @@ integration('correspondence', () => {
           recipientEmail: 'jane.letterhead@example.test',
         }),
       );
-      return asStaff(() => runtime.correspondence.sendCorrespondence(item.id));
-    }
-
-    async function waiting(messageId: string | null) {
-      const [row] = await runtime.db
-        .select({ awaitingQueue: runtime.schema.correspondenceMessages.awaitingQueue })
-        .from(runtime.schema.correspondenceMessages)
-        .where(eq(runtime.schema.correspondenceMessages.id, messageId ?? ''));
-      return row?.awaitingQueue;
-    }
-
-    beforeEach(() => {
-      queue.addJob.mockReset();
-      queue.addJob.mockResolvedValue('job');
-    });
-
-    it('queues a letter once and leaves nothing for the sweep', async () => {
-      const sent = await sendLetter();
-      expect(await waiting(sent.messageId)).toBe(false);
-      await sweep();
-      expect(queue.addJob).toHaveBeenCalledTimes(1);
-      expect(queue.addJob).toHaveBeenCalledWith(
-        'email',
-        'send',
-        expect.objectContaining({ organisationId, messageId: sent.messageId }),
-        { jobId: sent.messageId },
+      const sent = await asStaff(() =>
+        runtime.correspondence.sendCorrespondence(item.id),
       );
-    });
-
-    it('keeps the letter and queues it when the queue returns', async () => {
-      queue.addJob.mockRejectedValueOnce(new Error('queue down'));
-      const sent = await sendLetter();
       expect(sent.status).toBe('sent');
-      expect(await waiting(sent.messageId)).toBe(true);
+      return { ...sent, messageId: sent.messageId ?? '' };
+    }
 
-      // Too recent: the request may still be queueing it.
-      expect(await sweep(new Date())).toEqual({ queued: 0 });
-      expect(await sweep()).toEqual({ queued: 1 });
-      expect(queue.addJob).toHaveBeenLastCalledWith(
-        'email',
-        'send',
-        expect.objectContaining({ messageId: sent.messageId }),
-        { jobId: sent.messageId },
+    /** One worker pass over a queued job, using the real email processor. */
+    async function work(id: string) {
+      const job = queue.jobs.get(id);
+      if (job?.state !== 'waiting') throw new Error('Expected a waiting job.');
+      try {
+        await runtime.worker.PROCESSORS.email(
+          { id, name: 'letter', queueName: 'email', data: job.data } as never,
+          runtime.logger,
+        );
+        job.state = 'completed';
+      } catch {
+        job.state = 'failed';
+      }
+      job.finishedOn = Date.now();
+    }
+
+    async function awaiting(messageId: string) {
+      const { correspondenceMessages } = runtime.schema;
+      const [row] = await runtime.db
+        .select({ awaitingDelivery: correspondenceMessages.awaitingDelivery })
+        .from(correspondenceMessages)
+        .where(eq(correspondenceMessages.id, messageId));
+      return row?.awaitingDelivery;
+    }
+
+    const pause = (at: Date | null) =>
+      runtime.db
+        .update(runtime.schema.applications)
+        .set({ communicationsPausedAt: at })
+        .where(eq(runtime.schema.applications.id, applicationId));
+
+    beforeEach(async () => {
+      queue.jobs.clear();
+      queue.addJob.mockClear();
+      mailer.sendEmail.mockReset();
+      mailer.sendEmail.mockResolvedValue(undefined);
+      // Letters from earlier cases must not be swept into this one.
+      await runtime.db
+        .update(runtime.schema.correspondenceMessages)
+        .set({ awaitingDelivery: false })
+        .where(eq(runtime.schema.correspondenceMessages.organisationId, organisationId));
+    });
+
+    it('emails a letter once, however often its job runs', async () => {
+      const { messageId } = await sendLetter();
+      expect(await awaiting(messageId)).toBe(true);
+      await work(messageId);
+      expect(mailer.sendEmail).toHaveBeenCalledWith(
+        expect.objectContaining({ to: 'jane.letterhead@example.test' }),
       );
+      expect(await awaiting(messageId)).toBe(false);
       expect(await sweep()).toEqual({ queued: 0 });
+
+      // A sweep that read the row just before delivery can still queue it.
+      const data = { organisationId, correlationId: randomUUID() };
+      queue.jobs.set(messageId, {
+        data: { ...data, letterMessageId: messageId },
+        state: 'waiting',
+      });
+      await work(messageId);
+      expect(mailer.sendEmail).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps a letter the queue refused, and emails it later', async () => {
+      queue.addJob.mockRejectedValueOnce(new Error('queue down'));
+      const { messageId } = await sendLetter();
+      expect(queue.jobs.size).toBe(0);
+
+      // Too recent: it may still be on its way.
+      expect(await sweep(0)).toEqual({ queued: 0 });
+      expect(await sweep()).toEqual({ queued: 1 });
+      // Its job is still waiting, so it is not queued twice.
+      expect(await sweep()).toEqual({ queued: 0 });
+      await work(messageId);
+      expect(mailer.sendEmail).toHaveBeenCalledTimes(1);
     });
 
     it('does not keep staff waiting on a queue that never answers', async () => {
-      queue.addJob.mockReturnValueOnce(new Promise(() => undefined));
-      const sent = await sendLetter();
-      expect(sent.status).toBe('sent');
-      expect(await waiting(sent.messageId)).toBe(true);
-      expect(await sweep()).toEqual({ queued: 1 });
-    }, 20_000);
+      const { messageId } = await sendLetter();
+      await work(messageId);
 
-    it('holds a waiting letter while the case is paused', async () => {
-      queue.addJob.mockRejectedValueOnce(new Error('queue down'));
-      await sendLetter();
-      const pause = (at: Date | null) =>
-        runtime.db
-          .update(runtime.schema.applications)
-          .set({ communicationsPausedAt: at })
-          .where(eq(runtime.schema.applications.id, applicationId));
+      queue.addJob.mockReturnValueOnce(new Promise(() => undefined));
+      const started = Date.now();
+      const stuck = await sendLetter();
+      const waited = Date.now() - started;
+      expect(waited).toBeGreaterThanOrEqual(runtime.delivery.QUEUE_WAIT_MS - 50);
+      expect(waited).toBeLessThan(runtime.delivery.QUEUE_WAIT_MS * 2);
+      expect(await awaiting(stuck.messageId)).toBe(true);
+    }, 30_000);
+
+    it('tries a failed letter again after an hour', async () => {
+      mailer.sendEmail.mockRejectedValueOnce(new Error('email provider down'));
+      const { messageId } = await sendLetter();
+      await work(messageId);
+      expect(queue.jobs.get(messageId)?.state).toBe('failed');
+      expect(await awaiting(messageId)).toBe(true);
+
+      expect(await sweep(30)).toEqual({ queued: 0 });
+      expect(await sweep(61)).toEqual({ queued: 1 });
+      await work(messageId);
+      expect(mailer.sendEmail).toHaveBeenCalledTimes(2);
+      expect(await awaiting(messageId)).toBe(false);
+    });
+
+    it('queues a letter again when an older worker dropped its job', async () => {
+      const { messageId } = await sendLetter();
+      const job = queue.jobs.get(messageId);
+      expect(job?.data).not.toHaveProperty('messageId');
+      if (job) Object.assign(job, { state: 'completed', finishedOn: Date.now() });
+      expect(await sweep()).toEqual({ queued: 1 });
+      await work(messageId);
+      expect(mailer.sendEmail).toHaveBeenCalledTimes(1);
+    });
+
+    it('holds a queued letter while the case is paused', async () => {
+      const { messageId } = await sendLetter();
       await pause(new Date());
       try {
+        await work(messageId);
         expect(await sweep()).toEqual({ queued: 0 });
+        expect(mailer.sendEmail).not.toHaveBeenCalled();
       } finally {
         await pause(null);
       }
       expect(await sweep()).toEqual({ queued: 1 });
+      await work(messageId);
+      expect(mailer.sendEmail).toHaveBeenCalledTimes(1);
     });
 
-    it('does not send a letter whose link has expired', async () => {
-      queue.addJob.mockRejectedValueOnce(new Error('queue down'));
-      const sent = await sendLetter();
-      const afterExpiry = new Date((sent.portalExpiresAt?.getTime() ?? 0) + 1000);
-      expect(await sweep(afterExpiry)).toEqual({ queued: 0 });
+    it('never emails a letter whose link has expired', async () => {
+      const { id, messageId } = await sendLetter();
+      await runtime.db
+        .update(runtime.schema.correspondenceItems)
+        .set({ portalExpiresAt: new Date(Date.now() - 1000) })
+        .where(eq(runtime.schema.correspondenceItems.id, id));
+      await work(messageId);
+      expect(await sweep()).toEqual({ queued: 0 });
+      expect(mailer.sendEmail).not.toHaveBeenCalled();
     });
   });
 

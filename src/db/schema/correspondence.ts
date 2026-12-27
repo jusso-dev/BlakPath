@@ -41,17 +41,17 @@ export const correspondenceMessages = pgTable(
     textBody: text('text_body').notNull(),
     htmlBody: text('html_body'),
     /**
-     * Saved with the letter it delivers, but not yet handed to the email queue.
-     * Cleared once queued. A sweep queues any that are left behind.
+     * A case letter that has not been emailed yet. Set when it is saved with its
+     * letter and cleared only by a completed delivery. Other mail leaves it false.
      */
-    awaitingQueue: boolean('awaiting_queue').notNull().default(false),
+    awaitingDelivery: boolean('awaiting_delivery').notNull().default(false),
     ...timestamps,
   },
   (table) => [
     index('correspondence_messages_org_idx').on(table.organisationId),
     index('correspondence_messages_awaiting_idx')
       .on(table.organisationId, table.createdAt)
-      .where(sql`${table.awaitingQueue}`),
+      .where(sql`${table.awaitingDelivery}`),
   ],
 );
 

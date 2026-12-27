@@ -20,7 +20,6 @@ import { recordAudit } from '@/domains/audit/service';
 import { getApplication, type ApplicationRow } from '@/domains/applications';
 import { isSuppressed } from '@/domains/email';
 import { env } from '@/lib/env';
-import { queueSavedMessage } from '@/lib/email/queue';
 import {
   openCorrespondenceItemRows,
   openTemplateRows,
@@ -62,6 +61,7 @@ import {
   type MinimisedEmail,
   type SendFacts,
 } from './compose';
+import { queueLetter } from './delivery';
 import { CorrespondenceError } from './errors';
 import { renderLetterPdf } from './letter-pdf';
 import {
@@ -904,7 +904,7 @@ export async function sendCorrespondence(
     if (message) {
       await tx
         .insert(correspondenceMessages)
-        .values(scope.insertValues({ ...message, awaitingQueue: true }));
+        .values(scope.insertValues({ ...message, awaitingDelivery: true }));
       await tx
         .update(correspondenceItems)
         .set({ messageId: message.id })
@@ -944,7 +944,7 @@ export async function sendCorrespondence(
   }
 
   if (message) {
-    await queueSavedMessage({
+    await queueLetter({
       organisationId: scope.organisationId,
       correlationId: ctx.correlationId,
       messageId: message.id,

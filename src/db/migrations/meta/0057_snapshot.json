@@ -1,5 +1,5 @@
 {
-  "id": "7671976c-8f59-4f70-9db8-346937f5a2ec",
+  "id": "93de3997-8ed5-464a-9466-8eadc750b8ed",
   "prevId": "1a35c54f-d5ec-4877-a061-cba95d9509f9",
   "version": "7",
   "dialect": "postgresql",
@@ -8185,8 +8185,8 @@
           "primaryKey": false,
           "notNull": false
         },
-        "awaiting_queue": {
-          "name": "awaiting_queue",
+        "awaiting_delivery": {
+          "name": "awaiting_delivery",
           "type": "boolean",
           "primaryKey": false,
           "notNull": true,
@@ -8240,7 +8240,7 @@
             }
           ],
           "isUnique": false,
-          "where": "\"correspondence_messages\".\"awaiting_queue\"",
+          "where": "\"correspondence_messages\".\"awaiting_delivery\"",
           "concurrently": false,
           "method": "btree",
           "with": {}
