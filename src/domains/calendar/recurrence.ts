@@ -1,3 +1,5 @@
+import { createZoneFormatter, wallPartsInZone, wallTimeToUtc } from '@/lib/calendar/zone';
+
 /**
  * Pure recurrence + conflict helpers. No DB, no network — unit-tested.
  * Supports master RRULE subset used by BlakPath: FREQ=DAILY|WEEKLY with
@@ -74,110 +76,6 @@ export function formatExdates(timestamps: readonly number[]): string {
       return `${d.getUTCFullYear()}${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}T${p(d.getUTCHours())}${p(d.getUTCMinutes())}${p(d.getUTCSeconds())}Z`;
     })
     .join(',');
-}
-
-interface WallClockParts {
-  year: number;
-  month: number;
-  day: number;
-  hour: number;
-  minute: number;
-  second: number;
-}
-
-function createZoneFormatter(
-  timezone: string | null | undefined,
-): Intl.DateTimeFormat | null {
-  if (!timezone) return null;
-  try {
-    return new Intl.DateTimeFormat('en-CA', {
-      timeZone: timezone,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hourCycle: 'h23',
-    });
-  } catch {
-    return null;
-  }
-}
-
-function wallPartsInZone(date: Date, formatter: Intl.DateTimeFormat): WallClockParts {
-  const parts = formatter.formatToParts(date);
-  let year = 0;
-  let month = 1;
-  let day = 1;
-  let hour = 0;
-  let minute = 0;
-  let second = 0;
-  for (const part of parts) {
-    if (part.type === 'year') year = Number(part.value);
-    else if (part.type === 'month') month = Number(part.value);
-    else if (part.type === 'day') day = Number(part.value);
-    else if (part.type === 'hour') hour = Number(part.value) % 24;
-    else if (part.type === 'minute') minute = Number(part.value);
-    else if (part.type === 'second') second = Number(part.value);
-  }
-  return { year, month, day, hour, minute, second };
-}
-
-function zoneOffsetMs(utcMs: number, formatter: Intl.DateTimeFormat): number {
-  const p = wallPartsInZone(new Date(utcMs), formatter);
-  const asUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
-  // Align to whole seconds so sub-second milliseconds cancel out cleanly.
-  const wholeSecondUtc = Math.floor(utcMs / 1000) * 1000;
-  return asUtc - wholeSecondUtc;
-}
-
-function matchesWall(
-  utcMs: number,
-  target: WallClockParts,
-  formatter: Intl.DateTimeFormat,
-): boolean {
-  const actual = wallPartsInZone(new Date(utcMs), formatter);
-  return (
-    actual.year === target.year &&
-    actual.month === target.month &&
-    actual.day === target.day &&
-    actual.hour === target.hour &&
-    actual.minute === target.minute &&
-    actual.second === target.second
-  );
-}
-
-function wallTimeToUtc(
-  target: WallClockParts,
-  ms: number,
-  formatter: Intl.DateTimeFormat,
-): Date {
-  const targetWallMs = Date.UTC(
-    target.year,
-    target.month - 1,
-    target.day,
-    target.hour,
-    target.minute,
-    target.second,
-    ms,
-  );
-  const offEarly = zoneOffsetMs(targetWallMs - 86_400_000, formatter);
-  const offLate = zoneOffsetMs(targetWallMs + 86_400_000, formatter);
-  const candEarly = targetWallMs - offEarly;
-  const candLate = targetWallMs - offLate;
-  const earlyMatches = matchesWall(candEarly, target, formatter);
-  const lateMatches = matchesWall(candLate, target, formatter);
-
-  if (earlyMatches && lateMatches) {
-    // Fall-back fold: local wall time occurs twice; choose the earlier instant (RFC 5545).
-    return new Date(Math.min(candEarly, candLate));
-  }
-  if (earlyMatches) return new Date(candEarly);
-  if (lateMatches) return new Date(candLate);
-  // Spring-forward gap: nonexistent local time; apply pre-transition offset
-  // (RFC 5545 §3.3.5 / Erratum 4271).
-  return new Date(candEarly);
 }
 
 /**

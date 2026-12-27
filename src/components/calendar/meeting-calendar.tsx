@@ -203,6 +203,29 @@ function EventLabel({
   return text;
 }
 
+/** What an import did, including anything the person needs to check or add. */
+function importSummary(result: {
+  created?: number;
+  cancelled?: number;
+  unreadable?: number;
+  repeating?: number;
+}): string {
+  const meetings = (count: number) => `${count} meeting${count === 1 ? '' : 's'}`;
+  const parts = [`Imported ${meetings(result.created ?? 0)}.`];
+  if (result.repeating) {
+    parts.push(
+      `${meetings(result.repeating)} repeat${result.repeating === 1 ? 's' : ''}: only the first date was added.`,
+    );
+  }
+  if (result.cancelled) parts.push(`Left out ${result.cancelled} cancelled.`);
+  if (result.unreadable) {
+    parts.push(
+      `Left out ${result.unreadable} because the time could not be read. Add ${result.unreadable === 1 ? 'it' : 'them'} by hand.`,
+    );
+  }
+  return parts.join(' ');
+}
+
 export function MeetingCalendar({
   events,
   calendarEvents = [],
@@ -531,8 +554,7 @@ export function MeetingCalendar({
           setImportMessage('Import failed. Check the file and your permissions.');
           return;
         }
-        const data: { created?: number } = await res.json();
-        setImportMessage(`Imported ${data.created ?? 0} meeting(s).`);
+        setImportMessage(importSummary(await res.json()));
         router.refresh();
       } catch {
         setImportMessage('Import failed.');

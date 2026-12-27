@@ -1,3 +1,5 @@
+import { wallTimeToUtc, zoneFormatterFor } from './zone';
+
 /**
  * RFC 5545 iCalendar serialiser + parser.
  *
@@ -51,11 +53,10 @@ export function escapeIcsText(value: string): string {
 
 /** Reverse {@link escapeIcsText} for parsed values. */
 export function unescapeIcsText(value: string): string {
-  return value
-    .replace(/\\n/gi, '\n')
-    .replace(/\\,/g, ',')
-    .replace(/\\;/g, ';')
-    .replace(/\\\\/g, '\\');
+  // One pass, so an escaped backslash before an `n` is not read as a newline.
+  return value.replace(/\\([nN,;\\])/g, (_match, char: string) =>
+    char === 'n' || char === 'N' ? '\n' : char,
+  );
 }
 
 /**
@@ -162,46 +163,101 @@ function unfoldLines(text: string): string[] {
 }
 
 /**
- * Parse an iCalendar date-time. Handles UTC (`...Z`), floating local (no zone,
- * treated as UTC), and date-only (`YYYYMMDD`) forms. Returns null if unparseable.
+ * Parse an iCalendar date-time: UTC (`...Z`), local (`YYYYMMDDTHHMMSS`) or
+ * date-only (`YYYYMMDD`, the start of that day). A value without `Z` is
+ * wall-clock time in `zone`, or UTC when no zone is given. Returns null if
+ * unparseable, or for a date that does not exist, such as 31 February.
  */
-export function parseIcsDate(value: string): Date | null {
-  const v = value.trim();
-  const dateTime = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z)?$/.exec(v);
-  if (dateTime) {
-    const [, y, mo, d, h, mi, s] = dateTime;
-    return new Date(
-      Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(h), Number(mi), Number(s)),
-    );
+export function parseIcsDate(
+  value: string,
+  zone: Intl.DateTimeFormat | null = null,
+): Date | null {
+  const match = /^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})(Z)?)?$/.exec(
+    value.trim(),
+  );
+  if (!match) return null;
+  const [year, month, day, hour, minute, second] = match
+    .slice(1, 7)
+    .map((part) => Number(part ?? 0)) as [number, number, number, number, number, number];
+  const utc = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  // `Date.UTC` rolls an impossible field over into the next one.
+  const exists =
+    utc.getUTCMonth() === month - 1 &&
+    utc.getUTCDate() === day &&
+    utc.getUTCHours() === hour &&
+    utc.getUTCMinutes() === minute;
+  if (!exists) return null;
+  if (zone && !match[7]) {
+    return wallTimeToUtc({ year, month, day, hour, minute, second }, 0, zone);
   }
-  const dateOnly = /^(\d{4})(\d{2})(\d{2})$/.exec(v);
-  if (dateOnly) {
-    const [, y, mo, d] = dateOnly;
-    return new Date(Date.UTC(Number(y), Number(mo) - 1, Number(d)));
-  }
-  return null;
+  return utc;
 }
 
-/** Split a content line into its property name (before `:`/`;`) and value. */
-function splitProperty(line: string): { name: string; value: string } {
-  // Property may carry parameters after a semicolon (e.g. DTSTART;TZID=...:val).
-  const colon = line.indexOf(':');
-  if (colon === -1) return { name: line.toUpperCase(), value: '' };
-  const rawName = line.slice(0, colon);
-  const value = line.slice(colon + 1);
-  const name = rawName.split(';')[0]!.toUpperCase();
-  return { name, value };
+/** Index of the first `char` outside double quotes, or -1. */
+function indexOutsideQuotes(text: string, char: string): number {
+  let quoted = false;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] === '"') quoted = !quoted;
+    else if (!quoted && text[i] === char) return i;
+  }
+  return -1;
 }
 
 /**
- * Parse an .ics document into events. Malformed or dateless VEVENTs are skipped
- * rather than throwing, so one bad entry never rejects an otherwise-valid file.
+ * Split a content line into its property name, value and `TZID` parameter, as
+ * in `DTSTART;TZID=Australia/Sydney:20270201T100000`. A quoted parameter may
+ * itself contain `:` or `;`.
  */
-export function parseIcs(text: string): ParsedIcsEvent[] {
+function splitProperty(line: string): { name: string; value: string; tzid?: string } {
+  const colon = indexOutsideQuotes(line, ':');
+  if (colon === -1) return { name: line.toUpperCase(), value: '' };
+  const property = line.slice(0, colon);
+  const value = line.slice(colon + 1);
+  const name = property.split(';')[0]!.toUpperCase();
+  const tzid = /;TZID=(?:"([^"]*)"|([^;]*))/i.exec(property);
+  const zone = tzid?.[1] ?? tzid?.[2];
+  return { name, value, ...(zone ? { tzid: zone } : {}) };
+}
+
+export interface ParsedIcs {
+  events: ParsedIcsEvent[];
+  /** Events left out because the start is missing, or a time cannot be read. */
+  unreadable: number;
+}
+
+/**
+ * Parse an .ics document into events. One bad entry never rejects an
+ * otherwise-valid file: it is left out and counted. Times without a zone use the
+ * file's own `X-WR-TIMEZONE`, or `defaultTimeZone` when it names none. A zone that
+ * is not recognised has no knowable time, and a wrong time is worse than none.
+ */
+export function parseIcs(
+  text: string,
+  options: { defaultTimeZone?: string } = {},
+): ParsedIcs {
   const lines = unfoldLines(text);
   const events: ParsedIcsEvent[] = [];
+  let unreadable = 0;
+
+  const fileZone = lines
+    .map(splitProperty)
+    .find((property) => property.name === 'X-WR-TIMEZONE')
+    ?.value.trim();
+  const zones = new Map<string, Intl.DateTimeFormat | null>();
+  const readDate = (value: string, tzid: string | undefined): Date | null => {
+    if (value.trim().endsWith('Z')) return parseIcsDate(value);
+    const name = tzid || fileZone || options.defaultTimeZone || 'UTC';
+    let zone = zones.get(name);
+    if (zone === undefined) {
+      zone = zoneFormatterFor(name);
+      zones.set(name, zone);
+    }
+    return zone && parseIcsDate(value, zone);
+  };
 
   let inEvent = false;
+  /** Depth inside a component nested in the event, such as a reminder. */
+  let nested = 0;
   let current: {
     uid?: string;
     start?: Date | null;
@@ -218,12 +274,14 @@ export function parseIcs(text: string): ParsedIcsEvent[] {
     const trimmed = line.trim();
     if (trimmed === 'BEGIN:VEVENT') {
       inEvent = true;
+      nested = 0;
       current = {};
       continue;
     }
     if (trimmed === 'END:VEVENT') {
       inEvent = false;
-      if (current.start) {
+      // `end` is null when the file gives one that cannot be read.
+      if (current.start && current.end !== null) {
         events.push({
           ...(current.uid ? { uid: current.uid } : {}),
           start: current.start,
@@ -237,21 +295,27 @@ export function parseIcs(text: string): ParsedIcsEvent[] {
             ? { exdates: current.exdates }
             : {}),
         });
+      } else {
+        unreadable += 1;
       }
       continue;
     }
     if (!inEvent) continue;
 
-    const { name, value } = splitProperty(line);
+    const { name, value, tzid } = splitProperty(line);
+    // A reminder has its own DESCRIPTION, which is not the event's.
+    if (name === 'BEGIN') nested += 1;
+    else if (name === 'END') nested -= 1;
+    if (nested > 0) continue;
     switch (name) {
       case 'UID':
         current.uid = unescapeIcsText(value);
         break;
       case 'DTSTART':
-        current.start = parseIcsDate(value);
+        current.start = readDate(value, tzid);
         break;
       case 'DTEND':
-        current.end = parseIcsDate(value);
+        current.end = readDate(value, tzid);
         break;
       case 'SUMMARY':
         current.summary = unescapeIcsText(value);
@@ -271,7 +335,7 @@ export function parseIcs(text: string): ParsedIcsEvent[] {
       case 'EXDATE': {
         const dates = value
           .split(',')
-          .map((part) => parseIcsDate(part))
+          .map((part) => readDate(part, tzid))
           .filter((d): d is Date => d !== null);
         if (dates.length > 0) current.exdates = [...(current.exdates ?? []), ...dates];
         break;
@@ -281,5 +345,5 @@ export function parseIcs(text: string): ParsedIcsEvent[] {
     }
   }
 
-  return events;
+  return { events, unreadable };
 }

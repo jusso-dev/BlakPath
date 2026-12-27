@@ -27,6 +27,7 @@ import { ApplicationWorkflowError } from '@/domains/applications/workflow';
 import { ConcurrencyConflictError } from '@/lib/concurrency/error';
 import { logger } from '@/lib/observability/logger';
 import { buildIcs, parseIcs, type IcsEvent } from '@/lib/calendar/ics';
+import { DEFAULT_EVENT_TIMEZONE } from '@/domains/calendar/format';
 import { nextRowVersion } from '@/lib/concurrency/claim';
 import {
   openAttendanceRows,
@@ -798,23 +799,36 @@ export async function exportMeetingsIcs(now: Date): Promise<string> {
   });
 }
 
+export interface MeetingImportResult {
+  created: number;
+  /** Left out because the file marks them cancelled. */
+  cancelled: number;
+  /** Left out because the start time or its time zone could not be read. */
+  unreadable: number;
+  /** Of those created, how many repeat. Only the first date is imported. */
+  repeating: number;
+}
+
 /**
- * Create meetings from an uploaded `.ics`. Each VEVENT with a start becomes a
- * scheduled meeting. Returns the number created. Requires `meeting:create`.
+ * Create meetings from an uploaded `.ics`. Each VEVENT that is going ahead and has
+ * a readable start becomes a scheduled meeting. Everything left out is counted, so
+ * the person importing can check it. All or nothing: a failure saves none, so the
+ * file can be imported again without duplicates. Requires `meeting:create`.
  */
 export async function importMeetingsFromIcs(
   icsText: string,
-): Promise<{ created: number }> {
+): Promise<MeetingImportResult> {
   const ctx = requireTenantContext();
   requirePermission(subjectFromContext(ctx), 'meeting:create');
 
-  const parsed = parseIcs(icsText);
-  if (parsed.length === 0) return { created: 0 };
+  const { events, unreadable } = parseIcs(icsText, {
+    defaultTimeZone: DEFAULT_EVENT_TIMEZONE,
+  });
+  const going = events.filter((event) => event.status !== 'CANCELLED');
 
   const scope = currentScope();
-  let created = 0;
-  for (const event of parsed) {
-    await scope.db.transaction(async (tx) => {
+  await scope.db.transaction(async (tx) => {
+    for (const event of going) {
       const inserted = await tx
         .insert(meetings)
         .values(
@@ -841,11 +855,15 @@ export async function importMeetingsFromIcs(
         },
         tx,
       );
-    });
-    created += 1;
-  }
+    }
+  });
 
-  return { created };
+  return {
+    created: going.length,
+    cancelled: events.length - going.length,
+    unreadable,
+    repeating: going.filter((event) => event.rrule).length,
+  };
 }
 
 /** List a meeting's agenda in sitting order, with case references. */
