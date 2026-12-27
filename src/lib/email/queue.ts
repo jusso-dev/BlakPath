@@ -1,3 +1,6 @@
+import { and, eq } from 'drizzle-orm';
+import { correspondenceMessages } from '@/db/schema';
+import { scopeFor } from '@/db/tenant-db';
 import { insertSealedCorrespondence } from '@/lib/encryption/tenant-fields';
 import { addJob, QueueName } from '@/lib/queues';
 import { withinDeadline } from '@/lib/queues/requeue';
@@ -72,11 +75,13 @@ export interface QueueTenantEmailInput {
   subject: string;
   text: string;
   html?: string;
-  /** Stable BullMQ id when the caller needs idempotent delivery. */
-  jobId?: string;
 }
 
-/** Seals the message, enqueues delivery, and returns the sealed message id. */
+/**
+ * Seals the message, enqueues delivery, and returns the sealed message id. Each
+ * call is its own email. Rejects if the queue does not take it in time, and then
+ * removes the saved copy, so a job that arrives late finds nothing to send.
+ */
 export async function queueTenantEmail(input: QueueTenantEmailInput): Promise<string> {
   const messageId = await insertSealedCorrespondence({
     organisationId: input.organisationId,
@@ -85,15 +90,29 @@ export async function queueTenantEmail(input: QueueTenantEmailInput): Promise<st
     textBody: input.text,
     htmlBody: input.html ?? null,
   });
-  await addJob(
-    QueueName.Email,
-    'send',
-    {
-      organisationId: input.organisationId,
-      correlationId: input.correlationId,
-      messageId,
-    },
-    input.jobId ? { jobId: input.jobId } : {},
-  );
+  try {
+    await withinDeadline(
+      addJob(
+        QueueName.Email,
+        'send',
+        {
+          organisationId: input.organisationId,
+          correlationId: input.correlationId,
+          messageId,
+        },
+        { jobId: messageId },
+      ),
+    );
+  } catch (error) {
+    await scopeFor(input.organisationId)
+      .db.delete(correspondenceMessages)
+      .where(
+        and(
+          eq(correspondenceMessages.organisationId, input.organisationId),
+          eq(correspondenceMessages.id, messageId),
+        ),
+      );
+    throw error;
+  }
   return messageId;
 }

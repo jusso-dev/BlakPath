@@ -498,8 +498,15 @@ export function CalendarEventDetail({
         setActionError('Could not send invitations.');
         return;
       }
-      const data = (await response.json()) as { invited?: number };
+      const data = (await response.json()) as { invited?: number; notQueued?: number };
       const count = data.invited ?? 0;
+      const missed = data.notQueued ?? 0;
+      if (missed > 0) {
+        setActionError(
+          `${missed} of ${count + missed} invitations could not be sent. Try again shortly.`,
+        );
+        return;
+      }
       setStatusMessage(
         count === 0
           ? 'No external email attendees to invite.'
