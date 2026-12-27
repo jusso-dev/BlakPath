@@ -71,6 +71,7 @@
     "db:seed": "tsx src/db/seeds/index.ts",
     "org:provision": "tsx scripts/provision-organisation.ts",
     "certificates:backfill-signing-keys": "tsx scripts/backfill-coa-signing-keys.ts",
+    "keys:check-usage": "tsx scripts/check-key-usage.ts",
     "encryption:backfill": "tsx scripts/encryption-backfill.ts",
     "admin:invite": "tsx scripts/invite-first-admin.ts",
     "worker": "BLAKPATH_PROCESS=worker tsx worker/index.ts",

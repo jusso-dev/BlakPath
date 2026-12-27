@@ -59,8 +59,8 @@ accepts the previous ARN until the job clears it.
 Before starting, deploy `infra/aws/key-replacement-access.example.yaml` for that
 organisation. The standing worker role cannot read certificates, letters, logos
 or exports, so without it the job stops at the first of those files with
-`AccessDenied` and resumes once access is granted. Delete the stack after
-completion.
+`AccessDenied` and resumes once access is granted. Delete the stack once the
+key usage check below has passed.
 
 `replaceOrganisationKey` enqueues `key-rewrap`. The job:
 
@@ -87,11 +87,13 @@ so name and reference search keep working throughout.
 **`key.rewrap_completed` alone does not mean the old CMK is unused.** Before
 disabling it:
 
-- **Check the current files.** An upload that read the old key before the switch
-  can save its file after the job has passed. Fields are counted again at the
-  end, but files are not, so nothing in the app detects this. Let uploads and
-  exports that were running at the switch finish, then confirm with `HeadObject`
-  that `SSEKMSKeyId` is the new CMK for every file of that organisation.
+- **Check what is stored now.** An upload that read the old key before the switch
+  can save its file after the job has passed. Let uploads and exports that were
+  running at the switch finish, then run
+  `pnpm keys:check-usage --organisation <id>` from a worker container. It checks
+  every current field and file, changes nothing, and exits 0 only when
+  `onlyCurrentKeyInUse` is true. Files on another key are listed. Run it before
+  deleting the temporary access stack, because it needs the same access.
 - **Keep it for older copies.** The job re-encrypts the current version of each
   file only. Older versions in a versioned bucket, and backups or snapshots taken
   before the job finished, still need the old CMK. Keep it enabled until those

@@ -92,7 +92,8 @@ Object keys the policies follow:
 
 `key-replacement-access.example.yaml` adds read and write on one organisation's
 stored files to the worker, plus `s3:ListBucket` on both buckets. The caller is
-`objectStoreFor` in `src/domains/organisation-keys/rewrap-stores.ts`. It must not
+`objectStoreFor` in `src/domains/organisation-keys/rewrap-stores.ts`, and
+`pnpm keys:check-usage` reads file metadata with the same access. It must not
 stay attached: a finding for these actions means the stack was not deleted.
 
 ## ClamAV and migrate
