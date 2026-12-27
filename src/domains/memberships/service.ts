@@ -32,9 +32,14 @@ import { requirePermission, subjectFromContext } from '@/lib/permissions/check';
 import { isRoleAssignableToOrganisation } from '@/lib/permissions/roles';
 import { AuthorizationError, isAuthorizationError } from '@/lib/permissions/errors';
 import { requireTenantContext } from '@/lib/tenancy/context';
+import {
+  isOnlyActiveAdministrator,
+  lockMembershipAccess,
+  ORGANISATION_ADMIN_SLUG,
+  withdrawPendingInvitations,
+} from './access-lock';
 
 const INVITATION_LIFETIME_MS = 14 * 24 * 60 * 60 * 1000;
-const ORGANISATION_ADMIN_SLUG = 'organisation-admin';
 
 const ARGON2_OPTIONS = {
   algorithm: 2,
@@ -189,22 +194,6 @@ function maskEmail(email: string): string {
   const [local = '', domain = ''] = email.split('@');
   const visible = local.slice(0, Math.min(2, local.length));
   return `${visible}${'•'.repeat(Math.max(3, local.length - visible.length))}@${domain}`;
-}
-
-async function activeAdministratorCount(organisationId: string): Promise<number> {
-  const rows = await db
-    .select({ membershipId: memberships.id })
-    .from(memberships)
-    .innerJoin(membershipRoles, eq(membershipRoles.membershipId, memberships.id))
-    .innerJoin(roles, eq(membershipRoles.roleId, roles.id))
-    .where(
-      and(
-        eq(memberships.organisationId, organisationId),
-        eq(memberships.status, 'active'),
-        eq(roles.slug, ORGANISATION_ADMIN_SLUG),
-      ),
-    );
-  return new Set(rows.map((row) => row.membershipId)).size;
 }
 
 async function loadAssignableRole(
@@ -442,40 +431,32 @@ export async function addMember(input: {
     if (!person) throw new AuthorizationError('POLICY_DENIED');
     const role = await loadAssignableRole(input.roleId);
 
-    const existingRows = await db
-      .select({
-        id: memberships.id,
-        status: memberships.status,
-        roleSlug: roles.slug,
-      })
-      .from(memberships)
-      .leftJoin(membershipRoles, eq(membershipRoles.membershipId, memberships.id))
-      .leftJoin(roles, eq(membershipRoles.roleId, roles.id))
-      .where(
-        and(
-          eq(memberships.organisationId, scope.organisationId),
-          eq(memberships.userId, person.id),
-        ),
-      );
-    const existing = existingRows[0];
-    if (existing?.id && person.id === ctx.userId) {
-      throw new AuthorizationError('POLICY_DENIED');
-    }
-    const replacesActiveAdministrator =
-      existing?.status === 'active' &&
-      existingRows.some((row) => row.roleSlug === ORGANISATION_ADMIN_SLUG) &&
-      role.slug !== ORGANISATION_ADMIN_SLUG;
-    if (
-      replacesActiveAdministrator &&
-      (await activeAdministratorCount(scope.organisationId)) <= 1
-    ) {
-      throw new AuthorizationError('POLICY_DENIED');
-    }
-    const membershipId = existing?.id ?? uuidv7();
-    await db.transaction(async (tx) => {
+    const membershipId = await db.transaction(async (tx) => {
+      await lockMembershipAccess(tx, scope.organisationId);
+      const [existing] = await tx
+        .select({ id: memberships.id, status: memberships.status })
+        .from(memberships)
+        .where(
+          and(
+            eq(memberships.organisationId, scope.organisationId),
+            eq(memberships.userId, person.id),
+          ),
+        )
+        .limit(1);
+      if (existing && person.id === ctx.userId) {
+        throw new AuthorizationError('POLICY_DENIED');
+      }
+      if (
+        existing?.status === 'active' &&
+        role.slug !== ORGANISATION_ADMIN_SLUG &&
+        (await isOnlyActiveAdministrator(tx, scope.organisationId, existing.id))
+      ) {
+        throw new AuthorizationError('POLICY_DENIED');
+      }
+      const id = existing?.id ?? uuidv7();
       if (!existing) {
         await tx.insert(memberships).values({
-          id: membershipId,
+          id,
           organisationId: scope.organisationId,
           userId: person.id,
           invitedByUserId: ctx.userId,
@@ -485,24 +466,24 @@ export async function addMember(input: {
         await tx
           .update(memberships)
           .set({ status: 'active' })
-          .where(eq(memberships.id, membershipId));
-        await tx
-          .delete(membershipRoles)
-          .where(eq(membershipRoles.membershipId, membershipId));
+          .where(eq(memberships.id, id));
+        await tx.delete(membershipRoles).where(eq(membershipRoles.membershipId, id));
       }
       await tx
         .insert(membershipRoles)
-        .values({ id: uuidv7(), membershipId, roleId: role.id });
+        .values({ id: uuidv7(), membershipId: id, roleId: role.id });
+      await withdrawPendingInvitations(tx, scope.organisationId, person.id);
       await recordAudit(
         {
           action: existing ? 'membership.role_assigned' : 'membership.invited',
           resourceType: 'membership',
-          resourceId: membershipId,
+          resourceId: id,
           result: 'success',
           after: { data: { role: role.name }, allow: ['role'] },
         },
         tx,
       );
+      return id;
     });
     return {
       id: membershipId,
@@ -535,21 +516,7 @@ export async function createMembershipInvitation(input: {
     const email = input.email.trim().toLowerCase();
     const role = await loadAssignableRole(input.roleId);
 
-    const [existingMember] = await db
-      .select({ status: memberships.status })
-      .from(memberships)
-      .innerJoin(users, eq(memberships.userId, users.id))
-      .where(
-        and(eq(memberships.organisationId, scope.organisationId), eq(users.email, email)),
-      )
-      .limit(1);
-    if (existingMember && existingMember.status !== 'revoked') {
-      throw new AuthorizationError('POLICY_DENIED');
-    }
-
     const token = nanoid(36);
-    const now = new Date();
-    const expiresAt = new Date(now.getTime() + INVITATION_LIFETIME_MS);
     const invitationId = uuidv7();
     const invitedByUserId = ctx.userId;
     const [organisation] = await db
@@ -580,7 +547,24 @@ export async function createMembershipInvitation(input: {
       invitationId,
       token,
     );
-    await db.transaction(async (tx) => {
+    const { now, expiresAt } = await db.transaction(async (tx) => {
+      await lockMembershipAccess(tx, scope.organisationId);
+      const [existingMember] = await tx
+        .select({ status: memberships.status })
+        .from(memberships)
+        .innerJoin(users, eq(memberships.userId, users.id))
+        .where(
+          and(
+            eq(memberships.organisationId, scope.organisationId),
+            eq(users.email, email),
+          ),
+        )
+        .limit(1);
+      if (existingMember && existingMember.status !== 'revoked') {
+        throw new AuthorizationError('POLICY_DENIED');
+      }
+      const now = new Date();
+      const expiresAt = new Date(now.getTime() + INVITATION_LIFETIME_MS);
       await tx
         .update(membershipInvitations)
         .set({ status: 'revoked', revokedAt: now })
@@ -614,6 +598,7 @@ export async function createMembershipInvitation(input: {
         },
         tx,
       );
+      return { now, expiresAt };
     });
 
     await queueMembershipInvitationEmail({
@@ -686,7 +671,7 @@ export async function resendMembershipInvitation(id: string): Promise<{
       token,
     );
     await db.transaction(async (tx) => {
-      await tx
+      const rotated = await tx
         .update(membershipInvitations)
         .set({
           tokenHash: hashToken(token),
@@ -700,7 +685,10 @@ export async function resendMembershipInvitation(id: string): Promise<{
             eq(membershipInvitations.organisationId, scope.organisationId),
             eq(membershipInvitations.status, 'pending'),
           ),
-        );
+        )
+        .returning({ id: membershipInvitations.id });
+      // Accepted or withdrawn since it was read.
+      if (!rotated[0]) throw new AuthorizationError('POLICY_DENIED');
       await recordAudit(
         {
           action: 'membership.invited',
@@ -797,7 +785,14 @@ async function resolvePendingInvitation(token: string) {
     await db
       .update(membershipInvitations)
       .set({ status: 'expired' })
-      .where(eq(membershipInvitations.id, invitation.id));
+      .where(
+        and(
+          eq(membershipInvitations.id, invitation.id),
+          eq(membershipInvitations.status, 'pending'),
+          // A resend replaces the hash, and that newer link is still good.
+          eq(membershipInvitations.tokenHash, hashToken(token)),
+        ),
+      );
     throw new AuthorizationError('POLICY_DENIED');
   }
   return invitation;
@@ -842,6 +837,7 @@ export async function acceptMembershipInvitation(input: {
   let membershipId = '';
   try {
     await db.transaction(async (tx) => {
+      await lockMembershipAccess(tx, invitation.organisationId);
       const accepted = await tx
         .update(membershipInvitations)
         .set({
@@ -853,13 +849,19 @@ export async function acceptMembershipInvitation(input: {
           and(
             eq(membershipInvitations.id, invitation.id),
             eq(membershipInvitations.status, 'pending'),
+            eq(membershipInvitations.tokenHash, hashToken(input.token)),
           ),
         )
-        .returning({ id: membershipInvitations.id });
-      if (!accepted[0]) throw new AuthorizationError('POLICY_DENIED');
+        .returning({ sentAt: membershipInvitations.lastSentAt });
+      const sentAt = accepted[0]?.sentAt;
+      if (!sentAt) throw new AuthorizationError('POLICY_DENIED');
 
       const [existing] = await tx
-        .select({ id: memberships.id })
+        .select({
+          id: memberships.id,
+          status: memberships.status,
+          changedAt: memberships.updatedAt,
+        })
         .from(memberships)
         .where(
           and(
@@ -868,6 +870,15 @@ export async function acceptMembershipInvitation(input: {
           ),
         )
         .limit(1);
+      // An invitation brings in someone who is not a member. It never changes a
+      // current member's role, lifts a suspension, or undoes a later removal.
+      if (
+        existing?.status === 'active' ||
+        existing?.status === 'suspended' ||
+        (existing?.status === 'revoked' && existing.changedAt > sentAt)
+      ) {
+        throw new AuthorizationError('POLICY_DENIED');
+      }
       membershipId = existing?.id ?? uuidv7();
       if (existing) {
         await tx
@@ -965,37 +976,36 @@ export async function changeMemberRole(id: string, roleId: string): Promise<void
     requirePermission(subjectFromContext(ctx), 'membership:manage');
     const scope = currentScope();
     const role = await loadAssignableRole(roleId);
-    const rows = await db
-      .select({
-        userId: memberships.userId,
-        status: memberships.status,
-        roleId: roles.id,
-        roleName: roles.name,
-        roleSlug: roles.slug,
-      })
-      .from(memberships)
-      .leftJoin(membershipRoles, eq(membershipRoles.membershipId, memberships.id))
-      .leftJoin(roles, eq(membershipRoles.roleId, roles.id))
-      .where(
-        and(eq(memberships.id, id), eq(memberships.organisationId, scope.organisationId)),
-      );
-    const member = rows[0];
-    if (!member || member.userId === ctx.userId || member.status === 'revoked') {
-      throw new AuthorizationError('POLICY_DENIED');
-    }
-    const wasAdministrator = rows.some((row) => row.roleSlug === ORGANISATION_ADMIN_SLUG);
-    if (
-      member.status === 'active' &&
-      wasAdministrator &&
-      role.slug !== ORGANISATION_ADMIN_SLUG &&
-      (await activeAdministratorCount(scope.organisationId)) <= 1
-    ) {
-      throw new AuthorizationError('POLICY_DENIED');
-    }
-    const beforeRoles = rows
-      .map((row) => row.roleName)
-      .filter((name): name is string => Boolean(name));
     await db.transaction(async (tx) => {
+      await lockMembershipAccess(tx, scope.organisationId);
+      const rows = await tx
+        .select({
+          userId: memberships.userId,
+          status: memberships.status,
+          roleName: roles.name,
+        })
+        .from(memberships)
+        .leftJoin(membershipRoles, eq(membershipRoles.membershipId, memberships.id))
+        .leftJoin(roles, eq(membershipRoles.roleId, roles.id))
+        .where(
+          and(
+            eq(memberships.id, id),
+            eq(memberships.organisationId, scope.organisationId),
+          ),
+        );
+      const member = rows[0];
+      if (!member || member.userId === ctx.userId || member.status === 'revoked') {
+        throw new AuthorizationError('POLICY_DENIED');
+      }
+      if (
+        role.slug !== ORGANISATION_ADMIN_SLUG &&
+        (await isOnlyActiveAdministrator(tx, scope.organisationId, id))
+      ) {
+        throw new AuthorizationError('POLICY_DENIED');
+      }
+      const beforeRoles = rows
+        .map((row) => row.roleName)
+        .filter((name): name is string => Boolean(name));
       await tx.delete(membershipRoles).where(eq(membershipRoles.membershipId, id));
       await tx
         .insert(membershipRoles)
@@ -1032,33 +1042,28 @@ export async function changeMemberStatus(
   try {
     requirePermission(subjectFromContext(ctx), 'membership:manage');
     const scope = currentScope();
-    const rows = await db
-      .select({
-        userId: memberships.userId,
-        status: memberships.status,
-        slug: roles.slug,
-      })
-      .from(memberships)
-      .leftJoin(membershipRoles, eq(membershipRoles.membershipId, memberships.id))
-      .leftJoin(roles, eq(membershipRoles.roleId, roles.id))
-      .where(
-        and(eq(memberships.id, id), eq(memberships.organisationId, scope.organisationId)),
-      );
-    const member = rows[0];
-    if (!member || member.userId === ctx.userId) {
-      throw new AuthorizationError('POLICY_DENIED');
-    }
-    const removesActiveAdministrator =
-      member.status === 'active' &&
-      status !== 'active' &&
-      rows.some((row) => row.slug === ORGANISATION_ADMIN_SLUG);
-    if (
-      removesActiveAdministrator &&
-      (await activeAdministratorCount(scope.organisationId)) <= 1
-    ) {
-      throw new AuthorizationError('POLICY_DENIED');
-    }
     await db.transaction(async (tx) => {
+      await lockMembershipAccess(tx, scope.organisationId);
+      const [member] = await tx
+        .select({ userId: memberships.userId })
+        .from(memberships)
+        .where(
+          and(
+            eq(memberships.id, id),
+            eq(memberships.organisationId, scope.organisationId),
+          ),
+        )
+        .limit(1);
+      if (!member || member.userId === ctx.userId) {
+        throw new AuthorizationError('POLICY_DENIED');
+      }
+      if (
+        status !== 'active' &&
+        (await isOnlyActiveAdministrator(tx, scope.organisationId, id))
+      ) {
+        throw new AuthorizationError('POLICY_DENIED');
+      }
+      await withdrawPendingInvitations(tx, scope.organisationId, member.userId);
       await tx
         .update(memberships)
         .set({ status })

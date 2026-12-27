@@ -82,6 +82,8 @@ describe('SCIM provisioning', () => {
       [], // user lookup (a new user has no membership to look up)
       [], // user insert, inside the provisioning transaction
       [], // membership insert
+      [{ email: 'staff@council.example' }], // whose invitations to withdraw
+      [], // no pending invitation
       [{ id: ROLE, slug: 'intake-officer' }], // tenant roles
       [], // current SCIM-managed roles
       [], // role insert
@@ -114,6 +116,8 @@ describe('SCIM provisioning', () => {
       'insert',
       'insert',
       'select',
+      'update',
+      'select',
       'select',
       'insert',
       'delete',
@@ -137,6 +141,8 @@ describe('SCIM provisioning', () => {
       [{ id: 'user-1' }],
       [{ id: 'membership-1', status: 'active' }],
       [], // membership status update
+      [{ email: 'staff@council.example' }],
+      [{ id: 'invitation-1' }], // pending invitation withdrawn
       [{ id: ROLE, slug: 'intake-officer' }],
       [],
       [],
@@ -158,7 +164,11 @@ describe('SCIM provisioning', () => {
     });
     // Active stays active: no sessions are ended and no status change is audited.
     expect(script.ops).not.toContain('delete');
-    expect(auditActions()).toEqual(['membership.role_assigned']);
+    expect(auditActions()).toEqual([
+      'membership.invitation_revoked',
+      'membership.role_assigned',
+    ]);
+    expectAuditedInTransaction('membership.invitation_revoked');
     expectAuditedInTransaction('membership.role_assigned');
   });
 
