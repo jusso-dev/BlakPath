@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { TenantContext } from '@/lib/tenancy/context';
 
@@ -2781,5 +2782,43 @@ integration('cross-tenant access to domain services', () => {
         }
       },
     );
+  });
+
+  // Last: it removes B.
+  describe('closing a tenant', () => {
+    /** Evidence that must outlive the tenant, so it has no foreign key to it. */
+    const KEPT = [
+      'audit_events',
+      'audit_integrity_checkpoints',
+      'destruction_certificates',
+    ];
+
+    async function tablesHolding(tenant: Tenant): Promise<string[]> {
+      const rows = await runtime.sqlClient.unsafe<Array<{ name: string; n: number }>>(
+        tenantTables
+          .map(
+            (name) =>
+              `select '${name}' as name, count(*)::int as n from "${name}" where organisation_id = $1`,
+          )
+          .join(' union all '),
+        [tenant.organisation],
+      );
+      return rows.filter((row) => row.n > 0).map((row) => row.name);
+    }
+
+    it('removes every row the tenant owns and nothing of another tenant', async () => {
+      const before = await tablesHolding(b);
+      // Proves the check below looks at real rows across the schema.
+      expect(before.length).toBeGreaterThan(30);
+      const digestOfA = await digestOf(a);
+
+      await runtime.db
+        .delete(runtime.schema.organisations)
+        .where(eq(runtime.schema.organisations.id, b.organisation));
+
+      expect((await tablesHolding(b)).filter((name) => !KEPT.includes(name))).toEqual([]);
+      expect(await tablesHolding(b)).toContain('audit_events');
+      expect(await digestOf(a)).toEqual(digestOfA);
+    });
   });
 });

@@ -164,20 +164,20 @@ Any change that would let one of these tests fail must not merge. A gate marked
 **no test** or **partly** is a known gap, not a passing gate. The integration
 tests need a migrated Postgres and run only with `RUN_INTEGRATION=true`.
 
-| #   | Gate                                         | Status      |
-| --- | -------------------------------------------- | ----------- |
-| 1   | Row insert stamps the tenant                 | Tested      |
-| 2   | Cross-tenant access returns nothing          | Tested      |
-| 3   | `assertOwned` rejects foreign rows           | **No test** |
-| 4   | `assertTenant` mismatch throws               | **No test** |
-| 5   | Missing context throws                       | Tested      |
-| 6   | Browser-supplied organisation id is verified | Tested      |
-| 7   | RLS stops a query with no predicate          | **No RLS**  |
-| 8   | Object-key namespace enforced                | **Partly**  |
-| 9   | Queue payload with a bad organisation        | Tested      |
-| 10  | Cache keys are tenant-prefixed               | **No test** |
-| 11  | Audit reads are tenant-scoped                | Tested      |
-| 12  | Closing a tenant removes its rows            | **No test** |
+| #   | Gate                                         | Status     |
+| --- | -------------------------------------------- | ---------- |
+| 1   | Row insert stamps the tenant                 | Tested     |
+| 2   | Cross-tenant access returns nothing          | Tested     |
+| 3   | `assertOwned` rejects foreign rows           | Tested     |
+| 4   | `assertTenant` mismatch throws               | Tested     |
+| 5   | Missing context throws                       | Tested     |
+| 6   | Browser-supplied organisation id is verified | Tested     |
+| 7   | RLS stops a query with no predicate          | **No RLS** |
+| 8   | Object-key namespace enforced                | Tested     |
+| 9   | Queue payload with a bad organisation        | Tested     |
+| 10  | Cache keys are tenant-prefixed               | Tested     |
+| 11  | Audit reads are tenant-scoped                | Tested     |
+| 12  | Closing a tenant removes its rows            | Tested     |
 
 1. **Row insert stamps the tenant.** `scope.insertValues` sets `organisation_id`
    and overrides one supplied by the caller. The database refuses a row with no
@@ -189,11 +189,10 @@ tests need a migrated Postgres and run only with `RUN_INTEGRATION=true`.
    which also lists what it does not cover and why, and by
    `security-boundaries.test.ts` and `tenant-scope.test.ts` beside it.
 3. **`assertOwned` rejects foreign rows.** Handing a tenant-B row to tenant A's
-   scope throws `TenantIsolationError`. **No test proves this.** The unit tests
-   replace the scope with a mock, and in the integration tests the predicate
-   has already removed the foreign row.
-4. **`assertTenant` mismatch throws.** **No test proves this**, and no code
-   calls `assertTenant`.
+   scope throws `TenantIsolationError`. _Proved by_
+   `tests/unit/tenant-isolation-gates.test.ts`.
+4. **`assertTenant` mismatch throws.** _Proved by_
+   `tests/unit/tenant-isolation-gates.test.ts`. No code calls it yet.
 5. **Missing context throws.** `requireTenantContext()` with no active context
    throws `TenantContextError`. `currentScope()` starts with that call.
    _Proved by_ `tests/unit/tenancy-context.test.ts`.
@@ -203,23 +202,25 @@ tests need a migrated Postgres and run only with `RUN_INTEGRATION=true`.
    `tests/unit/tenancy-selection.test.ts`.
 7. **RLS stops a query with no predicate.** **Not in place.** There is no RLS to
    test (section 7). Planned under #72.
-8. **Object-key namespace enforced.** Presigning a key outside the caller's
-   `{organisation_id}/` prefix is refused. `tests/unit/s3-presign.test.ts`
-   _proves this for uploads only._ Presigned downloads and the move out of
-   quarantine make the same check without a test.
+8. **Object-key namespace enforced.** Presigning an upload or a download, or
+   moving a file out of quarantine, is refused for a key outside the caller's
+   `{organisation_id}/` prefix. _Proved by_ `tests/unit/s3-presign.test.ts` and
+   `tests/unit/tenant-isolation-gates.test.ts`.
 9. **Queue payload with a bad organisation is rejected.** A job whose
    organisation id fails Zod validation, or names a missing, suspended or closed
    organisation, is dropped and audited. The worker has no user, so it does not
    check a membership. _Proved by_ `tests/unit/tenant-job.test.ts`,
    `tests/unit/worker-processors.test.ts` and
    `tests/integration/tenant-scope.test.ts`.
-10. **Cache keys are tenant-prefixed.** Entries created under tenant A are not
-    readable under tenant B. **No test proves this.** `tenantKey()` in
-    `src/lib/redis.ts` builds the prefix.
+10. **Cache keys are tenant-prefixed.** `tenantKey()` in `src/lib/redis.ts` puts
+    the organisation id in the key and refuses to build one without it. _Proved
+    by_ `tests/unit/tenant-isolation-gates.test.ts`. Nothing stops code from
+    writing a key by hand.
 11. **Audit reads are tenant-scoped.** Tenant A cannot read tenant B's audit
     events, and platform-level (null-organisation) events are not shown to
     tenants. _Proved by_ `tests/integration/audit-log-viewer.test.ts`.
 12. **Closing a tenant removes its rows.** Deleting an organisation cascades to
-    its tenant-owned rows. **No test proves this.** The audit trail, its integrity
+    its tenant-owned rows. _Proved by_ the last case in
+    `tests/integration/cross-tenant-domains.test.ts`. The audit trail, its integrity
     checkpoints and key destruction certificates are exceptions: they have no
     foreign key to `organisations`, so they stay.

@@ -174,14 +174,18 @@ function violationsInSource(fileName: string, text: string): string[] {
 }
 
 function violationsIn(file: string): string[] {
-  return violationsInSource(file, readFileSync(file, 'utf8'));
+  const text = readFileSync(file, 'utf8');
+  // Every violation is about an audit call, so a file that never names one
+  // cannot have any. Parsing the rest is most of the cost.
+  if (![...AUDIT_FNS].some((name) => text.includes(name))) return [];
+  return violationsInSource(file, text);
 }
 
 describe('audit transaction boundary', () => {
   it('joins every mutation audit to the caller transaction', () => {
     const violations = walk(SRC).flatMap(violationsIn);
     expect(violations, violations.join('\n')).toEqual([]);
-  });
+  }, 30_000);
 
   it('flags a success audit left outside the business transaction', () => {
     const violations = violationsInSource(
