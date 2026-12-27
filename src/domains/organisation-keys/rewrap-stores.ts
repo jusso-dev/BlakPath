@@ -106,6 +106,36 @@ function isEnvelopeColumn(column: InventoryColumn): SQL {
 }
 
 /**
+ * Stored envelopes, and how many of them one CMK wraps. Both come from one
+ * query per column, so a row added or removed meanwhile cannot skew the pair.
+ */
+export async function countEnvelopes(
+  organisationId: string,
+  kmsKeyArn: string,
+  database: Database = db,
+): Promise<{ total: number; underKey: number }> {
+  const count = { total: 0, underKey: 0 };
+  for (const column of ENCRYPTED_COLUMNS) {
+    const { table, value } = identifiers(column);
+    const isUnderKey =
+      column.kind === 'jsonb'
+        ? sql`starts_with(${value}->>'kid', ${`${kmsKeyArn}#`})`
+        : sql`position(${`"kid":"${kmsKeyArn}#`} in ${value}) > 0`;
+    const rows = (await database.execute(sql`
+      select count(*)::int as total,
+             count(*) filter (where ${isUnderKey})::int as under_key
+      from ${table}
+      where organisation_id = ${organisationId}
+        and ${value} is not null
+        and ${isEnvelopeColumn(column)}
+    `)) as unknown as ReadonlyArray<{ total: number; under_key: number }>;
+    count.total += Number(rows[0]?.total ?? 0);
+    count.underKey += Number(rows[0]?.under_key ?? 0);
+  }
+  return count;
+}
+
+/**
  * Every envelope of one organisation, read from the columns the app reads.
  *
  * The walk follows the encryption inventory, so a column added there is
@@ -162,23 +192,7 @@ export function fieldStoreFor(
     },
 
     async countUnder(kmsKeyArn) {
-      let total = 0;
-      for (const column of ENCRYPTED_COLUMNS) {
-        const { table, value } = identifiers(column);
-        const underKey =
-          column.kind === 'jsonb'
-            ? sql`starts_with(${value}->>'kid', ${`${kmsKeyArn}#`})`
-            : sql`position(${`"kid":"${kmsKeyArn}#`} in ${value}) > 0`;
-        const rows = (await database.execute(sql`
-          select count(*)::int as n from ${table}
-          where organisation_id = ${organisationId}
-            and ${value} is not null
-            and ${isEnvelopeColumn(column)}
-            and ${underKey}
-        `)) as unknown as ReadonlyArray<{ n: number }>;
-        total += Number(rows[0]?.n ?? 0);
-      }
-      return total;
+      return (await countEnvelopes(organisationId, kmsKeyArn, database)).underKey;
     },
   };
 }

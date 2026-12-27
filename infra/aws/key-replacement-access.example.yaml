@@ -2,7 +2,7 @@ AWSTemplateFormatVersion: '2010-09-09'
 Description: >
   Temporary storage access for the BlakPath worker while one organisation's CMK
   is being replaced. Deploy it before starting the replacement and delete the
-  stack once key.rewrap_completed is audited. The standing worker role cannot
+  stack once `pnpm keys:check-usage` has passed. The standing worker role cannot
   read certificates, letters, logos or exports, and should stay that way.
 
 Parameters:
