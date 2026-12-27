@@ -50,7 +50,6 @@ async function loadPage(pdf: Buffer): Promise<{ page: PDFPageProxy; width: numbe
   const doc = await getDocument({
     data: new Uint8Array(pdf),
     disableFontFace: true,
-    isEvalSupported: false,
     useSystemFonts: false,
     verbosity: 0,
   }).promise;
