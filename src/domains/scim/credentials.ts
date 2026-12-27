@@ -152,9 +152,10 @@ export async function rotateScimCredential(
   const now = new Date();
 
   const credential = await scope.db.transaction(async (tx) => {
+    // One statement, so two rotations at once cannot both issue a replacement.
     const [existing] = await tx
-      .select()
-      .from(scimCredentials)
+      .update(scimCredentials)
+      .set({ revokedAt: now })
       .where(
         scope.where(
           scimCredentials.organisationId,
@@ -162,13 +163,9 @@ export async function rotateScimCredential(
           isNull(scimCredentials.revokedAt),
         ),
       )
-      .limit(1);
+      .returning();
     if (!existing) throw new AuthorizationError('POLICY_DENIED');
 
-    await tx
-      .update(scimCredentials)
-      .set({ revokedAt: now })
-      .where(eq(scimCredentials.id, existing.id));
     const inserted = await tx
       .insert(scimCredentials)
       .values(

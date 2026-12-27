@@ -29,7 +29,7 @@ vi.mock('@/db/tenant-db', () => ({
       update: () => ({
         set: (patch: Record<string, unknown>) => {
           patches.push(patch);
-          return { where: () => Promise.resolve() };
+          return { where: () => ({ returning: async () => [{ id: 'ev-1' }] }) };
         },
       }),
       transaction: async <T>(fn: (tx: unknown) => Promise<T>): Promise<T> => fn(db),

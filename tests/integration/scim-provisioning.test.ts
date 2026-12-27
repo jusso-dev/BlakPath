@@ -384,6 +384,36 @@ integration('scim directory credentials', () => {
     expect(await roleSlugs(body.id)).toEqual(['organisation-admin']);
   });
 
+  it('leaves one live credential when it is rotated twice at once', async () => {
+    const { scimCredentials } = runtime.schema;
+    const asAdmin = <T>(work: () => Promise<T>) =>
+      runtime.tenancy.runWithTenantContext(contextA, work);
+    const name = `Rotated together ${suffix}`;
+    const { credential } = await asAdmin(() =>
+      runtime.scim.createScimCredential({ name }),
+    );
+    // Hold the row so both rotations have started before either can finish.
+    let attempts: Promise<PromiseSettledResult<unknown>[]> = Promise.resolve([]);
+    await runtime.db.transaction(async (tx) => {
+      await tx
+        .select({ id: scimCredentials.id })
+        .from(scimCredentials)
+        .where(eq(scimCredentials.id, credential.id))
+        .for('update');
+      const rotate = () =>
+        asAdmin(() => runtime.scim.rotateScimCredential(credential.id));
+      attempts = Promise.allSettled([rotate(), rotate()]);
+      await new Promise((resolve) => setTimeout(resolve, 750));
+    });
+    const results = await attempts;
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    const rows = await runtime.db
+      .select({ revokedAt: scimCredentials.revokedAt })
+      .from(scimCredentials)
+      .where(eq(scimCredentials.name, name));
+    expect(rows.filter((row) => row.revokedAt === null)).toHaveLength(1);
+  });
+
   it('rotates and revokes a credential and audits both', async () => {
     const rotated = await runtime.tenancy.runWithTenantContext(contextA, () =>
       runtime.scim.rotateScimCredential(credentialAId),
