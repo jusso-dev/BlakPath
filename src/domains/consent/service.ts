@@ -1,12 +1,15 @@
 import { createHash } from 'node:crypto';
-import { and, asc, eq, gt, inArray, isNull, or } from 'drizzle-orm';
+import { and, asc, eq, gt, inArray, isNull, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { uuidv7 } from 'uuidv7';
 import {
+  applications,
   clients,
   consentRecords,
+  memberships,
   organisationSettings,
   representativeAuthorisations,
+  users,
 } from '@/db/schema';
 import { currentScope } from '@/db/tenant-db';
 import { expectRow } from '@/db/expect-row';
@@ -145,6 +148,31 @@ async function refuseForeignSubject(
   throw new AuthorizationError('POLICY_DENIED');
 }
 
+/**
+ * The account must be known to this organisation: a member past or present, a
+ * case applicant, or linked to a person record. An unknown id and another
+ * organisation's person are refused alike.
+ */
+export async function assertKnownAccount(userId: string): Promise<void> {
+  const scope = currentScope();
+  const org = scope.organisationId;
+  const [known] = await scope.db
+    .select({ id: users.id })
+    .from(users)
+    .where(
+      and(
+        eq(users.id, userId),
+        or(
+          sql`exists (select 1 from ${memberships} where ${memberships.organisationId} = ${org} and ${memberships.userId} = ${users.id})`,
+          sql`exists (select 1 from ${applications} where ${applications.organisationId} = ${org} and ${applications.applicantUserId} = ${users.id} and ${applications.deletedAt} is null)`,
+          sql`exists (select 1 from ${clients} where ${clients.organisationId} = ${org} and ${clients.linkedUserId} = ${users.id} and ${clients.deletedAt} is null)`,
+        ),
+      ),
+    )
+    .limit(1);
+  if (!known) throw new AuthorizationError('POLICY_DENIED');
+}
+
 async function assertTenantClient(clientId: string): Promise<void> {
   const scope = currentScope();
   const rows = await scope.db
@@ -174,6 +202,9 @@ export async function recordConsent(
     null,
     input.clientId !== undefined,
   );
+  if (input.subjectUserId && input.subjectUserId !== ctx.userId) {
+    await assertKnownAccount(input.subjectUserId);
+  }
   if (input.clientId) {
     await assertTenantClient(input.clientId);
   }

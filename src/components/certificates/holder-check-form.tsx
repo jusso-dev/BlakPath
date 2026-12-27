@@ -14,6 +14,8 @@ import { Label } from '@/components/ui/label';
 
 const MESSAGES = {
   match: 'The details you entered match the details sealed on this certificate.',
+  match_name_only:
+    'The name matches the one sealed on this certificate. No date of birth is sealed on it, so the date you entered was not checked.',
   no_match:
     'The details you entered do not match the details sealed on this certificate.',
   unbound:

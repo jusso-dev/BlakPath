@@ -7,13 +7,15 @@ import { clientIp } from '@/lib/http/client-ip';
  * POST /api/public/verify/[code] — compare a printed name with the sealed hash.
  *
  * Unauthenticated. The code is the capability. The response is match, no-match
- * or unbound. It never includes the recorded name, date of birth, or hashes.
+ * or unbound, or a name-only match when a date was typed but none is sealed. It
+ * never includes the recorded name, date of birth, or hashes.
  */
 
 export const dynamic = 'force-dynamic';
 
 const STATUS: Record<string, number> = {
   match: 200,
+  match_name_only: 200,
   no_match: 200,
   unbound: 200,
   not_found: 404,

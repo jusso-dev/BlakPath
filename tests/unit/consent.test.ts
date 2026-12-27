@@ -90,6 +90,7 @@ describe('consent', () => {
 
   it('records an explicit grant and nothing that decides identity', async () => {
     script.results.push(
+      [{ id: SUBJECT }], // assertKnownAccount
       [], // no tenant consent wording configured
       [{ id: 'consent-1', status: 'granted', wordingSnapshot: null }],
     );
@@ -103,7 +104,7 @@ describe('consent', () => {
     );
 
     expect(row).toMatchObject({ id: 'consent-1', status: 'granted' });
-    expect(script.ops).toEqual(['select', 'insert']);
+    expect(script.ops).toEqual(['select', 'select', 'insert']);
     expect(script.writes[0]?.payload).toMatchObject({
       organisationId: ORG_ID,
       subjectUserId: SUBJECT,
@@ -125,6 +126,7 @@ describe('consent', () => {
   it('snapshots the tenant consent wording sealed to the new row', async () => {
     const wording = { version: 2, text: 'I agree to share my records.' };
     script.results.push(
+      [{ id: SUBJECT }], // assertKnownAccount
       [{ consentWording: wording }],
       [{ id: 'consent-2', status: 'granted', wordingSnapshot: 'sealed' }],
     );
@@ -139,6 +141,17 @@ describe('consent', () => {
     expect(sealing.openConsentRows).toHaveBeenCalledWith(ORG_ID, [
       expect.objectContaining({ id: 'consent-2' }),
     ]);
+  });
+
+  it('refuses an account this organisation does not know', async () => {
+    script.results.push([]);
+    await expect(
+      runWithTenantContext(tenantContext(['application:create']), () =>
+        recordConsent({ subjectUserId: OTHER, purpose: 'evidence-handling' }),
+      ),
+    ).rejects.toMatchObject({ code: 'POLICY_DENIED' });
+    expect(script.ops).toEqual(['select']);
+    expect(script.writes).toEqual([]);
   });
 
   it('rejects a blank purpose before writing', async () => {
