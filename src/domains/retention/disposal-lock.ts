@@ -18,15 +18,11 @@ type Tx = Parameters<Parameters<Database['transaction']>[0]>[0];
 
 const LOCK_NOT_AVAILABLE = '55P03';
 
+/** Well inside the 30-second idle limit in src/db/postgres-options.ts. */
+const HEARTBEAT_MS = 10_000;
+
 function lockName(organisationId: string): string {
   return `retention-disposal:${organisationId}`;
-}
-
-/** Sweep side. Exclusive: waits for protections that are mid-commit. */
-export async function lockForDisposal(tx: Tx, organisationId: string): Promise<void> {
-  await tx.execute(
-    sql`select pg_advisory_xact_lock(hashtextextended(${lockName(organisationId)}, 0))`,
-  );
 }
 
 function isLockTimeout(error: unknown): boolean {
@@ -54,5 +50,70 @@ export async function lockAgainstDisposal(tx: Tx, organisationId: string): Promi
     throw new ConcurrencyConflictError(
       'Retention is disposing of records right now. Wait a moment and try again.',
     );
+  }
+}
+
+/** Runs slow work outside the database while the disposal lock stays held. */
+export interface DisposalHold {
+  during(work: (signal: AbortSignal) => Promise<void>): Promise<void>;
+}
+
+/** Never settles. Nothing refers to it afterwards, so it is collected. */
+function park(): Promise<never> {
+  return new Promise<never>(() => undefined);
+}
+
+/**
+ * Sweep side. Runs `dispose` in a transaction that holds the lock exclusively.
+ *
+ * Deleting files leaves the transaction idle, and an idle session is closed
+ * after 30 seconds, which would release the lock mid-deletion. `hold.during`
+ * queries the session every few seconds to prevent that.
+ *
+ * If the session is lost anyway, the transaction rejects at once and `signal`
+ * cancels the deletion. `dispose` must then never touch the session again: the
+ * driver throws an uncaught error for any query on a closed connection, even
+ * the rollback it sends when the callback fails. So the callback is parked. Its
+ * result no longer matters, because the caller already has the rejection.
+ */
+export async function withDisposalLock<T>(
+  db: Pick<Database, 'transaction'>,
+  organisationId: string,
+  dispose: (tx: Tx, hold: DisposalHold) => Promise<T>,
+  heartbeatMs: number = HEARTBEAT_MS,
+): Promise<T> {
+  const ended = new AbortController();
+  try {
+    return await db.transaction(async (tx) => {
+      // Waits for protections that are mid-commit.
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtextextended(${lockName(organisationId)}, 0))`,
+      );
+      const hold: DisposalHold = {
+        async during(work) {
+          const beat: { pending: Promise<unknown> } = { pending: Promise.resolve() };
+          const timer = setInterval(() => {
+            // A failure ends the session, which aborts `ended`.
+            beat.pending = tx.execute(sql`select 1`).catch(() => undefined);
+          }, heartbeatMs);
+          const stop = () => clearInterval(timer);
+          ended.signal.addEventListener('abort', stop, { once: true });
+          try {
+            await work(ended.signal);
+          } catch (error) {
+            if (ended.signal.aborted) await park();
+            throw error;
+          } finally {
+            stop();
+            await beat.pending;
+          }
+          if (ended.signal.aborted) await park();
+        },
+      };
+      return dispose(tx, hold);
+    });
+  } catch (error) {
+    ended.abort(error);
+    throw error;
   }
 }

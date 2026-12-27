@@ -502,18 +502,27 @@ interface ListedVersion {
  * `DeleteObject` without a version id only adds a delete marker on a versioned
  * bucket, so the bytes remain. This lists versions and deletes each version id.
  * It throws if any version remains or the API returns a per-key error, so the
- * caller can audit the failure and retry. A missing key is success.
+ * caller can audit the failure and retry. A missing key is success. Aborting
+ * `signal` cancels the request in flight and sends no more.
  */
-export async function deleteAllObjectVersions(params: {
-  bucket: string;
-  key: string;
-  client?: S3Client;
-}): Promise<void> {
+export async function deleteAllObjectVersions(
+  params: {
+    bucket: string;
+    key: string;
+    client?: S3Client;
+  },
+  options: { signal?: AbortSignal } = {},
+): Promise<void> {
   if (!params.key) throw new Error('deleteAllObjectVersions requires a key');
   const api = params.client ?? s3;
 
   for (let pass = 0; pass < VERSION_DELETE_PASSES; pass += 1) {
-    const versionIds = await listVersionIds(api, params.bucket, params.key);
+    const versionIds = await listVersionIds(
+      api,
+      params.bucket,
+      params.key,
+      options.signal,
+    );
     if (versionIds.length === 0) return;
     for (let offset = 0; offset < versionIds.length; offset += VERSION_DELETE_LIMIT) {
       const chunk = versionIds.slice(offset, offset + VERSION_DELETE_LIMIT);
@@ -528,6 +537,7 @@ export async function deleteAllObjectVersions(params: {
             Quiet: false,
           },
         }),
+        ...abortOptions(options.signal),
       )) as { Errors?: Array<{ Key?: string; VersionId?: string; Message?: string }> };
       const errors = result.Errors ?? [];
       if (errors.length > 0) {
@@ -539,16 +549,26 @@ export async function deleteAllObjectVersions(params: {
     }
   }
 
-  const remaining = await listVersionIds(api, params.bucket, params.key);
+  const remaining = await listVersionIds(api, params.bucket, params.key, options.signal);
   if (remaining.length > 0) {
     throw new Error(`Object versions remain for ${params.key}`);
   }
+}
+
+/** Stop before the next request, and cancel one in flight, once `signal` aborts. */
+function abortOptions(
+  signal: AbortSignal | undefined,
+): [] | [{ abortSignal: AbortSignal }] {
+  if (!signal) return [];
+  signal.throwIfAborted();
+  return [{ abortSignal: signal }];
 }
 
 async function listVersionIds(
   api: S3Client,
   bucket: string,
   key: string,
+  signal?: AbortSignal,
 ): Promise<string[]> {
   const versionIds: string[] = [];
   let keyMarker: string | undefined;
@@ -561,6 +581,7 @@ async function listVersionIds(
         KeyMarker: keyMarker,
         VersionIdMarker: versionIdMarker,
       }),
+      ...abortOptions(signal),
     )) as {
       Versions?: ListedVersion[];
       DeleteMarkers?: ListedVersion[];

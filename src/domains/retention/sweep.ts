@@ -61,7 +61,7 @@ import {
   EVIDENCE_BUCKET,
   QUARANTINE_BUCKET,
 } from '@/lib/storage/s3';
-import { lockForDisposal } from './disposal-lock';
+import { withDisposalLock, type DisposalHold } from './disposal-lock';
 import {
   disposalAuthorityVerified,
   sweepBlockReason,
@@ -447,19 +447,16 @@ interface ObjectTarget {
   key: string;
 }
 
-/**
- * Delete stored files while the disposal lock is held. The query before each
- * file keeps the transaction inside the idle timeout, and throws if the session
- * and its lock were lost, so no further file is deleted unprotected.
- */
-async function deleteTargets(tx: Tx, targets: ObjectTarget[]): Promise<void> {
+/** Delete stored files. Losing the disposal lock cancels the one in progress. */
+async function deleteTargets(hold: DisposalHold, targets: ObjectTarget[]): Promise<void> {
   const seen = new Set<string>();
   for (const target of targets) {
     const token = `${target.bucket}\n${target.key}`;
     if (seen.has(token)) continue;
     seen.add(token);
-    await tx.execute(sql`select 1`);
-    await deleteAllObjectVersions({ bucket: target.bucket, key: target.key });
+    await hold.during((signal) =>
+      deleteAllObjectVersions({ bucket: target.bucket, key: target.key }, { signal }),
+    );
   }
 }
 
@@ -1576,10 +1573,9 @@ async function disposeUnderLock(
     applicationId: string | null;
   },
   authorityVerified: boolean,
-  dispose: (tx: Tx) => Promise<void>,
+  dispose: (tx: Tx, hold: DisposalHold) => Promise<void>,
 ): Promise<'actioned' | 'skipped'> {
-  return scope.db.transaction(async (tx): Promise<'actioned' | 'skipped'> => {
-    await lockForDisposal(tx, organisationId);
+  return withDisposalLock(scope.db, organisationId, async (tx, hold) => {
     if (
       await disposalBlocked(tx, organisationId, record.applicationId, authorityVerified)
     ) {
@@ -1588,7 +1584,7 @@ async function disposeUnderLock(
     if (!(await stillUnprotected(tx, organisationId, record.resourceType, record.id))) {
       return 'skipped';
     }
-    await dispose(tx);
+    await dispose(tx, hold);
     return 'actioned';
   });
 }
@@ -1608,9 +1604,9 @@ async function disposeApplication(
     organisationId,
     { resourceType: 'application', id: applicationId, applicationId },
     authorityVerified,
-    async (tx) => {
+    async (tx, hold) => {
       await deleteTargets(
-        tx,
+        hold,
         await applicationObjectTargets(tx, organisationId, applicationId),
       );
       if (policy.action === 'anonymise') {
@@ -1895,9 +1891,9 @@ async function hardDeleteOneApplication(
     organisationId,
     { resourceType: 'application', id: applicationId, applicationId },
     authorityVerified,
-    async (tx) => {
+    async (tx, hold) => {
       await deleteTargets(
-        tx,
+        hold,
         await applicationObjectTargets(tx, organisationId, applicationId),
       );
       await hardDeleteApplication(tx, organisationId, applicationId);
@@ -1944,8 +1940,8 @@ async function disposeEvidence(
     input.organisationId,
     { resourceType: 'evidence', id: evidenceId, applicationId: row.applicationId },
     authorityVerified,
-    async (tx) => {
-      await deleteTargets(tx, row.targets);
+    async (tx, hold) => {
+      await deleteTargets(hold, row.targets);
       if (policy.action === 'anonymise') {
         await tx
           .update(evidence)
@@ -1994,8 +1990,8 @@ async function hardDeleteOneEvidence(
     input.organisationId,
     { resourceType: 'evidence', id: evidenceId, applicationId: row.applicationId },
     authorityVerified,
-    async (tx) => {
-      await deleteTargets(tx, row.targets);
+    async (tx, hold) => {
+      await deleteTargets(hold, row.targets);
       await tx
         .delete(evidence)
         .where(
