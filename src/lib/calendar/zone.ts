@@ -138,8 +138,13 @@ const WINDOWS_ZONES: Readonly<Record<string, string>> = {
  */
 export function zoneFormatterFor(name: string): Intl.DateTimeFormat | null {
   const zone = name.trim();
-  return (
-    createZoneFormatter(WINDOWS_ZONES[zone] ?? zone) ??
-    createZoneFormatter(/[A-Za-z_]+\/[A-Za-z_]+$/.exec(zone)?.[0])
-  );
+  const known = createZoneFormatter(WINDOWS_ZONES[zone] ?? zone);
+  if (known) return known;
+  // `/vendor.example/America/Argentina/Buenos_Aires`: longest ending first.
+  const segments = zone.split('/').filter(Boolean);
+  for (let from = 1; from < segments.length - 1; from += 1) {
+    const formatter = createZoneFormatter(segments.slice(from).join('/'));
+    if (formatter) return formatter;
+  }
+  return null;
 }

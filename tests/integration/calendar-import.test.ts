@@ -61,6 +61,17 @@ integration('calendar import', () => {
   const userId = randomUUID();
   let close: (() => Promise<void>) | undefined;
 
+  const context = {
+    organisationId,
+    userId,
+    membershipId: randomUUID(),
+    permissions: new Set(['meeting:create']),
+    roles: ['integration-tester'],
+    sessionId: randomUUID(),
+    correlationId: randomUUID(),
+    requestId: randomUUID(),
+  } as TenantContext;
+
   beforeAll(async () => {
     const { db, sqlClient } = await import('@/db/client');
     const { organisations, users } = await import('@/db/schema');
@@ -85,17 +96,6 @@ integration('calendar import', () => {
     const { meetings } = await import('@/db/schema');
     const { runWithTenantContext } = await import('@/lib/tenancy/context');
     const { importMeetingsFromIcs } = await import('@/domains/meetings');
-    const context = {
-      organisationId,
-      userId,
-      membershipId: randomUUID(),
-      permissions: new Set(['meeting:create']),
-      roles: ['integration-tester'],
-      sessionId: randomUUID(),
-      correlationId: randomUUID(),
-      requestId: randomUUID(),
-    } as TenantContext;
-
     const result = await runWithTenantContext(context, () =>
       importMeetingsFromIcs(OUTLOOK),
     );
@@ -128,5 +128,25 @@ integration('calendar import', () => {
       },
     ]);
     expect(result).toEqual({ created: 2, cancelled: 1, unreadable: 1, repeating: 1 });
+  }, 30_000);
+
+  it('saves nothing when one meeting cannot be saved', async () => {
+    const { db } = await import('@/db/client');
+    const { auditEvents, meetings } = await import('@/db/schema');
+    const { runWithTenantContext } = await import('@/lib/tenancy/context');
+    const { importMeetingsFromIcs } = await import('@/domains/meetings');
+    const count = async () => [
+      await db.$count(meetings, eq(meetings.organisationId, organisationId)),
+      await db.$count(auditEvents, eq(auditEvents.organisationId, organisationId)),
+    ];
+    const before = await count();
+    // Postgres refuses a null character in text, so the second insert fails.
+    const event = (title: string) =>
+      `BEGIN:VEVENT\nDTSTART:20270201T100000Z\nSUMMARY:${title}\nEND:VEVENT\n`;
+    const file = `BEGIN:VCALENDAR\n${event('First')}${event('Bad \u0000 title')}END:VCALENDAR`;
+    await expect(
+      runWithTenantContext(context, () => importMeetingsFromIcs(file)),
+    ).rejects.toThrow();
+    expect(await count()).toEqual(before);
   }, 30_000);
 });

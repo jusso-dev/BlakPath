@@ -139,6 +139,12 @@ describe('ics time zones', () => {
       '2027-01-31T23:00:00.000Z',
     ],
     ['TZID=/example.org/Australia/Perth', '20270201T100000', '2027-02-01T02:00:00.000Z'],
+    [
+      'TZID=/example.org/America/Argentina/Buenos_Aires',
+      '20270201T100000',
+      '2027-02-01T13:00:00.000Z',
+    ],
+    ['TZID=/example.org/Etc/GMT+10', '20270201T100000', '2027-02-01T20:00:00.000Z'],
     // `Z` is always UTC, whatever the parameter says.
     ['TZID=Australia/Sydney', '20270201T100000Z', '2027-02-01T10:00:00.000Z'],
   ])('reads %s %s', (parameter, value, expected) => {
@@ -156,9 +162,37 @@ describe('ics time zones', () => {
     );
   });
 
-  it('leaves out an event in an unknown zone rather than guess', () => {
-    const ics = file(['DTSTART;TZID=Custom Zone 1:20270201T100000']);
-    expect(parseIcs(ics)).toEqual({ events: [], unreadable: 1 });
+  it.each([
+    ['its zone is unknown', ['DTSTART;TZID=Custom Zone 1:20270201T100000'], []],
+    [
+      'the file names an unknown zone',
+      ['DTSTART:20270201T100000'],
+      ['X-WR-TIMEZONE:Custom Zone 1'],
+    ],
+    [
+      'its end cannot be read',
+      ['DTSTART:20270201T100000Z', 'DTEND;TZID=Custom Zone 1:20270201T220000'],
+      [],
+    ],
+    ['its date does not exist', ['DTSTART;TZID=Australia/Sydney:20270231T100000'], []],
+    ['its time does not exist', ['DTSTART:20270201T250000Z'], []],
+  ])('leaves out an event, without guessing, when %s', (_reason, lines, header) => {
+    expect(
+      parseIcs(file(lines, header), { defaultTimeZone: 'Australia/Sydney' }),
+    ).toEqual({
+      events: [],
+      unreadable: 1,
+    });
+  });
+
+  it('still reads exact times in a file that names an unknown zone', () => {
+    const header = ['X-WR-TIMEZONE:Custom Zone 1'];
+    expect(startOf(file(['DTSTART:20270201T100000Z'], header))).toBe(
+      '2027-02-01T10:00:00.000Z',
+    );
+    expect(startOf(file(['DTSTART;TZID=Australia/Perth:20270201T100000'], header))).toBe(
+      '2027-02-01T02:00:00.000Z',
+    );
   });
 
   it('keeps the notes when the event has a reminder', () => {

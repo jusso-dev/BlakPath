@@ -166,7 +166,7 @@ function unfoldLines(text: string): string[] {
  * Parse an iCalendar date-time: UTC (`...Z`), local (`YYYYMMDDTHHMMSS`) or
  * date-only (`YYYYMMDD`, the start of that day). A value without `Z` is
  * wall-clock time in `zone`, or UTC when no zone is given. Returns null if
- * unparseable.
+ * unparseable, or for a date that does not exist, such as 31 February.
  */
 export function parseIcsDate(
   value: string,
@@ -179,10 +179,18 @@ export function parseIcsDate(
   const [year, month, day, hour, minute, second] = match
     .slice(1, 7)
     .map((part) => Number(part ?? 0)) as [number, number, number, number, number, number];
+  const utc = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  // `Date.UTC` rolls an impossible field over into the next one.
+  const exists =
+    utc.getUTCMonth() === month - 1 &&
+    utc.getUTCDate() === day &&
+    utc.getUTCHours() === hour &&
+    utc.getUTCMinutes() === minute;
+  if (!exists) return null;
   if (zone && !match[7]) {
     return wallTimeToUtc({ year, month, day, hour, minute, second }, 0, zone);
   }
-  return new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  return utc;
 }
 
 /** Index of the first `char` outside double quotes, or -1. */
@@ -213,14 +221,15 @@ function splitProperty(line: string): { name: string; value: string; tzid?: stri
 
 export interface ParsedIcs {
   events: ParsedIcsEvent[];
-  /** Events left out because their start is missing or its zone is unknown. */
+  /** Events left out because the start is missing, or a time cannot be read. */
   unreadable: number;
 }
 
 /**
  * Parse an .ics document into events. One bad entry never rejects an
  * otherwise-valid file: it is left out and counted. Times without a zone use the
- * file's own `X-WR-TIMEZONE`, or `defaultTimeZone`.
+ * file's own `X-WR-TIMEZONE`, or `defaultTimeZone` when it names none. A zone that
+ * is not recognised has no knowable time, and a wrong time is worse than none.
  */
 export function parseIcs(
   text: string,
@@ -232,20 +241,18 @@ export function parseIcs(
 
   const fileZone = lines
     .map(splitProperty)
-    .find((property) => property.name === 'X-WR-TIMEZONE');
-  const floating =
-    (fileZone ? zoneFormatterFor(fileZone.value) : null) ??
-    zoneFormatterFor(options.defaultTimeZone ?? 'UTC');
+    .find((property) => property.name === 'X-WR-TIMEZONE')
+    ?.value.trim();
   const zones = new Map<string, Intl.DateTimeFormat | null>();
   const readDate = (value: string, tzid: string | undefined): Date | null => {
-    if (!tzid || value.trim().endsWith('Z')) return parseIcsDate(value, floating);
-    let zone = zones.get(tzid);
+    if (value.trim().endsWith('Z')) return parseIcsDate(value);
+    const name = tzid || fileZone || options.defaultTimeZone || 'UTC';
+    let zone = zones.get(name);
     if (zone === undefined) {
-      zone = zoneFormatterFor(tzid);
-      zones.set(tzid, zone);
+      zone = zoneFormatterFor(name);
+      zones.set(name, zone);
     }
-    // An unknown zone has no knowable time, and a wrong one is worse than none.
-    return zone ? parseIcsDate(value, zone) : null;
+    return zone && parseIcsDate(value, zone);
   };
 
   let inEvent = false;
@@ -273,7 +280,8 @@ export function parseIcs(
     }
     if (trimmed === 'END:VEVENT') {
       inEvent = false;
-      if (current.start) {
+      // `end` is null when the file gives one that cannot be read.
+      if (current.start && current.end !== null) {
         events.push({
           ...(current.uid ? { uid: current.uid } : {}),
           start: current.start,

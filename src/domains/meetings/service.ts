@@ -812,7 +812,8 @@ export interface MeetingImportResult {
 /**
  * Create meetings from an uploaded `.ics`. Each VEVENT that is going ahead and has
  * a readable start becomes a scheduled meeting. Everything left out is counted, so
- * the person importing can check it. Requires `meeting:create`.
+ * the person importing can check it. All or nothing: a failure saves none, so the
+ * file can be imported again without duplicates. Requires `meeting:create`.
  */
 export async function importMeetingsFromIcs(
   icsText: string,
@@ -826,9 +827,8 @@ export async function importMeetingsFromIcs(
   const going = events.filter((event) => event.status !== 'CANCELLED');
 
   const scope = currentScope();
-  let created = 0;
-  for (const event of going) {
-    await scope.db.transaction(async (tx) => {
+  await scope.db.transaction(async (tx) => {
+    for (const event of going) {
       const inserted = await tx
         .insert(meetings)
         .values(
@@ -855,12 +855,11 @@ export async function importMeetingsFromIcs(
         },
         tx,
       );
-    });
-    created += 1;
-  }
+    }
+  });
 
   return {
-    created,
+    created: going.length,
     cancelled: events.length - going.length,
     unreadable,
     repeating: going.filter((event) => event.rrule).length,
