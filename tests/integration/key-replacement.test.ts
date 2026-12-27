@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as queue from './helpers/fake-queue';
 
 /**
  * Replacing an organisation's CMK against real Postgres: every stored field
@@ -15,6 +16,10 @@ const copyObjectUnderKey = vi.hoisted(() =>
   vi.fn(async (_client: unknown, _params: { bucket: string; key: string }) => undefined),
 );
 vi.mock('@/lib/storage/object-rewrap', () => ({ copyObjectUnderKey }));
+vi.mock('@/lib/queues', async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  ...(await import('./helpers/fake-queue')).fakeQueue,
+}));
 
 const NEXT_ARN =
   'arn:aws:kms:ap-southeast-2:333333333333:key/cccccccc-dddd-4eee-8fff-000000000001';
@@ -190,6 +195,70 @@ integration('organisation key replacement', () => {
     expect(await store.countUnder(NEXT_ARN)).toBe(4);
     expect(await openAll(ids)).toEqual(expected);
     expect(await runtime.blindIndex(ids.organisationId, SECRET.name)).toBe(index);
+  });
+
+  describe('when its job does not finish', () => {
+    beforeEach(() => queue.jobs.clear());
+
+    const replace = (organisationId: string) =>
+      runtime.keys.replaceOrganisationKey({
+        organisationId,
+        kmsKeyArn: NEXT_ARN,
+        correlationId: randomUUID(),
+      });
+    const resume = (organisationId: string, minutesFromNow = 0) =>
+      runtime.keys.resumeKeyReplacement({
+        organisationId,
+        correlationId: randomUUID(),
+        now: new Date(Date.now() + minutesFromNow * 60_000),
+      });
+    const work = (id: string) =>
+      queue.runJob(id, async ({ data }) => {
+        await runtime.keys.processOrganisationKeyRewrap({
+          organisationId: data.organisationId ?? '',
+          rewrapId: data.rewrapId ?? '',
+        });
+      });
+    const previousKey = async (organisationId: string) =>
+      (await runtime.keys.getOrganisationKey(organisationId))?.previousKmsKeyArn;
+
+    it('starts a replacement the queue missed', async () => {
+      const ids = await seed();
+      queue.addJob.mockRejectedValueOnce(new Error('queue down'));
+      const { rewrapId } = await replace(ids.organisationId);
+      expect(queue.jobs.size).toBe(0);
+
+      expect(await resume(ids.organisationId)).toBe(true);
+      // Its job is waiting now, so it is not queued twice.
+      expect(await resume(ids.organisationId)).toBe(false);
+      await work(`key-rewrap-${rewrapId}`);
+      expect(await previousKey(ids.organisationId)).toBeNull();
+      expect(await openAll(ids)).toEqual(expected);
+      expect(await resume(ids.organisationId)).toBe(false);
+    });
+
+    it('tries again an hour after every attempt failed', async () => {
+      const ids = await seed();
+      const { rewrapId } = await replace(ids.organisationId);
+      const id = `key-rewrap-${rewrapId}`;
+      await queue.runJob(id, async () => {
+        throw new Error('KMS unavailable');
+      });
+      expect(await resume(ids.organisationId, 30)).toBe(false);
+      expect(await previousKey(ids.organisationId)).not.toBeNull();
+      expect(await resume(ids.organisationId, 61)).toBe(true);
+      await work(id);
+      expect(await previousKey(ids.organisationId)).toBeNull();
+    });
+
+    it('does nothing for an organisation that is not replacing its key', async () => {
+      const replacing = await seed();
+      const other = await seed();
+      queue.addJob.mockRejectedValueOnce(new Error('queue down'));
+      await replace(replacing.organisationId);
+      expect(await resume(other.organisationId)).toBe(false);
+      expect(queue.jobs.size).toBe(0);
+    });
   });
 
   it('resumes from any item and never overwrites a newer edit', async () => {

@@ -27,6 +27,8 @@ const deps = vi.hoisted(() => ({
   deliverLetter: vi.fn(async () => undefined),
   sweepWaitingInvitations: vi.fn(async () => ({ queued: 0 })),
   processOrganisationKeyRewrap: vi.fn(async (): Promise<unknown> => null),
+  resumeKeyReplacement: vi.fn(async () => false),
+  checkTenantKeyHealth: vi.fn(async () => undefined),
   sendEmail: vi.fn(async () => undefined),
   deliverInvitationEmail: vi.fn(async () => undefined),
   openCorrespondence: vi.fn(
@@ -71,6 +73,10 @@ vi.mock('@/domains/correspondence/delivery', () => ({
 }));
 vi.mock('@/domains/organisation-keys/rewrap-job', () => ({
   processOrganisationKeyRewrap: deps.processOrganisationKeyRewrap,
+  resumeKeyReplacement: deps.resumeKeyReplacement,
+}));
+vi.mock('@/domains/organisation-keys/health', () => ({
+  checkTenantKeyHealth: deps.checkTenantKeyHealth,
 }));
 vi.mock('@/lib/email/mailer', () => ({ sendEmail: deps.sendEmail }));
 vi.mock('@/lib/email/invitation-delivery', async (importOriginal) => ({
@@ -489,6 +495,17 @@ describe('worker processors', () => {
     const tenant = { organisationId: 'org-1', correlationId: 'corr-1' };
     expect(deps.sweepWaitingLetters).toHaveBeenCalledWith(tenant);
     expect(deps.sweepWaitingInvitations).toHaveBeenCalledWith(tenant);
+  });
+
+  it('restarts a stalled key replacement even when the health check fails', async () => {
+    deps.checkTenantKeyHealth.mockRejectedValueOnce(new Error('KMS unavailable'));
+    await expect(
+      PROCESSORS[QueueName.KeyHealth](job({}), asLogger(logger())),
+    ).rejects.toThrow(/KMS unavailable/);
+    expect(deps.resumeKeyReplacement).toHaveBeenCalledWith({
+      organisationId: 'org-1',
+      correlationId: 'corr-1',
+    });
   });
 
   it('delivers a case letter through its own path, not as plain mail', async () => {

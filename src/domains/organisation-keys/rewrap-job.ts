@@ -1,4 +1,4 @@
-import { eq } from 'drizzle-orm';
+import { and, desc, eq } from 'drizzle-orm';
 import { db, type Database } from '@/db/client';
 import { organisationKeyRewraps, organisationKeys } from '@/db/schema';
 import { recordPlatformAudit } from '@/domains/audit';
@@ -11,7 +11,9 @@ import {
   type ObjectRewrapStore,
   type RewrapState,
 } from '@/lib/encryption/rewrap';
+import { logger } from '@/lib/observability/logger';
 import { addJob, QueueName, type TenantJob } from '@/lib/queues';
+import { clearFinishedJob } from '@/lib/queues/requeue';
 import { rotateOrganisationKey, type KeyReplacement } from './service';
 import { fieldStoreFor, objectStoreFor } from './rewrap-stores';
 
@@ -254,6 +256,11 @@ export async function processOrganisationKeyRewrap(input: {
   }
 }
 
+/** `-`, not `:`, so it is also the id the queue stores (see `addJob`). */
+function rewrapJobId(rewrapId: string): string {
+  return `key-rewrap-${rewrapId}`;
+}
+
 export async function enqueueKeyRewrap(input: {
   organisationId: string;
   rewrapId: string;
@@ -265,12 +272,15 @@ export async function enqueueKeyRewrap(input: {
     rewrapId: input.rewrapId,
   };
   await addJob(QueueName.KeyRewrap, 'rewrap', payload, {
-    jobId: `key-rewrap:${input.rewrapId}`,
+    jobId: rewrapJobId(input.rewrapId),
     delay: REWRAP_START_DELAY_MS,
   });
 }
 
-/** Record the replacement, then queue the re-wrap. */
+/**
+ * Record the replacement, then queue the re-wrap. The replacement stands even if
+ * the queue is unavailable: `resumeKeyReplacement` queues it later.
+ */
 export async function replaceOrganisationKey(input: {
   organisationId: string;
   kmsKeyArn: string;
@@ -282,12 +292,54 @@ export async function replaceOrganisationKey(input: {
     input.kmsKeyArn,
     input.database,
   );
-  await enqueueKeyRewrap({
-    organisationId: input.organisationId,
-    rewrapId: replaced.rewrapId,
-    correlationId: input.correlationId,
-  });
+  try {
+    await enqueueKeyRewrap({
+      organisationId: input.organisationId,
+      rewrapId: replaced.rewrapId,
+      correlationId: input.correlationId,
+    });
+  } catch (err) {
+    logger.error(
+      { err, organisationId: input.organisationId, rewrapId: replaced.rewrapId },
+      'key re-wrap not queued; left for the key health check',
+    );
+  }
   return replaced;
+}
+
+/**
+ * Queue an unfinished re-wrap again when its job was lost or used up its
+ * attempts. It continues from the last checkpoint. Without this the old key could
+ * never be retired, because a second replacement is refused while one is running.
+ * Returns whether a job was queued.
+ */
+export async function resumeKeyReplacement(input: {
+  organisationId: string;
+  correlationId: string;
+  now?: Date;
+}): Promise<boolean> {
+  const { organisationId, correlationId } = input;
+  const [running] = await db
+    .select({ id: organisationKeyRewraps.id })
+    .from(organisationKeyRewraps)
+    .where(
+      and(
+        eq(organisationKeyRewraps.organisationId, organisationId),
+        eq(organisationKeyRewraps.status, 'running'),
+      ),
+    )
+    .orderBy(desc(organisationKeyRewraps.startedAt))
+    .limit(1);
+  if (!running) return false;
+  const free = await clearFinishedJob(
+    QueueName.KeyRewrap,
+    rewrapJobId(running.id),
+    input.now ?? new Date(),
+  );
+  if (!free) return false;
+  await enqueueKeyRewrap({ organisationId, rewrapId: running.id, correlationId });
+  logger.warn({ organisationId, rewrapId: running.id }, 'key re-wrap queued again');
+  return true;
 }
 
 export { emptyRewrapState };

@@ -76,7 +76,9 @@ key usage check below has passed.
    cannot pretend that rotation happened and the copy fails closed.
 3. Checkpoints the cursor and counts after each saved item. Killing the worker
    loses at most the item in flight. The next attempt resumes. `last_error` is
-   an error name, not a payload.
+   an error name, not a payload. If the job is lost or uses up its attempts, the
+   key health job (every `KEY_HEALTH_INTERVAL_MS`, default 5 min) queues it
+   again, at most hourly after a failure.
 4. Counts the fields still wrapped by the old CMK and walks them again if there
    are any. `previous_kms_key_arn` is cleared only at 0. Completion then audits
    `key.rewrap_completed` once.
