@@ -345,6 +345,7 @@ export const ROUTE_MATRIX: readonly RouteMatrixEntry[] = [
   route('PATCH', '/api/calendar/attendees/[id]', anyOf(ATTENDEE_PATCH), {
     body: { responseStatus: 'accepted' },
   }),
+  route('DELETE', '/api/calendar/attendees/[id]', anyOf(['calendar:update-any'])),
   route('GET', '/api/calendar/events', anyOf(CALENDAR_READ), {
     allowRole: 'intake-officer',
     allowProbe: true,
@@ -354,11 +355,17 @@ export const ROUTE_MATRIX: readonly RouteMatrixEntry[] = [
     allowProbe: true,
     body: CALENDAR_BODY,
   }),
+  route('GET', '/api/calendar/events/[id]', anyOf(CALENDAR_READ)),
   route('PATCH', '/api/calendar/events/[id]', anyOf(['calendar:update-any'])),
   route('DELETE', '/api/calendar/events/[id]', anyOf(['calendar:delete-any'])),
   route('POST', '/api/calendar/events/[id]/attendees', anyOf(['calendar:update-any'])),
   route('POST', '/api/calendar/events/[id]/invite', anyOf(['calendar:update-any'])),
   route('POST', '/api/calendar/events/[id]/reminders', anyOf(['calendar:update-any'])),
+  route(
+    'DELETE',
+    '/api/calendar/events/[id]/reminders/[reminderId]',
+    anyOf(['calendar:update-any']),
+  ),
   route('POST', '/api/calendar/import', anyOf(['meeting:create']), {
     body: { ics: 'BEGIN:VCALENDAR' },
   }),

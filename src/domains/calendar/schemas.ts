@@ -2,6 +2,34 @@ import { z } from 'zod';
 
 /** Input validation for calendar domain (zod v4). */
 
+const isoDateParamSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .transform((value, ctx) => {
+    const parsed = new Date(value);
+    if (Number.isNaN(parsed.getTime())) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'Must be a valid ISO date or timestamp.',
+      });
+      return z.NEVER;
+    }
+    return parsed;
+  });
+
+export const calendarRangeQuerySchema = z
+  .object({
+    from: isoDateParamSchema.optional(),
+    to: isoDateParamSchema.optional(),
+  })
+  .refine((v) => !v.from || !v.to || v.to >= v.from, {
+    message: 'Range end must be on or after range start.',
+    path: ['to'],
+  });
+export type CalendarRangeQuery = z.output<typeof calendarRangeQuerySchema>;
+
 const exdateSchema = z
   .string()
   .trim()
@@ -75,14 +103,22 @@ export const updateCalendarEventSchema = z
     {
       message: 'At least one field must change.',
     },
-  );
+  )
+  .refine((v) => !v.startAt || !v.endAt || v.endAt > v.startAt, {
+    message: 'Event must end after it starts.',
+    path: ['endAt'],
+  });
 export type UpdateCalendarEventInput = z.input<typeof updateCalendarEventSchema>;
 
-export const addAttendeeSchema = z.object({
-  userId: z.uuid().optional(),
-  email: z.email().max(320).optional(),
-  displayName: z.string().trim().max(200).optional(),
-});
+export const addAttendeeSchema = z
+  .object({
+    userId: z.uuid().optional(),
+    email: z.email().max(320).optional(),
+    displayName: z.string().trim().max(200).optional(),
+  })
+  .refine((v) => Boolean(v.userId || v.email), {
+    message: 'Provide an attendee user or email address.',
+  });
 export type AddAttendeeInput = z.input<typeof addAttendeeSchema>;
 
 export const addReminderSchema = z.object({

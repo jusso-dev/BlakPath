@@ -1,9 +1,12 @@
 import { and, asc, eq, gte, isNull, lte, or } from 'drizzle-orm';
+import { z, ZodError } from 'zod';
 import {
   calendarEventAttendees,
   calendarEventReminders,
   calendarEvents,
   featureFlags,
+  meetings,
+  memberships,
 } from '@/db/schema';
 import { currentScope, scopeFor } from '@/db/tenant-db';
 import { expectRow } from '@/db/expect-row';
@@ -37,10 +40,25 @@ import { CalendarConflictError } from './errors';
  */
 
 export type CalendarEventRow = typeof calendarEvents.$inferSelect;
+export type CalendarEventAttendeeRow = typeof calendarEventAttendees.$inferSelect;
+export type CalendarEventReminderRow = typeof calendarEventReminders.$inferSelect;
+
+export interface CalendarEventDetails {
+  event: CalendarEventRow;
+  attendees: CalendarEventAttendeeRow[];
+  reminders: CalendarEventReminderRow[];
+}
 
 const CALENDAR_READ = ['calendar:read-any', 'meeting:pack-access'] as const;
+const MAX_REMINDER_LEAD_MS = 7 * 24 * 3_600_000;
+const uuidSchema = z.uuid();
+
+function isUuid(value: string): boolean {
+  return uuidSchema.safeParse(value).success;
+}
 
 async function loadEvent(id: string): Promise<CalendarEventRow | null> {
+  if (!isUuid(id)) return null;
   const scope = currentScope();
   const rows = await scope.db
     .select()
@@ -54,6 +72,46 @@ async function loadEvent(id: string): Promise<CalendarEventRow | null> {
     )
     .limit(1);
   return scope.assertOwned(rows[0]) ?? null;
+}
+
+export async function getCalendarEventDetails(
+  eventId: string,
+): Promise<CalendarEventDetails> {
+  const ctx = requireTenantContext();
+  requireAny(subjectFromContext(ctx), CALENDAR_READ);
+  const event = await loadEvent(eventId);
+  if (!event) throw new AuthorizationError('POLICY_DENIED');
+  const scope = currentScope();
+  const [attendees, reminders] = await Promise.all([
+    scope.db
+      .select()
+      .from(calendarEventAttendees)
+      .where(
+        scope.where(
+          calendarEventAttendees.organisationId,
+          eq(calendarEventAttendees.eventId, eventId),
+        ),
+      )
+      .orderBy(asc(calendarEventAttendees.createdAt))
+      .limit(100),
+    scope.db
+      .select()
+      .from(calendarEventReminders)
+      .where(
+        scope.where(
+          calendarEventReminders.organisationId,
+          eq(calendarEventReminders.eventId, eventId),
+        ),
+      )
+      .orderBy(
+        asc(calendarEventReminders.minutesBefore),
+        asc(calendarEventReminders.createdAt),
+      )
+      .limit(50),
+  ]);
+  for (const attendee of attendees) scope.assertOwned(attendee);
+  for (const reminder of reminders) scope.assertOwned(reminder);
+  return { event, attendees, reminders };
 }
 
 /** Warn when same resource overlaps another scheduled event. */
@@ -127,6 +185,16 @@ export async function createCalendarEvent(
   requirePermission(subjectFromContext(ctx), 'calendar:create');
   const input = createCalendarEventSchema.parse(raw);
   const scope = currentScope();
+  if (input.meetingId) {
+    const meetingRows = await scope.db
+      .select({ id: meetings.id, organisationId: meetings.organisationId })
+      .from(meetings)
+      .where(scope.where(meetings.organisationId, eq(meetings.id, input.meetingId)))
+      .limit(1);
+    if (!scope.assertOwned(meetingRows[0])) {
+      throw new AuthorizationError('POLICY_DENIED');
+    }
+  }
   // Hard-block check runs BEFORE insert so a rejected booking leaves no row.
   throwIfBlocked(
     await resourceConflicts({
@@ -227,12 +295,23 @@ export async function updateCalendarEvent(
   const input = updateCalendarEventSchema.parse(raw);
   const existing = await loadEvent(id);
   if (!existing) throw new AuthorizationError('POLICY_DENIED');
+  const effectiveStart = input.startAt ?? existing.startAt;
+  const effectiveEnd = input.endAt !== undefined ? input.endAt : existing.endAt;
+  if (effectiveEnd !== null && effectiveEnd <= effectiveStart) {
+    throw new ZodError([
+      {
+        code: 'custom',
+        path: ['endAt'],
+        message: 'Event must end after it starts.',
+      },
+    ]);
+  }
   // Hard-block check runs BEFORE update so a rejected move leaves no change.
   throwIfBlocked(
     await resourceConflicts({
       resource: input.resource !== undefined ? input.resource : existing.resource,
-      start: input.startAt ?? existing.startAt,
-      end: input.endAt !== undefined ? input.endAt : existing.endAt,
+      start: effectiveStart,
+      end: effectiveEnd,
       ignoreId: id,
     }),
     input.force,
@@ -307,19 +386,87 @@ export async function addAttendee(eventId: string, raw: AddAttendeeInput) {
   const event = await loadEvent(eventId);
   if (!event) throw new AuthorizationError('POLICY_DENIED');
   const scope = currentScope();
-  const inserted = await scope.db
-    .insert(calendarEventAttendees)
-    .values(
-      scope.insertValues({
-        eventId,
-        userId: input.userId ?? null,
-        email: input.email ?? null,
-        displayName: input.displayName ?? null,
-        responseStatus: 'needs-action',
-      }),
+  if (input.userId) {
+    const memberRows = await scope.db
+      .select({ id: memberships.id, organisationId: memberships.organisationId })
+      .from(memberships)
+      .where(
+        scope.where(
+          memberships.organisationId,
+          eq(memberships.userId, input.userId),
+          eq(memberships.status, 'active'),
+        ),
+      )
+      .limit(1);
+    if (!scope.assertOwned(memberRows[0])) {
+      throw new AuthorizationError('POLICY_DENIED');
+    }
+  }
+  return scope.db.transaction(async (tx) => {
+    const inserted = await tx
+      .insert(calendarEventAttendees)
+      .values(
+        scope.insertValues({
+          eventId,
+          userId: input.userId ?? null,
+          email: input.email ?? null,
+          displayName: input.displayName ?? null,
+          responseStatus: 'needs-action',
+        }),
+      )
+      .returning();
+    const row = expectRow(inserted[0], 'attendee');
+    await recordAudit(
+      {
+        action: 'calendar.updated',
+        resourceType: 'calendar_event',
+        resourceId: eventId,
+        result: 'success',
+        reason: 'calendar.attendee_added',
+      },
+      tx,
+    );
+    return row;
+  });
+}
+
+export async function removeAttendee(attendeeId: string): Promise<void> {
+  const ctx = requireTenantContext();
+  requirePermission(subjectFromContext(ctx), 'calendar:update-any');
+  if (!isUuid(attendeeId)) throw new AuthorizationError('POLICY_DENIED');
+  const scope = currentScope();
+  const rows = await scope.db
+    .select()
+    .from(calendarEventAttendees)
+    .where(
+      scope.where(
+        calendarEventAttendees.organisationId,
+        eq(calendarEventAttendees.id, attendeeId),
+      ),
     )
-    .returning();
-  return expectRow(inserted[0], 'attendee');
+    .limit(1);
+  const row = scope.assertOwned(rows[0]);
+  if (!row) throw new AuthorizationError('POLICY_DENIED');
+  await scope.db.transaction(async (tx) => {
+    await tx
+      .delete(calendarEventAttendees)
+      .where(
+        scope.where(
+          calendarEventAttendees.organisationId,
+          eq(calendarEventAttendees.id, attendeeId),
+        ),
+      );
+    await recordAudit(
+      {
+        action: 'calendar.updated',
+        resourceType: 'calendar_event',
+        resourceId: row.eventId,
+        result: 'success',
+        reason: 'calendar.attendee_removed',
+      },
+      tx,
+    );
+  });
 }
 
 /**
@@ -347,7 +494,7 @@ export async function inviteAttendees(eventId: string): Promise<{ invited: numbe
   let invited = 0;
   for (const a of attendees) {
     if (!a.email || a.userId) continue;
-    const when = event.startAt.toISOString();
+    const when = formatEventTime(event.startAt, event.timezone);
     await queueTenantEmail({
       organisationId: scope.organisationId,
       correlationId: ctx.correlationId,
@@ -380,31 +527,87 @@ export async function addReminder(eventId: string, raw: AddReminderInput) {
   const event = await loadEvent(eventId);
   if (!event) throw new AuthorizationError('POLICY_DENIED');
   const scope = currentScope();
-  const inserted = await scope.db
-    .insert(calendarEventReminders)
-    .values(
-      scope.insertValues({
-        eventId,
-        minutesBefore: input.minutesBefore,
-        channel: input.channel ?? 'in-app',
-      }),
-    )
-    .returning();
-  return expectRow(inserted[0], 'reminder');
+  return scope.db.transaction(async (tx) => {
+    const inserted = await tx
+      .insert(calendarEventReminders)
+      .values(
+        scope.insertValues({
+          eventId,
+          minutesBefore: input.minutesBefore,
+          channel: input.channel ?? 'in-app',
+        }),
+      )
+      .returning();
+    const row = expectRow(inserted[0], 'reminder');
+    await recordAudit(
+      {
+        action: 'calendar.updated',
+        resourceType: 'calendar_event',
+        resourceId: eventId,
+        result: 'success',
+        reason: 'calendar.reminder_added',
+      },
+      tx,
+    );
+    return row;
+  });
 }
 
-/** Keep `and` import used for future scoped filters. */
+export async function removeReminder(eventId: string, reminderId: string): Promise<void> {
+  const ctx = requireTenantContext();
+  requirePermission(subjectFromContext(ctx), 'calendar:update-any');
+  if (!isUuid(reminderId)) throw new AuthorizationError('POLICY_DENIED');
+  const event = await loadEvent(eventId);
+  if (!event) throw new AuthorizationError('POLICY_DENIED');
+  const scope = currentScope();
+  const rows = await scope.db
+    .select()
+    .from(calendarEventReminders)
+    .where(
+      scope.where(
+        calendarEventReminders.organisationId,
+        eq(calendarEventReminders.eventId, eventId),
+        eq(calendarEventReminders.id, reminderId),
+      ),
+    )
+    .limit(1);
+  const row = scope.assertOwned(rows[0]);
+  if (!row) throw new AuthorizationError('POLICY_DENIED');
+  await scope.db.transaction(async (tx) => {
+    await tx
+      .delete(calendarEventReminders)
+      .where(
+        scope.where(
+          calendarEventReminders.organisationId,
+          eq(calendarEventReminders.eventId, eventId),
+          eq(calendarEventReminders.id, reminderId),
+        ),
+      );
+    await recordAudit(
+      {
+        action: 'calendar.updated',
+        resourceType: 'calendar_event',
+        resourceId: eventId,
+        result: 'success',
+        reason: 'calendar.reminder_removed',
+      },
+      tx,
+    );
+  });
+}
+
 export async function countUpcoming(): Promise<number> {
   const rows = await listCalendarEvents({ from: new Date() });
-  void and;
   return rows.length;
 }
 
-/** RSVP to an event as attendee. Member updates own row; editors update any. */ export async function respondAttendee(
+/** RSVP to an event as attendee. Member updates own row; editors update any. */
+export async function respondAttendee(
   attendeeId: string,
   responseStatus: 'accepted' | 'declined' | 'tentative' | 'needs-action',
 ) {
   const ctx = requireTenantContext();
+  if (!isUuid(attendeeId)) throw new AuthorizationError('POLICY_DENIED');
   const scope = currentScope();
   const rows = await scope.db
     .select()
@@ -427,12 +630,8 @@ export async function countUpcoming(): Promise<number> {
       return false;
     }
   })();
-  if (!canEditAny && row.userId !== ctx.userId) {
-    try {
-      requireAny(subject, CALENDAR_READ);
-    } catch {
-      throw new AuthorizationError('POLICY_DENIED');
-    }
+  if (!canEditAny) {
+    requireAny(subject, CALENDAR_READ);
     if (row.userId !== ctx.userId) throw new AuthorizationError('POLICY_DENIED');
   }
   return scope.db.transaction(async (tx) => {
@@ -464,7 +663,8 @@ export async function countUpcoming(): Promise<number> {
 /**
  * Dispatch due reminders for one tenant. Runs in the worker (explicit scope,
  * no ambient context). A reminder is due when its event starts within
- * [now, now + 24h] and the notify time (start − minutesBefore) has passed.
+ * [now − 2h, now + 7d] (matching the 10,080-minute max lead) and the notify
+ * time (start − minutesBefore) has passed.
  * Each pending reminder notifies every attendee holding a user account via
  * the notification system (which also queues the email copy), then marks the
  * reminder sent so it fires once.
@@ -482,7 +682,7 @@ export async function processReminderSweep(input: {
 }): Promise<{ sent: number }> {
   const { organisationId, correlationId, now: nowRaw } = input;
   const now = nowRaw ?? new Date();
-  const horizon = new Date(now.getTime() + 24 * 3_600_000);
+  const horizon = new Date(now.getTime() + MAX_REMINDER_LEAD_MS);
   const scope = scopeFor(organisationId);
 
   const pending = await scope.db
