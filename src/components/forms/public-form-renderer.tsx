@@ -202,11 +202,13 @@ export function PublicFormRenderer({ token, form }: { token: string; form: Publi
   );
   const [submit, setSubmit] = useState<SubmitState>({ status: 'idle' });
   const [invalidKeys, setInvalidKeys] = useState<ReadonlySet<string>>(new Set());
-  const [draftNote, setDraftNote] = useState<string | null>(() =>
-    form.draft
-      ? `Your answers are saved on this link until ${new Date(form.draft.expiresAt).toLocaleString()}.`
-      : null,
+  const [draftExpiresAt, setDraftExpiresAt] = useState<string | null>(
+    () => form.draft?.expiresAt ?? null,
   );
+  const [draftSavedOnce, setDraftSavedOnce] = useState<boolean>(() =>
+    Boolean(form.draft),
+  );
+  const [draftError, setDraftError] = useState<string | null>(null);
   const [uploadingKeys, setUploadingKeys] = useState<ReadonlySet<string>>(new Set());
   const successRef = useRef<HTMLDivElement>(null);
   const errorRef = useRef<HTMLParagraphElement>(null);
@@ -224,19 +226,18 @@ export function PublicFormRenderer({ token, form }: { token: string; form: Publi
         });
         if (!res.ok) {
           if (!keepalive) {
-            setDraftNote('Your answers could not be saved. Please try again.');
+            setDraftError('Your answers could not be saved. Please try again.');
           }
           return;
         }
         const body = (await res.json()) as { expiresAt?: string };
-        const when = body.expiresAt
-          ? new Date(body.expiresAt).toLocaleString()
-          : 'this link expires';
-        setDraftNote(`Your answers are saved on this link until ${when}.`);
+        setDraftError(null);
+        setDraftSavedOnce(true);
+        setDraftExpiresAt(body.expiresAt ?? null);
         dirty.current = false;
       } catch {
         if (!keepalive) {
-          setDraftNote('Your answers could not be saved. Please try again.');
+          setDraftError('Your answers could not be saved. Please try again.');
         }
       }
     },
@@ -449,9 +450,20 @@ export function PublicFormRenderer({ token, form }: { token: string; form: Publi
             </p>
           ) : null}
 
-          {draftNote ? (
+          {draftError ? (
+            <p role="alert" className="text-destructive text-sm font-medium">
+              {draftError}
+            </p>
+          ) : draftSavedOnce ? (
             <p role="status" className="text-muted-foreground text-sm">
-              {draftNote}
+              {hydrated && draftExpiresAt
+                ? `Your answers are saved on this link until ${new Date(
+                    draftExpiresAt,
+                  ).toLocaleString('en-AU', {
+                    dateStyle: 'medium',
+                    timeStyle: 'short',
+                  })}.`
+                : 'Your answers are saved on this link.'}
             </p>
           ) : null}
 
