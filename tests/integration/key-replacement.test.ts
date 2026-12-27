@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { eq } from 'drizzle-orm';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
  * Replacing an organisation's CMK against real Postgres: every stored field
@@ -9,6 +9,12 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
  */
 const integration =
   process.env.RUN_INTEGRATION === 'true' ? describe.sequential : describe.skip;
+
+// Local storage cannot re-encrypt under a KMS key, so the copy call is recorded.
+const copyObjectUnderKey = vi.hoisted(() =>
+  vi.fn(async (_client: unknown, _params: { bucket: string; key: string }) => undefined),
+);
+vi.mock('@/lib/storage/object-rewrap', () => ({ copyObjectUnderKey }));
 
 const NEXT_ARN =
   'arn:aws:kms:ap-southeast-2:333333333333:key/cccccccc-dddd-4eee-8fff-000000000001';
@@ -225,5 +231,111 @@ integration('organisation key replacement', () => {
     }
     expect(await openAll(ids)).toEqual({ ...expected, clientNotes: 'edited' });
     expect(await store.countUnder(from)).toBe(0);
+  });
+
+  describe('stored files', () => {
+    beforeEach(async () => {
+      copyObjectUnderKey.mockReset();
+      copyObjectUnderKey.mockResolvedValue(undefined);
+      vi.stubEnv('S3_ENDPOINT', undefined);
+      (await import('@/lib/env')).__resetEnvCache();
+    });
+
+    afterAll(async () => {
+      vi.unstubAllEnvs();
+      (await import('@/lib/env')).__resetEnvCache();
+    });
+
+    async function seedFiles() {
+      const { db, schema } = runtime;
+      const ids = await seed();
+      const { organisationId, applicationId } = ids;
+      const key = (name: string) => `${organisationId}/${name}`;
+      await db.insert(schema.evidence).values({
+        organisationId,
+        applicationId,
+        fileName: 'fixture.pdf',
+        declaredContentType: 'application/pdf',
+        sizeBytes: 10,
+        evidenceKey: key('evidence'),
+        quarantineKey: key('quarantine'),
+      });
+      const decisionId = randomUUID();
+      await db.insert(schema.decisions).values({
+        id: decisionId,
+        organisationId,
+        applicationId,
+        proposedOutcome: 'confirmed',
+      });
+      await db.insert(schema.certificates).values({
+        organisationId,
+        applicationId,
+        decisionId,
+        reference: `CERT-${organisationId.slice(0, 8)}`,
+        verificationCode: randomUUID().replace(/-/g, ''),
+        pdfObjectKey: key('certificate'),
+      });
+      await db.insert(schema.certificateTemplates).values({
+        organisationId,
+        templateVersion: 1,
+        wording: 'Fixture wording',
+        signatoryName: 'Fixture Chair',
+        signatoryRole: 'Chair',
+        contentHash: 'd'.repeat(64),
+        logoObjectKey: key('logo'),
+      });
+      await db.insert(schema.exportRequests).values({
+        organisationId,
+        type: 'applications',
+        status: 'ready',
+        objectKey: key('export'),
+      });
+      const replaced = await runtime.keys.rotateOrganisationKey(organisationId, NEXT_ARN);
+      return { ...ids, key, rewrapId: replaced.rewrapId };
+    }
+
+    const NAMES = ['certificate', 'evidence', 'export', 'logo', 'quarantine'];
+
+    it('re-encrypts every kind of file under the new key', async () => {
+      const { organisationId, key, rewrapId } = await seedFiles();
+      const done = await runtime.keys.processOrganisationKeyRewrap({
+        organisationId,
+        rewrapId,
+      });
+      expect(done).toMatchObject({ phase: 'done', objectsDone: NAMES.length });
+      const copies = copyObjectUnderKey.mock.calls.map(([, params]) => params);
+      expect(copies.map((copy) => copy.key).sort()).toEqual(NAMES.map(key));
+      for (const copy of copies) expect(copy).toMatchObject({ kmsKeyArn: NEXT_ARN });
+      const quarantined = copies.find((copy) => copy.key === key('quarantine'));
+      const kept = copies.find((copy) => copy.key === key('evidence'));
+      expect(quarantined?.bucket).not.toBe(kept?.bucket);
+    });
+
+    it('skips a file that no longer exists and finishes', async () => {
+      const { organisationId, rewrapId } = await seedFiles();
+      copyObjectUnderKey.mockRejectedValueOnce(
+        Object.assign(new Error('gone'), { name: 'NoSuchKey' }),
+      );
+      const done = await runtime.keys.processOrganisationKeyRewrap({
+        organisationId,
+        rewrapId,
+      });
+      expect(done).toMatchObject({ phase: 'done', objectsDone: NAMES.length });
+    });
+
+    it('stops and keeps the old key when storage is misconfigured', async () => {
+      const { organisationId, rewrapId } = await seedFiles();
+      copyObjectUnderKey.mockRejectedValueOnce(
+        Object.assign(new Error('no bucket'), {
+          name: 'NoSuchBucket',
+          $metadata: { httpStatusCode: 404 },
+        }),
+      );
+      await expect(
+        runtime.keys.processOrganisationKeyRewrap({ organisationId, rewrapId }),
+      ).rejects.toThrow('no bucket');
+      const row = await runtime.keys.getOrganisationKey(organisationId);
+      expect(row?.previousKmsKeyArn).toBeTruthy();
+    });
   });
 });
