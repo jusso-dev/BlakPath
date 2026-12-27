@@ -441,9 +441,10 @@ shell history, or this repo.
 4. `EMAIL_WEBHOOK_SECRET` (at least 16 characters). Update the forwarder too.
 5. Remove `SMTP_USER`, `SMTP_PASSWORD` and any `PAPERBOY_*` key.
 6. `ENCRYPTION_MASTER_KEY` is not rotated. It only reads version-1
-   ciphertext, and replacing it makes those values unreadable. Run the
-   encryption backfill for every organisation, confirm
-   `PLAINTEXT_RESIDUE_SQL` reports 0, then remove the key.
+   ciphertext, and replacing it makes those values unreadable. From a worker
+   container run `pnpm encryption:backfill` (dry run), then with `--apply`.
+   Remove the key only once it reports `"allSealed":true`. Suspended and closed
+   organisations are counted but not changed, so deal with those first.
 
 Record who rotated, when, and which keys. Do not record the values.
 

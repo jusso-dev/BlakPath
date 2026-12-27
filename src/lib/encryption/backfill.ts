@@ -17,7 +17,7 @@ import {
   webhookEndpoints,
 } from '@/db/schema';
 import { recordAudit } from '@/domains/audit/service';
-import { scopeFor as tenantScope } from '@/db/tenant-db';
+import { scopeFor as tenantScope, type TenantScope } from '@/db/tenant-db';
 import { addJob, QueueName } from '@/lib/queues';
 import { blindIndex, blindIndexTokens } from './blind-index';
 import {
@@ -34,7 +34,7 @@ import { scopeFor, type EncryptionScope } from './scope';
  * Resumable per-tenant backfill. One table per batch, cursor `table:rowId`.
  * Version-2 envelopes are left alone. Version 1 and legacy plaintext are
  * sealed under the tenant key. Audit rows carry counts and the table name
- * only. The job is not scheduled; an operator enqueues it.
+ * only. Nothing schedules it; an operator runs `pnpm encryption:backfill`.
  */
 
 const BATCH = 50;
@@ -100,8 +100,8 @@ async function backfillApplications(
   organisationId: string,
   afterId: string | null,
   scope: EncryptionScope,
+  tenant: TenantScope,
 ): Promise<Step> {
-  const tenant = tenantScope(organisationId);
   const rows = await tenant.db
     .select({
       id: applications.id,
@@ -120,7 +120,8 @@ async function backfillApplications(
       ),
     )
     .orderBy(asc(applications.id))
-    .limit(BATCH);
+    .limit(BATCH)
+    .for('update');
 
   let count = 0;
   for (const row of rows) {
@@ -184,8 +185,8 @@ async function backfillNotes(
   organisationId: string,
   afterId: string | null,
   scope: EncryptionScope,
+  tenant: TenantScope,
 ): Promise<Step> {
-  const tenant = tenantScope(organisationId);
   const rows = await tenant.db
     .select({ id: applicationNotes.id, body: applicationNotes.body })
     .from(applicationNotes)
@@ -196,7 +197,8 @@ async function backfillNotes(
       ),
     )
     .orderBy(asc(applicationNotes.id))
-    .limit(BATCH);
+    .limit(BATCH)
+    .for('update');
   let count = 0;
   for (const row of rows) {
     if (isTenantCiphertext(row.body)) continue;
@@ -224,8 +226,8 @@ async function backfillFamily(
   organisationId: string,
   afterId: string | null,
   scope: EncryptionScope,
+  tenant: TenantScope,
 ): Promise<Step> {
-  const tenant = tenantScope(organisationId);
   const rows = await tenant.db
     .select({
       id: familyLinks.id,
@@ -242,7 +244,8 @@ async function backfillFamily(
       ),
     )
     .orderBy(asc(familyLinks.id))
-    .limit(BATCH);
+    .limit(BATCH)
+    .for('update');
   let count = 0;
   for (const row of rows) {
     const nameReady = isTenantCiphertext(row.relativeName);
@@ -296,8 +299,8 @@ async function backfillForms(
   organisationId: string,
   afterId: string | null,
   scope: EncryptionScope,
+  tenant: TenantScope,
 ): Promise<Step> {
-  const tenant = tenantScope(organisationId);
   const rows = await tenant.db
     .select({
       id: formResponses.id,
@@ -312,7 +315,8 @@ async function backfillForms(
       ),
     )
     .orderBy(asc(formResponses.id))
-    .limit(BATCH);
+    .limit(BATCH)
+    .for('update');
   let count = 0;
   for (const row of rows) {
     const answersReady = isTenantCiphertext(row.answers);
@@ -350,8 +354,8 @@ async function backfillClients(
   organisationId: string,
   afterId: string | null,
   scope: EncryptionScope,
+  tenant: TenantScope,
 ): Promise<Step> {
-  const tenant = tenantScope(organisationId);
   const rows = await tenant.db
     .select({
       id: clients.id,
@@ -364,7 +368,8 @@ async function backfillClients(
       tenant.where(clients.organisationId, afterId ? gt(clients.id, afterId) : undefined),
     )
     .orderBy(asc(clients.id))
-    .limit(BATCH);
+    .limit(BATCH)
+    .for('update');
   let count = 0;
   for (const row of rows) {
     const emailReady = row.contactEmail == null || isTenantCiphertext(row.contactEmail);
@@ -405,8 +410,8 @@ async function backfillDecisions(
   organisationId: string,
   afterId: string | null,
   scope: EncryptionScope,
+  tenant: TenantScope,
 ): Promise<Step> {
-  const tenant = tenantScope(organisationId);
   const rows = await tenant.db
     .select({ id: decisions.id, rationale: decisions.rationale })
     .from(decisions)
@@ -417,7 +422,8 @@ async function backfillDecisions(
       ),
     )
     .orderBy(asc(decisions.id))
-    .limit(BATCH);
+    .limit(BATCH)
+    .for('update');
   let count = 0;
   for (const row of rows) {
     if (row.rationale == null || isTenantCiphertext(row.rationale)) continue;
@@ -441,8 +447,8 @@ async function backfillConflicts(
   organisationId: string,
   afterId: string | null,
   scope: EncryptionScope,
+  tenant: TenantScope,
 ): Promise<Step> {
-  const tenant = tenantScope(organisationId);
   const rows = await tenant.db
     .select({ id: conflictDeclarations.id, reason: conflictDeclarations.reason })
     .from(conflictDeclarations)
@@ -453,7 +459,8 @@ async function backfillConflicts(
       ),
     )
     .orderBy(asc(conflictDeclarations.id))
-    .limit(BATCH);
+    .limit(BATCH)
+    .for('update');
   let count = 0;
   for (const row of rows) {
     if (row.reason == null || isTenantCiphertext(row.reason)) continue;
@@ -481,8 +488,8 @@ async function backfillWebhooks(
   organisationId: string,
   afterId: string | null,
   scope: EncryptionScope,
+  tenant: TenantScope,
 ): Promise<Step> {
-  const tenant = tenantScope(organisationId);
   const rows = await tenant.db
     .select({ id: webhookEndpoints.id, secret: webhookEndpoints.secretCiphertext })
     .from(webhookEndpoints)
@@ -493,7 +500,8 @@ async function backfillWebhooks(
       ),
     )
     .orderBy(asc(webhookEndpoints.id))
-    .limit(BATCH);
+    .limit(BATCH)
+    .for('update');
   let count = 0;
   for (const row of rows) {
     if (isTenantCiphertext(row.secret)) continue;
@@ -521,8 +529,8 @@ async function backfillConsent(
   organisationId: string,
   afterId: string | null,
   scope: EncryptionScope,
+  tenant: TenantScope,
 ): Promise<Step> {
-  const tenant = tenantScope(organisationId);
   const wordingRows = await db
     .select({ consentWording: organisationSettings.consentWording })
     .from(organisationSettings)
@@ -544,7 +552,8 @@ async function backfillConsent(
       ),
     )
     .orderBy(asc(consentRecords.id))
-    .limit(BATCH);
+    .limit(BATCH)
+    .for('update');
   let count = 0;
   for (const row of rows) {
     const patch: Partial<typeof consentRecords.$inferInsert> = {};
@@ -614,8 +623,8 @@ async function backfillMembershipInvitations(
   organisationId: string,
   afterId: string | null,
   scope: EncryptionScope,
+  tenant: TenantScope,
 ): Promise<Step> {
-  const tenant = tenantScope(organisationId);
   const rows = await tenant.db
     .select({ id: membershipInvitations.id, tokenSeal: membershipInvitations.tokenSeal })
     .from(membershipInvitations)
@@ -627,7 +636,8 @@ async function backfillMembershipInvitations(
       ),
     )
     .orderBy(asc(membershipInvitations.id))
-    .limit(BATCH);
+    .limit(BATCH)
+    .for('update');
   let count = 0;
   for (const row of rows) {
     if (isTenantCiphertext(row.tokenSeal)) continue;
@@ -654,8 +664,8 @@ async function backfillFormInvitations(
   organisationId: string,
   afterId: string | null,
   scope: EncryptionScope,
+  tenant: TenantScope,
 ): Promise<Step> {
-  const tenant = tenantScope(organisationId);
   const rows = await tenant.db
     .select({ id: formInvitations.id, tokenSeal: formInvitations.tokenSeal })
     .from(formInvitations)
@@ -667,7 +677,8 @@ async function backfillFormInvitations(
       ),
     )
     .orderBy(asc(formInvitations.id))
-    .limit(BATCH);
+    .limit(BATCH)
+    .for('update');
   let count = 0;
   for (const row of rows) {
     if (isTenantCiphertext(row.tokenSeal)) continue;
@@ -694,8 +705,8 @@ async function backfillRightsRequests(
   organisationId: string,
   afterId: string | null,
   scope: EncryptionScope,
+  tenant: TenantScope,
 ): Promise<Step> {
-  const tenant = tenantScope(organisationId);
   const columns = {
     requesterName: 'requester_name',
     requesterContact: 'requester_contact',
@@ -721,7 +732,8 @@ async function backfillRightsRequests(
       ),
     )
     .orderBy(asc(rightsRequests.id))
-    .limit(BATCH);
+    .limit(BATCH)
+    .for('update');
   let count = 0;
   for (const row of rows) {
     const patch: Partial<Record<keyof typeof columns, string>> = {};
@@ -750,42 +762,62 @@ async function backfillRightsRequests(
   return { count, lastId: rows.at(-1)?.id ?? null, full: rows.length === BATCH };
 }
 
+async function stepFor(
+  table: BackfillTable,
+  organisationId: string,
+  afterId: string | null,
+  scope: EncryptionScope,
+  tenant: TenantScope,
+): Promise<Step> {
+  switch (table) {
+    case 'applications':
+      return backfillApplications(organisationId, afterId, scope, tenant);
+    case 'application_notes':
+      return backfillNotes(organisationId, afterId, scope, tenant);
+    case 'family_links':
+      return backfillFamily(organisationId, afterId, scope, tenant);
+    case 'form_responses':
+      return backfillForms(organisationId, afterId, scope, tenant);
+    case 'clients':
+      return backfillClients(organisationId, afterId, scope, tenant);
+    case 'decisions':
+      return backfillDecisions(organisationId, afterId, scope, tenant);
+    case 'conflict_declarations':
+      return backfillConflicts(organisationId, afterId, scope, tenant);
+    case 'webhook_endpoints':
+      return backfillWebhooks(organisationId, afterId, scope, tenant);
+    case 'consent_records':
+      return backfillConsent(organisationId, afterId, scope, tenant);
+    case 'membership_invitations':
+      return backfillMembershipInvitations(organisationId, afterId, scope, tenant);
+    case 'form_invitations':
+      return backfillFormInvitations(organisationId, afterId, scope, tenant);
+    case 'rights_requests':
+      return backfillRightsRequests(organisationId, afterId, scope, tenant);
+    default: {
+      const unreachable: never = table;
+      return unreachable;
+    }
+  }
+}
+
+/**
+ * Seal one batch in one transaction. The rows are locked when they are read, so
+ * an edit made meanwhile waits and is applied on top. Without the lock it would
+ * be overwritten with the older value read here.
+ */
 async function runStep(
   table: BackfillTable,
   organisationId: string,
   afterId: string | null,
   scope: EncryptionScope,
 ): Promise<Step> {
-  switch (table) {
-    case 'applications':
-      return backfillApplications(organisationId, afterId, scope);
-    case 'application_notes':
-      return backfillNotes(organisationId, afterId, scope);
-    case 'family_links':
-      return backfillFamily(organisationId, afterId, scope);
-    case 'form_responses':
-      return backfillForms(organisationId, afterId, scope);
-    case 'clients':
-      return backfillClients(organisationId, afterId, scope);
-    case 'decisions':
-      return backfillDecisions(organisationId, afterId, scope);
-    case 'conflict_declarations':
-      return backfillConflicts(organisationId, afterId, scope);
-    case 'webhook_endpoints':
-      return backfillWebhooks(organisationId, afterId, scope);
-    case 'consent_records':
-      return backfillConsent(organisationId, afterId, scope);
-    case 'membership_invitations':
-      return backfillMembershipInvitations(organisationId, afterId, scope);
-    case 'form_invitations':
-      return backfillFormInvitations(organisationId, afterId, scope);
-    case 'rights_requests':
-      return backfillRightsRequests(organisationId, afterId, scope);
-    default: {
-      const unreachable: never = table;
-      return unreachable;
-    }
-  }
+  return db.transaction((tx) =>
+    stepFor(table, organisationId, afterId, scope, {
+      ...tenantScope(organisationId),
+      db: tx as unknown as TenantScope['db'],
+    }),
+  );
 }
 
 function advance(
@@ -938,11 +970,15 @@ export async function enqueueEncryptionBackfill(
     QueueName.EncryptionBackfill,
     'backfill',
     { organisationId, correlationId },
-    { jobId: `${organisationId}:start` },
+    { jobId: `${organisationId}:${correlationId}:start` },
   );
 }
 
-/** Continue a batch. Job id includes the cursor so a retry does not collapse batches. */
+/**
+ * Continue a batch. The job id carries the cursor, so a retry does not collapse
+ * batches, and the run's correlation id, so a later run is not dropped as a
+ * duplicate of a finished or failed one that the queue still remembers.
+ */
 export async function enqueueEncryptionBackfillCursor(
   input: BackfillBatchInput,
 ): Promise<void> {
@@ -958,6 +994,6 @@ export async function enqueueEncryptionBackfillCursor(
       correlationId: input.correlationId,
       cursor: input.cursor,
     },
-    { jobId: `${input.organisationId}:${input.cursor}` },
+    { jobId: `${input.organisationId}:${input.correlationId}:${input.cursor}` },
   );
 }

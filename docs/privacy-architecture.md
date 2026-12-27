@@ -208,8 +208,10 @@ is already an even-length hex string can be mistaken for ciphertext.
 
 The `encryption-backfill` queue walks one table per batch. The cursor is
 `table:rowId`. Version-2 envelopes stay. Version 1 and legacy plaintext are
-sealed under the tenant key. The job is not scheduled. An operator enqueues it
-per organisation. Each batch and the completion are audited with the table
+sealed under the tenant key. Nothing schedules it. An operator runs
+`pnpm encryption:backfill` to count unsealed values per organisation, then again
+with `--apply` to seal them. Run it after a release that adds a column to the
+encryption inventory. Each batch and the completion are audited with the table
 name and the row count only. `PLAINTEXT_RESIDUE_SQL` counts non-null values
 that are not version-2 envelopes. A finished run leaves every count at 0.
 Once every organisation has a completed run, no stored value needs
