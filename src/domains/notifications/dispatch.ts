@@ -288,6 +288,13 @@ export async function processOverdueEvidenceSweep(input: {
       overdueNotifiedAt: evidenceRequests.overdueNotifiedAt,
     })
     .from(evidenceRequests)
+    .innerJoin(
+      applications,
+      and(
+        eq(applications.id, evidenceRequests.applicationId),
+        eq(applications.organisationId, organisationId),
+      ),
+    )
     .where(
       and(
         eq(evidenceRequests.organisationId, organisationId),
@@ -297,6 +304,8 @@ export async function processOverdueEvidenceSweep(input: {
         isNull(evidenceRequests.cancelledAt),
         isNotNull(evidenceRequests.dueAt),
         lt(evidenceRequests.dueAt, now),
+        isNull(applications.deletedAt),
+        isNull(applications.communicationsPausedAt),
       ),
     )
     .limit(200);

@@ -80,6 +80,7 @@ export {
   type AppliedApplicationTransition,
   type ApplicationAssignmentRow,
   type ApplicationCaseRecord,
+  type ApplicationCommunicationPauseState,
   type ApplicationDetail,
   type ApplicationListResult,
   type ApplicationNoteRow,

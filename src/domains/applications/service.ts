@@ -1168,32 +1168,64 @@ const COMMUNICATIONS_PAUSE_PERMISSIONS = [
   'application:assign',
 ] as const;
 
+const APPLICATION_UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Non-PII communication-pause state returned by pause/resume operations. */
+export interface ApplicationCommunicationPauseState {
+  readonly id: string;
+  readonly communicationsPausedAt: Date | null;
+  readonly communicationsPausedByUserId: string | null;
+  readonly communicationsPauseReason: string | null;
+}
+
 /**
  * Pause outbound correspondence and automated reminders on an application
  * (for example, during Sorry Business). Records a closed coded reason and
- * audits transactionally without storing free-text bereavement details.
+ * audits transactionally without storing free-text bereavement details or
+ * returning decrypted applicant PII.
  */
 export async function pauseApplicationCommunications(
   id: string,
   rawInput: PauseCommunicationsInput = {},
-): Promise<ApplicationRow> {
+): Promise<ApplicationCommunicationPauseState> {
   const ctx = requireTenantContext();
   requireAny(subjectFromContext(ctx), COMMUNICATIONS_PAUSE_PERMISSIONS);
+  if (!APPLICATION_UUID_PATTERN.test(id)) throw new AuthorizationError('POLICY_DENIED');
 
   const input = pauseCommunicationsSchema.parse(rawInput);
-  const existing = await loadApplication(id);
-  if (!existing) throw new AuthorizationError('POLICY_DENIED');
-
-  if (
-    existing.communicationsPausedAt != null &&
-    existing.communicationsPauseReason === input.reason
-  ) {
-    return existing;
-  }
-
   const scope = currentScope();
-  const pausedAt = existing.communicationsPausedAt ?? new Date();
-  const stored = await scope.db.transaction(async (tx) => {
+  return scope.db.transaction(async (tx) => {
+    const rows = await tx
+      .select({
+        id: applications.id,
+        communicationsPausedAt: applications.communicationsPausedAt,
+        communicationsPausedByUserId: applications.communicationsPausedByUserId,
+        communicationsPauseReason: applications.communicationsPauseReason,
+      })
+      .from(applications)
+      .where(
+        liveApplication(
+          scope.where(applications.organisationId, eq(applications.id, id)),
+        ),
+      )
+      .for('update');
+    const existing = rows[0];
+    if (!existing) throw new AuthorizationError('POLICY_DENIED');
+
+    if (
+      existing.communicationsPausedAt != null &&
+      existing.communicationsPauseReason === input.reason
+    ) {
+      return {
+        id: existing.id,
+        communicationsPausedAt: existing.communicationsPausedAt,
+        communicationsPausedByUserId: existing.communicationsPausedByUserId,
+        communicationsPauseReason: existing.communicationsPauseReason,
+      };
+    }
+
+    const pausedAt = existing.communicationsPausedAt ?? new Date();
     const updated = await tx
       .update(applications)
       .set({
@@ -1206,7 +1238,12 @@ export async function pauseApplicationCommunications(
           scope.where(applications.organisationId, eq(applications.id, id)),
         ),
       )
-      .returning();
+      .returning({
+        id: applications.id,
+        communicationsPausedAt: applications.communicationsPausedAt,
+        communicationsPausedByUserId: applications.communicationsPausedByUserId,
+        communicationsPauseReason: applications.communicationsPauseReason,
+      });
     const saved = expectRow(updated[0], 'application');
 
     await recordAudit(
@@ -1235,27 +1272,44 @@ export async function pauseApplicationCommunications(
     );
     return saved;
   });
-
-  const [opened] = await openApplicationRows(scope.organisationId, [stored]);
-  return expectRow(opened, 'application');
 }
 
 /** Resume outbound correspondence and automated reminders on an application. */
 export async function resumeApplicationCommunications(
   id: string,
-): Promise<ApplicationRow> {
+): Promise<ApplicationCommunicationPauseState> {
   const ctx = requireTenantContext();
   requireAny(subjectFromContext(ctx), COMMUNICATIONS_PAUSE_PERMISSIONS);
-
-  const existing = await loadApplication(id);
-  if (!existing) throw new AuthorizationError('POLICY_DENIED');
-
-  if (existing.communicationsPausedAt == null) {
-    return existing;
-  }
+  if (!APPLICATION_UUID_PATTERN.test(id)) throw new AuthorizationError('POLICY_DENIED');
 
   const scope = currentScope();
-  const stored = await scope.db.transaction(async (tx) => {
+  return scope.db.transaction(async (tx) => {
+    const rows = await tx
+      .select({
+        id: applications.id,
+        communicationsPausedAt: applications.communicationsPausedAt,
+        communicationsPausedByUserId: applications.communicationsPausedByUserId,
+        communicationsPauseReason: applications.communicationsPauseReason,
+      })
+      .from(applications)
+      .where(
+        liveApplication(
+          scope.where(applications.organisationId, eq(applications.id, id)),
+        ),
+      )
+      .for('update');
+    const existing = rows[0];
+    if (!existing) throw new AuthorizationError('POLICY_DENIED');
+
+    if (existing.communicationsPausedAt == null) {
+      return {
+        id: existing.id,
+        communicationsPausedAt: null,
+        communicationsPausedByUserId: null,
+        communicationsPauseReason: null,
+      };
+    }
+
     const updated = await tx
       .update(applications)
       .set({
@@ -1268,7 +1322,12 @@ export async function resumeApplicationCommunications(
           scope.where(applications.organisationId, eq(applications.id, id)),
         ),
       )
-      .returning();
+      .returning({
+        id: applications.id,
+        communicationsPausedAt: applications.communicationsPausedAt,
+        communicationsPausedByUserId: applications.communicationsPausedByUserId,
+        communicationsPauseReason: applications.communicationsPauseReason,
+      });
     const saved = expectRow(updated[0], 'application');
 
     await recordAudit(
@@ -1297,9 +1356,6 @@ export async function resumeApplicationCommunications(
     );
     return saved;
   });
-
-  const [opened] = await openApplicationRows(scope.organisationId, [stored]);
-  return expectRow(opened, 'application');
 }
 
 /** Re-export the context type for callers that thread it explicitly. */

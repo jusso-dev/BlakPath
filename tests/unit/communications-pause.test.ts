@@ -15,6 +15,7 @@ const dbMock = vi.hoisted(() => ({
 }));
 
 const auditSpy = vi.hoisted(() => vi.fn());
+const openApplicationRowsSpy = vi.hoisted(() => vi.fn());
 
 vi.mock('@/db/tenant-db', () => {
   const scope = (organisationId: string) => ({
@@ -45,7 +46,7 @@ vi.mock('@/domains/audit/service', () => ({
 }));
 
 vi.mock('@/lib/encryption/tenant-fields', () => ({
-  openApplicationRows: async (_orgId: string, rows: unknown[]) => rows,
+  openApplicationRows: openApplicationRowsSpy,
   openNoteRows: async (_orgId: string, rows: unknown[]) => rows,
   sealApplicationFields: async (_orgId: string, _id: string, fields: unknown) => fields,
   sealNoteBody: async (_orgId: string, _id: string, body: string) => body,
@@ -58,19 +59,12 @@ import {
 
 const APP_ID = '00000000-0000-4000-8000-000000000101';
 
-function makeAppRow(overrides: Record<string, unknown> = {}) {
+function makePauseRow(overrides: Record<string, unknown> = {}) {
   return {
     id: APP_ID,
-    organisationId: ORG_ID,
-    reference: 'APP-2026-0001',
-    applicantUserId: USER_ID,
-    applicantName: 'Djalu Marika',
-    status: 'in_review',
-    priority: 'normal',
     communicationsPausedAt: null,
     communicationsPausedByUserId: null,
     communicationsPauseReason: null,
-    versionText: '2026-10-01 00:00:00+00',
     ...overrides,
   };
 }
@@ -79,6 +73,7 @@ beforeEach(() => {
   script.reset();
   dbMock.db = scriptedDatabase();
   auditSpy.mockReset();
+  openApplicationRowsSpy.mockReset();
   trackAudit(auditSpy);
 });
 
@@ -100,12 +95,12 @@ describe('Sorry Business communication pause', () => {
     expect(script.ops).toEqual([]);
   });
 
-  it('pauses outbound communications with transactional audit and skips duplicate pause no-ops', async () => {
+  it('pauses outbound communications with a non-PII DTO, transactional audit, and no-op handling', async () => {
     const pausedAt = new Date('2026-11-01T00:00:00.000Z');
     script.results.push(
-      [makeAppRow()],
+      [makePauseRow()],
       [
-        makeAppRow({
+        makePauseRow({
           communicationsPausedAt: pausedAt,
           communicationsPausedByUserId: USER_ID,
           communicationsPauseReason: 'sorry_business',
@@ -117,23 +112,37 @@ describe('Sorry Business communication pause', () => {
       tenantContext(['application:update-intake']),
       () => pauseApplicationCommunications(APP_ID, { reason: 'sorry_business' }),
     );
-    expect(paused.communicationsPauseReason).toBe('sorry_business');
+    expect(paused).toEqual({
+      id: APP_ID,
+      communicationsPausedAt: pausedAt,
+      communicationsPausedByUserId: USER_ID,
+      communicationsPauseReason: 'sorry_business',
+    });
+    expect(openApplicationRowsSpy).not.toHaveBeenCalled();
     expect(script.audits).toHaveLength(1);
     expect(script.audits[0]?.action).toBe('application.updated');
     expect(script.audits[0]?.inTransaction).toBe(true);
 
-    // Repeating with the same reason is a clean no-op with no extra audit.
+    // Repeating with the same reason is a clean no-op with no extra audit and no PII disclosure.
     script.reset();
     script.results.push([
-      makeAppRow({
+      makePauseRow({
         communicationsPausedAt: pausedAt,
         communicationsPausedByUserId: USER_ID,
         communicationsPauseReason: 'sorry_business',
       }),
     ]);
-    await runWithTenantContext(tenantContext(['application:assign']), () =>
-      pauseApplicationCommunications(APP_ID, { reason: 'sorry_business' }),
+    const repeated = await runWithTenantContext(
+      tenantContext(['application:assign']),
+      () => pauseApplicationCommunications(APP_ID, { reason: 'sorry_business' }),
     );
+    expect(repeated).toEqual({
+      id: APP_ID,
+      communicationsPausedAt: pausedAt,
+      communicationsPausedByUserId: USER_ID,
+      communicationsPauseReason: 'sorry_business',
+    });
+    expect(openApplicationRowsSpy).not.toHaveBeenCalled();
     expect(script.ops).toEqual(['select']);
     expect(script.audits).toHaveLength(0);
   });
@@ -142,30 +151,38 @@ describe('Sorry Business communication pause', () => {
     const pausedAt = new Date('2026-11-01T00:00:00.000Z');
     script.results.push(
       [
-        makeAppRow({
+        makePauseRow({
           communicationsPausedAt: pausedAt,
           communicationsPausedByUserId: USER_ID,
           communicationsPauseReason: 'sorry_business',
         }),
       ],
-      [makeAppRow()],
+      [makePauseRow()],
     );
 
     const resumed = await runWithTenantContext(
       tenantContext(['application:update-intake']),
       () => resumeApplicationCommunications(APP_ID),
     );
-    expect(resumed.communicationsPausedAt).toBeNull();
+    expect(resumed).toEqual({
+      id: APP_ID,
+      communicationsPausedAt: null,
+      communicationsPausedByUserId: null,
+      communicationsPauseReason: null,
+    });
+    expect(openApplicationRowsSpy).not.toHaveBeenCalled();
     expect(script.audits).toHaveLength(1);
     expect(script.audits[0]?.action).toBe('application.updated');
     expect(script.audits[0]?.inTransaction).toBe(true);
 
     // Already active -> no write, no audit
     script.reset();
-    script.results.push([makeAppRow()]);
-    await runWithTenantContext(tenantContext(['application:update-intake']), () =>
-      resumeApplicationCommunications(APP_ID),
+    script.results.push([makePauseRow()]);
+    const alreadyActive = await runWithTenantContext(
+      tenantContext(['application:update-intake']),
+      () => resumeApplicationCommunications(APP_ID),
     );
+    expect(alreadyActive.communicationsPausedAt).toBeNull();
     expect(script.ops).toEqual(['select']);
     expect(script.audits).toHaveLength(0);
   });
