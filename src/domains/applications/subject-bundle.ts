@@ -81,7 +81,7 @@ export interface BuildSubjectBundleOptions {
 
 export interface SubjectBundleOmittedSection {
   readonly section: string;
-  readonly reason: string;
+  readonly explanation: string;
 }
 
 export interface SubjectBundleFamilyLink {
@@ -513,17 +513,17 @@ export async function buildApplicationSubjectBundle(
   const omittedSections: SubjectBundleOmittedSection[] = [
     {
       section: 'staffNotes',
-      reason:
+      explanation:
         'Internal staff-only case notes are excluded from external APP 12 subject access bundles.',
     },
     {
       section: 'committeeDeliberations',
-      reason:
+      explanation:
         'Individual committee member votes, conflict-of-interest declarations, and unfinalised proposals are excluded to protect third-party privacy under APP 12.3.',
     },
     {
       section: 'draftCorrespondenceAndCertificates',
-      reason:
+      explanation:
         'Unsent internal correspondence drafts and draft certificates are excluded.',
     },
   ];
@@ -531,13 +531,13 @@ export async function buildApplicationSubjectBundle(
   if (!includeFamilyLinks) {
     omittedSections.push({
       section: 'familyLinks',
-      reason:
+      explanation:
         'Genealogy records require family-link read permission (family-link:request or family-link:approve). Ask an authorised genealogy custodian if family-link records should accompany this release.',
     });
   } else if (redactedDeceasedCount > 0) {
     omittedSections.push({
       section: 'deceasedRelativeNames',
-      reason:
+      explanation:
         'Names of deceased relatives were withheld by default for cultural safety. Re-export with deceased names included only when culturally appropriate and requested.',
     });
   }
@@ -545,7 +545,7 @@ export async function buildApplicationSubjectBundle(
   if (!application.applicantUserId && !application.clientId) {
     omittedSections.push({
       section: 'consentRecords',
-      reason:
+      explanation:
         'No portal user account or client person record is linked to this application; any offline or paper consent records are held separately by the organisation.',
     });
   }
@@ -685,14 +685,14 @@ export async function buildApplicationSubjectBundle(
       data: {
         kind: 'subject_access_bundle',
         format,
-        includeDeceasedNames,
+        deceasedUnredacted: includeDeceasedNames,
         includedFamilyLinks: includeFamilyLinks,
         tablesCovered: tablesCovered.join(', '),
       },
       allow: [
         'kind',
         'format',
-        'includeDeceasedNames',
+        'deceasedUnredacted',
         'includedFamilyLinks',
         'tablesCovered',
       ],

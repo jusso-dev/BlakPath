@@ -485,7 +485,7 @@ export async function renderSubjectBundlePdf(
   drawSectionHeading('12. Scope and excluded records');
   drawText(`Tables covered: ${bundle.tablesCovered.join(', ')}`, 9, font, ink);
   for (const omitted of bundle.omittedSections) {
-    drawText(`Excluded (${omitted.section}): ${omitted.reason}`, 9, font, muted, 6);
+    drawText(`Excluded (${omitted.section}): ${omitted.explanation}`, 9, font, muted, 6);
   }
 
   // Footer on every page
