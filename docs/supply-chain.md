@@ -8,24 +8,38 @@ list, dependencies held for a later issue, and major upgrades that stay deferred
 `pnpm.overrides` targets are caret ranges (`^x.y.z`). An open `>=` floor is not
 used, because it can float a patched package onto a later major.
 
-| Override                       | Target                | Why                                                                                     |
-| ------------------------------ | --------------------- | --------------------------------------------------------------------------------------- |
-| `esbuild@<=0.24.2`             | `^0.25.0`             | Security floor for the old esbuild line. Newer esbuild dependencies are left alone.     |
-| `file-type@>=13.0.0 <21.3.1`   | `^21.3.1`             | Patches the vulnerable range without floating those copies onto file-type 22.           |
-| `uuid@<11.1.1`                 | `^11.1.1`             | Security floor. The app uses `uuidv7`, not `uuid`.                                      |
-| `postcss@<8.5.18`              | `^8.5.18`             | Security floor. The older `postcss@<8.5.10` override was the same rule and was removed. |
-| `nanoid@<3.3.18`               | `^3.3.18`             | Keeps transitive nanoid 3 on the patched 3.x line.                                      |
-| `browserslist@<=4.28.6`        | `^4.28.7`             | Security floor.                                                                         |
-| `@grpc/grpc-js@<1.14.5`        | `^1.14.5`             | Security floor for the OpenTelemetry gRPC transitive.                                   |
-| `sharp@<0.35.5`                | `^0.35.5`             | Security floor for the Next.js image optimiser.                                         |
-| `source-map-js@<1.2.2`         | `^1.2.2`              | Security floor.                                                                         |
-| `ioredis`, `form-data`, `vite` | existing caret ranges | Already capped. `vite` stays on 6.x for the current Vitest toolchain.                   |
+| Override                          | Target                | Why                                                                                                 |
+| --------------------------------- | --------------------- | --------------------------------------------------------------------------------------------------- |
+| `esbuild@<=0.24.2`                | `^0.25.0`             | Security floor for the old esbuild line. Newer esbuild dependencies are left alone.                 |
+| `file-type@>=13.0.0 <21.3.1`      | `^21.3.1`             | Patches the vulnerable range without floating those copies onto file-type 22.                       |
+| `uuid@<11.1.1`                    | `^11.1.1`             | Security floor. The app uses `uuidv7`, not `uuid`.                                                  |
+| `postcss@<8.5.18`                 | `^8.5.18`             | Security floor. The older `postcss@<8.5.10` override was the same rule and was removed.             |
+| `nanoid@<3.3.18`                  | `^3.3.18`             | Keeps transitive nanoid 3 on the patched 3.x line.                                                  |
+| `browserslist@<=4.28.6`           | `^4.28.7`             | Security floor.                                                                                     |
+| `@grpc/grpc-js@<1.14.5`           | `^1.14.5`             | Security floor for the OpenTelemetry gRPC transitive.                                               |
+| `sharp@<0.35.5`                   | `^0.35.5`             | Security floor for the Next.js image optimiser.                                                     |
+| `source-map-js@<1.2.2`            | `^1.2.2`              | Security floor.                                                                                     |
+| `brace-expansion@<1.1.21`         | `^1.1.21`             | Security floor for minimatch 3 under ESLint.                                                        |
+| `brace-expansion@>=3.0.0 <5.0.12` | `^5.0.12`             | Security floor for minimatch 10.                                                                    |
+| `js-yaml@>=4.0.0 <4.3.2`          | `^4.3.2`              | Security floor.                                                                                     |
+| `semver@>=6.0.0 <6.3.2`           | `^6.3.2`              | Security floor.                                                                                     |
+| `semver@>=7.0.0 <7.8.6`           | `^7.8.6`              | Security floor. BullMQ uses it in production.                                                       |
+| `ioredis`, `form-data`, `vite`    | existing caret ranges | Already capped. `vite` stays on 6.x for the current Vitest toolchain, from 6.4.6 (CVE-2026-140097). |
 
 The `next@<16.3.8` override was removed. `next` is pinned exactly to `16.3.8`, which is the same floor. Further Next bumps stay on #33.
 
 The `@opentelemetry/propagator-jaeger@<2.9.0` override was removed. The OpenTelemetry v2 upgrade (#30) resolves `propagator-jaeger` 2.11 without it.
 
 The direct `file-type` dependency is `^22.1.1`. The previous `^19.5.0` range was already installed as 22.x by the open override. Declaring 22 matches that install and stays on the current major.
+
+### Known advisories without a compatible fix
+
+Reviewed 2026-12-28. Each fix needs a new major version of the parent package.
+
+- `tinypool` 1.x (critical) and `vitest` / `@vitest/mocker` 3.x (moderate): test runner only, fixed by the deferred Vitest upgrade.
+- `glob` 10.x and `minimatch` 9.x (moderate): in production through the OpenTelemetry GCP resource detector.
+- `cron-parser` 4.x (moderate): in production through BullMQ 5.
+- `minimatch` 7.x, 10.x and 11.x (moderate or low): build and lint tools only.
 
 ## Ignored advisories
 
@@ -81,7 +95,7 @@ Dev tooling, also deferred (not production dependencies):
 | `vitest`        | 3.2      | 5.0.4                | Two majors. Test runner.                               |
 | `eslint`        | 9.13     | 10.12.0              | One major. Flat config is already in use.              |
 | `dotenv`        | 16.4     | 18.0.7               | Two majors. Used by migrate, seed, and Drizzle config. |
-| `vite` override | 6.4.3    | 8.3.4                | Left capped for Vitest 3.                              |
+| `vite` override | 6.4.6    | 8.3.4                | Left capped for Vitest 3.                              |
 
 `nodemailer` is on 10.x. `undici` moved from 6.x to 7.x (the line Node 24 bundles) so it is within one major of 8.x.
 

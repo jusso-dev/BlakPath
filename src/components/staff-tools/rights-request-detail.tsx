@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { RequestGuidance } from '@/components/staff-tools/rights-request-guidance';
 import {
   RightsRequestCallError,
@@ -356,7 +356,8 @@ export function RightsRequestDetailPanel({
     if (error) errorRef.current?.focus();
   }, [error]);
 
-  useEffect(() => {
+  // Before paint, so it cannot take focus back from a field someone has reached.
+  useLayoutEffect(() => {
     headingRef.current?.focus();
   }, [request.id, request.version]);
 
