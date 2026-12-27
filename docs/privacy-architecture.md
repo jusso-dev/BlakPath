@@ -137,7 +137,8 @@ Inventoried columns:
   `rendered_body`, `recipient_name`, `recipient_email`. The applicant link is
   stored only as a SHA-256 hash; the delivered email (with the live link) is a
   `correspondence_messages` row referenced by `message_id`
-- `consent_records.wording_snapshot` (the wording copied at grant time)
+- `consent_records.wording_snapshot` (the wording copied at grant time),
+  `witness_name`, `guardian_name`, `notes`
 - `rights_requests.requester_name`, `requester_contact`, `notes`,
   `extension_note`, `outcome_note`
 - `membership_invitations.token_seal` and `form_invitations.token_seal` (the

@@ -46,6 +46,7 @@ export const ENCRYPTED_COLUMNS: readonly InventoryColumn[] = [
   { table: 'consent_records', column: 'wording_snapshot', kind: 'text' },
   { table: 'consent_records', column: 'witness_name', kind: 'text' },
   { table: 'consent_records', column: 'guardian_name', kind: 'text' },
+  { table: 'consent_records', column: 'notes', kind: 'text' },
   { table: 'rights_requests', column: 'requester_name', kind: 'text' },
   { table: 'rights_requests', column: 'requester_contact', kind: 'text' },
   { table: 'rights_requests', column: 'notes', kind: 'text' },

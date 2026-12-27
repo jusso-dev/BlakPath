@@ -23,11 +23,15 @@ const sealing = vi.hoisted(() => ({
     async (organisationId: string, _rowId: string, wording: unknown) =>
       wording === null ? null : `sealed:${organisationId}:${JSON.stringify(wording)}`,
   ),
-  sealConsentNames: vi.fn(
+  sealConsentText: vi.fn(
     async (
       organisationId: string,
       _rowId: string,
-      names: { witnessName?: string | null; guardianName?: string | null },
+      names: {
+        witnessName?: string | null;
+        guardianName?: string | null;
+        notes?: string | null;
+      },
     ) => ({
       witnessName: names.witnessName
         ? `sealed:${organisationId}:witness:${names.witnessName}`
@@ -35,6 +39,7 @@ const sealing = vi.hoisted(() => ({
       guardianName: names.guardianName
         ? `sealed:${organisationId}:guardian:${names.guardianName}`
         : null,
+      notes: names.notes ? `sealed:${organisationId}:notes:${names.notes}` : null,
     }),
   ),
   openConsentRows: vi.fn(async (_organisationId: string, rows: readonly unknown[]) => [
@@ -69,7 +74,7 @@ beforeEach(() => {
   audit.recordAudit.mockClear();
   trackAudit(audit.recordAudit);
   sealing.sealWordingSnapshot.mockClear();
-  sealing.sealConsentNames.mockClear();
+  sealing.sealConsentText.mockClear();
   sealing.openConsentRows.mockClear();
 });
 
@@ -111,7 +116,7 @@ describe('consent', () => {
       recordedByUserId: USER_ID,
       purpose: 'representative-access',
       status: 'granted',
-      notes: 'Spoken consent at intake',
+      notes: `sealed:${ORG_ID}:notes:Spoken consent at intake`,
       wordingSnapshot: null,
     });
     expect(script.writes[0]?.payload).not.toHaveProperty('score');

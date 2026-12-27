@@ -20,7 +20,7 @@ import { AuthorizationError } from '@/lib/permissions/errors';
 import { isApplicantOnlyRoleSet } from '@/lib/permissions/roles';
 import {
   openConsentRows,
-  sealConsentNames,
+  sealConsentText,
   sealWordingSnapshot,
 } from '@/lib/encryption/tenant-fields';
 import { CONSENT_METHODS, GUARDIAN_RELATIONSHIPS, type ConsentMethod } from './methods';
@@ -222,14 +222,11 @@ export async function recordConsent(
 
   const id = uuidv7();
   const wordingSnapshot = await sealWordingSnapshot(scope.organisationId, id, wording);
-  const hasSealedNames =
-    input.witnessName !== undefined || input.guardianName !== undefined;
-  const sealedNames = hasSealedNames
-    ? await sealConsentNames(scope.organisationId, id, {
-        witnessName: input.witnessName ?? null,
-        guardianName: input.guardianName ?? null,
-      })
-    : { witnessName: null, guardianName: null };
+  const sealed = await sealConsentText(scope.organisationId, id, {
+    witnessName: input.witnessName ?? null,
+    guardianName: input.guardianName ?? null,
+    notes: input.notes ?? null,
+  });
 
   const stored = await scope.db.transaction(async (tx) => {
     const inserted = await tx
@@ -242,12 +239,12 @@ export async function recordConsent(
           recordedByUserId: ctx.userId,
           purpose: input.purpose,
           method,
-          witnessName: sealedNames.witnessName,
-          guardianName: sealedNames.guardianName,
+          witnessName: sealed.witnessName,
+          guardianName: sealed.guardianName,
           guardianRelationship: input.guardianRelationship ?? null,
           status: 'granted',
           expiresAt: input.expiresAt ?? null,
-          notes: input.notes ?? null,
+          notes: sealed.notes,
           wordingVersion,
           wordingSha256,
           wordingSnapshot,

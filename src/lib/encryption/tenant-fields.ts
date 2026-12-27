@@ -512,35 +512,30 @@ export async function sealWordingSnapshot(
   );
 }
 
-/** Seal optional witness and guardian names bound to a `consent_records` row. */
-export async function sealConsentNames(
+interface ConsentText {
+  witnessName: string | null;
+  guardianName: string | null;
+  notes: string | null;
+}
+
+/** Seal the witness, guardian and free-text notes of one `consent_records` row. */
+export async function sealConsentText(
   organisationId: string,
   rowId: string,
-  names: { witnessName?: string | null; guardianName?: string | null },
-): Promise<{ witnessName: string | null; guardianName: string | null }> {
-  const hasWitness =
-    typeof names.witnessName === 'string' && names.witnessName.length > 0;
-  const hasGuardian =
-    typeof names.guardianName === 'string' && names.guardianName.length > 0;
-  if (!hasWitness && !hasGuardian) {
-    return { witnessName: null, guardianName: null };
+  text: Partial<ConsentText>,
+): Promise<ConsentText> {
+  if (!text.witnessName && !text.guardianName && !text.notes) {
+    return { witnessName: null, guardianName: null, notes: null };
   }
   const scope = await scopeFor(organisationId);
+  const seal = (column: string, value: string | null | undefined) =>
+    value
+      ? sealText(scope, bind('consent_records', column, rowId), value)
+      : Promise.resolve(null);
   return {
-    witnessName: hasWitness
-      ? await sealText(
-          scope,
-          bind('consent_records', 'witness_name', rowId),
-          names.witnessName!,
-        )
-      : null,
-    guardianName: hasGuardian
-      ? await sealText(
-          scope,
-          bind('consent_records', 'guardian_name', rowId),
-          names.guardianName!,
-        )
-      : null,
+    witnessName: await seal('witness_name', text.witnessName),
+    guardianName: await seal('guardian_name', text.guardianName),
+    notes: await seal('notes', text.notes),
   };
 }
 
@@ -550,6 +545,7 @@ export async function openConsentRows<
     wordingSnapshot: string | null;
     witnessName?: string | null;
     guardianName?: string | null;
+    notes?: string | null;
   },
 >(organisationId: string, rows: readonly T[]): Promise<T[]> {
   return mapRows(organisationId, rows, async (scope, row) => ({
@@ -574,6 +570,15 @@ export async function openConsentRows<
             scope,
             bind('consent_records', 'guardian_name', row.id),
             row.guardianName ?? null,
+          ),
+        }
+      : {}),
+    ...('notes' in row
+      ? {
+          notes: await openText(
+            scope,
+            bind('consent_records', 'notes', row.id),
+            row.notes ?? null,
           ),
         }
       : {}),

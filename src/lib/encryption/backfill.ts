@@ -535,6 +535,7 @@ async function backfillConsent(
       wordingSnapshot: consentRecords.wordingSnapshot,
       witnessName: consentRecords.witnessName,
       guardianName: consentRecords.guardianName,
+      notes: consentRecords.notes,
     })
     .from(consentRecords)
     .where(
@@ -580,6 +581,14 @@ async function backfillConsent(
         row.guardianName,
       );
       if (saved.changed && saved.value !== null) patch.guardianName = saved.value;
+    }
+    if (row.notes != null && !isTenantCiphertext(row.notes)) {
+      const saved = await resaveText(
+        scope,
+        bind('consent_records', 'notes', row.id),
+        row.notes,
+      );
+      if (saved.changed && saved.value !== null) patch.notes = saved.value;
     }
     if (Object.keys(patch).length === 0) continue;
     await tenant.db
