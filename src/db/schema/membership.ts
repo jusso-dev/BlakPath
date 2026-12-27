@@ -236,6 +236,10 @@ export const representativeAuthorisations = pgTable(
       table.organisationId,
       table.representativeUserId,
     ),
+    index('representative_authorisations_org_consent_idx').on(
+      table.organisationId,
+      table.consentRecordId,
+    ),
   ],
 );
 

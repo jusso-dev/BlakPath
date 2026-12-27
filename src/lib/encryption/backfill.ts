@@ -528,7 +528,12 @@ async function backfillConsent(
     .limit(1);
   const wording = wordingRows[0]?.consentWording ?? null;
   const rows = await tenant.db
-    .select({ id: consentRecords.id, wordingSnapshot: consentRecords.wordingSnapshot })
+    .select({
+      id: consentRecords.id,
+      wordingSnapshot: consentRecords.wordingSnapshot,
+      witnessName: consentRecords.witnessName,
+      guardianName: consentRecords.guardianName,
+    })
     .from(consentRecords)
     .where(
       tenant.where(
@@ -540,36 +545,44 @@ async function backfillConsent(
     .limit(BATCH);
   let count = 0;
   for (const row of rows) {
+    const patch: Partial<typeof consentRecords.$inferInsert> = {};
     if (row.wordingSnapshot == null) {
-      if (wording == null) continue;
-      const sealed = await resaveText(
+      if (wording != null) {
+        const sealed = await resaveText(
+          scope,
+          bind('consent_records', 'wording_snapshot', row.id),
+          JSON.stringify(wording),
+        );
+        if (sealed.value) patch.wordingSnapshot = sealed.value;
+      }
+    } else if (!isTenantCiphertext(row.wordingSnapshot)) {
+      const saved = await resaveText(
         scope,
         bind('consent_records', 'wording_snapshot', row.id),
-        JSON.stringify(wording),
+        row.wordingSnapshot,
       );
-      if (!sealed.value) continue;
-      await tenant.db
-        .update(consentRecords)
-        .set({ wordingSnapshot: sealed.value })
-        .where(
-          and(
-            eq(consentRecords.organisationId, organisationId),
-            eq(consentRecords.id, row.id),
-          ),
-        );
-      count += 1;
-      continue;
+      if (saved.changed && saved.value !== null) patch.wordingSnapshot = saved.value;
     }
-    if (isTenantCiphertext(row.wordingSnapshot)) continue;
-    const saved = await resaveText(
-      scope,
-      bind('consent_records', 'wording_snapshot', row.id),
-      row.wordingSnapshot,
-    );
-    if (!saved.changed || saved.value === null) continue;
+    if (row.witnessName != null && !isTenantCiphertext(row.witnessName)) {
+      const saved = await resaveText(
+        scope,
+        bind('consent_records', 'witness_name', row.id),
+        row.witnessName,
+      );
+      if (saved.changed && saved.value !== null) patch.witnessName = saved.value;
+    }
+    if (row.guardianName != null && !isTenantCiphertext(row.guardianName)) {
+      const saved = await resaveText(
+        scope,
+        bind('consent_records', 'guardian_name', row.id),
+        row.guardianName,
+      );
+      if (saved.changed && saved.value !== null) patch.guardianName = saved.value;
+    }
+    if (Object.keys(patch).length === 0) continue;
     await tenant.db
       .update(consentRecords)
-      .set({ wordingSnapshot: saved.value })
+      .set(patch)
       .where(
         and(
           eq(consentRecords.organisationId, organisationId),

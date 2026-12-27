@@ -361,11 +361,14 @@ function queueStandardSelects(includeFamilyLinks: boolean) {
     {
       id: 'con-1',
       purpose: 'evidence-handling',
+      method: 'verbal_witnessed',
+      guardianRelationship: null,
       status: 'granted',
       grantedAt: new Date('2026-09-01T00:00:00.000Z'),
       expiresAt: null,
       revokedAt: null,
       notes: 'Verbal consent confirmed at intake.',
+      wordingVersion: '2026-12',
       wordingSnapshot: null,
     },
   ]);

@@ -512,8 +512,45 @@ export async function sealWordingSnapshot(
   );
 }
 
+/** Seal optional witness and guardian names bound to a `consent_records` row. */
+export async function sealConsentNames(
+  organisationId: string,
+  rowId: string,
+  names: { witnessName?: string | null; guardianName?: string | null },
+): Promise<{ witnessName: string | null; guardianName: string | null }> {
+  const hasWitness =
+    typeof names.witnessName === 'string' && names.witnessName.length > 0;
+  const hasGuardian =
+    typeof names.guardianName === 'string' && names.guardianName.length > 0;
+  if (!hasWitness && !hasGuardian) {
+    return { witnessName: null, guardianName: null };
+  }
+  const scope = await scopeFor(organisationId);
+  return {
+    witnessName: hasWitness
+      ? await sealText(
+          scope,
+          bind('consent_records', 'witness_name', rowId),
+          names.witnessName!,
+        )
+      : null,
+    guardianName: hasGuardian
+      ? await sealText(
+          scope,
+          bind('consent_records', 'guardian_name', rowId),
+          names.guardianName!,
+        )
+      : null,
+  };
+}
+
 export async function openConsentRows<
-  T extends { id: string; wordingSnapshot: string | null },
+  T extends {
+    id: string;
+    wordingSnapshot: string | null;
+    witnessName?: string | null;
+    guardianName?: string | null;
+  },
 >(organisationId: string, rows: readonly T[]): Promise<T[]> {
   return mapRows(organisationId, rows, async (scope, row) => ({
     ...row,
@@ -522,6 +559,24 @@ export async function openConsentRows<
       bind('consent_records', 'wording_snapshot', row.id),
       row.wordingSnapshot,
     ),
+    ...('witnessName' in row
+      ? {
+          witnessName: await openText(
+            scope,
+            bind('consent_records', 'witness_name', row.id),
+            row.witnessName ?? null,
+          ),
+        }
+      : {}),
+    ...('guardianName' in row
+      ? {
+          guardianName: await openText(
+            scope,
+            bind('consent_records', 'guardian_name', row.id),
+            row.guardianName ?? null,
+          ),
+        }
+      : {}),
   }));
 }
 

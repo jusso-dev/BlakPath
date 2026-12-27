@@ -1,4 +1,4 @@
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, gt, isNull, or } from 'drizzle-orm';
 import { z, ZodError } from 'zod';
 import { consentRecords, representativeAuthorisations } from '@/db/schema';
 import { currentScope } from '@/db/tenant-db';
@@ -24,6 +24,8 @@ import {
  */
 
 export type RepresentativeRow = typeof representativeAuthorisations.$inferSelect;
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const requestSchema = z.object({
   subjectUserId: z.uuid(),
@@ -144,6 +146,7 @@ export async function activateRepresentativeAccess(
 ): Promise<RepresentativeRow> {
   const ctx = requireTenantContext();
   requireAny(subjectFromContext(ctx), REPRESENTATIVE_ACCESS_PERMISSIONS);
+  if (!UUID_PATTERN.test(id)) throw new AuthorizationError('POLICY_DENIED');
   const scope = currentScope();
   const rows = await scope.db
     .select()
@@ -178,10 +181,7 @@ export async function activateRepresentativeAccess(
     });
     throw new AuthorizationError('POLICY_DENIED');
   }
-  if (
-    !existing.consentRecordId ||
-    !(await liveConsent(scope, existing.consentRecordId, existing.subjectUserId))
-  ) {
+  if (!existing.consentRecordId) {
     await recordAudit({
       action: 'representative.activated',
       resourceType: 'representative_authorisation',
@@ -191,18 +191,58 @@ export async function activateRepresentativeAccess(
     });
     throw new AuthorizationError('POLICY_DENIED');
   }
-  return scope.db.transaction(async (tx) => {
+
+  const consentRecordId = existing.consentRecordId;
+  // Serialize against concurrent `withdrawConsent` using the same lock order
+  // (consent_records -> representative_authorisations) so withdrawal and
+  // activation cannot race or deadlock.
+  const outcome = await scope.db.transaction(async (tx) => {
+    const now = new Date();
+    const consentRows = await tx
+      .select({
+        id: consentRecords.id,
+        status: consentRecords.status,
+        revokedAt: consentRecords.revokedAt,
+        expiresAt: consentRecords.expiresAt,
+      })
+      .from(consentRecords)
+      .where(
+        and(
+          eq(consentRecords.organisationId, scope.organisationId),
+          eq(consentRecords.id, consentRecordId),
+          eq(consentRecords.subjectUserId, existing.subjectUserId),
+          eq(consentRecords.purpose, 'representative-access'),
+          eq(consentRecords.status, 'granted'),
+        ),
+      )
+      .for('update');
+    const consent = consentRows[0];
+    if (
+      !consent ||
+      consent.revokedAt ||
+      (consent.expiresAt && consent.expiresAt.getTime() <= now.getTime())
+    ) {
+      return { kind: 'consent_lapsed' as const };
+    }
+
     const updated = await tx
       .update(representativeAuthorisations)
-      .set({ status: 'active', grantedAt: new Date() })
+      .set({ status: 'active', grantedAt: now })
       .where(
         scope.where(
           representativeAuthorisations.organisationId,
           eq(representativeAuthorisations.id, id),
+          eq(representativeAuthorisations.status, 'pending'),
+          or(
+            isNull(representativeAuthorisations.expiresAt),
+            gt(representativeAuthorisations.expiresAt, now),
+          ),
         ),
       )
       .returning();
-    const row = expectRow(updated[0], 'representative authorisation');
+    const row = updated[0];
+    if (!row) return { kind: 'not_pending' as const };
+
     await recordAudit(
       {
         action: 'representative.activated',
@@ -212,13 +252,29 @@ export async function activateRepresentativeAccess(
       },
       tx,
     );
-    return row;
+    return { kind: 'activated' as const, row };
   });
+
+  if (outcome.kind === 'consent_lapsed') {
+    await recordAudit({
+      action: 'representative.activated',
+      resourceType: 'representative_authorisation',
+      resourceId: id,
+      result: 'denied',
+      reason: 'representative.consent_lapsed',
+    });
+    throw new AuthorizationError('POLICY_DENIED');
+  }
+  if (outcome.kind !== 'activated') {
+    throw new AuthorizationError('POLICY_DENIED');
+  }
+  return outcome.row;
 }
 
 export async function revokeRepresentativeAccess(id: string): Promise<RepresentativeRow> {
   const ctx = requireTenantContext();
   requireAny(subjectFromContext(ctx), REPRESENTATIVE_ACCESS_PERMISSIONS);
+  if (!UUID_PATTERN.test(id)) throw new AuthorizationError('POLICY_DENIED');
   const scope = currentScope();
   if (isApplicantOnlyRoleSet(ctx.roles)) {
     const owner = await scope.db

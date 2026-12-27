@@ -379,6 +379,13 @@
       "when": 1798346660267,
       "tag": "0053_hot_auth_tenancy_fk_indexes",
       "breakpoints": true
+    },
+    {
+      "idx": 54,
+      "version": "7",
+      "when": 1798350555798,
+      "tag": "0054_consent_ledger_v2",
+      "breakpoints": true
     }
   ]
 }

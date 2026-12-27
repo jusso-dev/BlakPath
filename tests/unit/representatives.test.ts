@@ -158,8 +158,7 @@ describe('representative access', () => {
 
     script.results.push(
       [pending],
-      [{ id: CONSENT }],
-      [{ revokedAt: null, expiresAt: null }],
+      [{ id: CONSENT, status: 'granted', revokedAt: null, expiresAt: null }],
       [{ id: AUTH_ID, status: 'active' }],
     );
     await expect(
@@ -168,6 +167,16 @@ describe('representative access', () => {
       status: 'active',
     });
     expect(script.writes.at(-1)?.payload).toMatchObject({ status: 'active' });
+  });
+
+  it('refuses malformed non-UUID ids before hitting the database', async () => {
+    await expect(
+      asIntake(() => activateRepresentativeAccess('not-a-uuid')),
+    ).rejects.toMatchObject({ code: 'POLICY_DENIED' });
+    await expect(
+      asIntake(() => revokeRepresentativeAccess('not-a-uuid')),
+    ).rejects.toMatchObject({ code: 'POLICY_DENIED' });
+    expect(script.ops).toEqual([]);
   });
 
   it('rejects requesting or activating an already-expired authorisation', async () => {

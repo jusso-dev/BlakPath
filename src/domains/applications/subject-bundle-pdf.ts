@@ -460,13 +460,17 @@ export async function renderSubjectBundlePdf(
   } else {
     for (const consent of bundle.consentRecords) {
       drawText(
-        `${consent.purpose} · Status: ${consent.status} · Granted ${formatDate(consent.grantedAt)}`,
+        `${consent.purpose} · Status: ${consent.status} · Method: ${consent.method} · Granted ${formatDate(consent.grantedAt)}`,
         BODY_SIZE,
         bold,
         ink,
         6,
       );
       const extras = [
+        consent.wordingVersion ? `Wording v${consent.wordingVersion}` : null,
+        consent.guardianRelationship
+          ? `Guardian/rep: ${consent.guardianRelationship}`
+          : null,
         consent.expiresAt ? `Expires ${formatDate(consent.expiresAt)}` : null,
         consent.revokedAt ? `Withdrawn ${formatDate(consent.revokedAt)}` : null,
         consent.notes ? `Notes: ${consent.notes}` : null,

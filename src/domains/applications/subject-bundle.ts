@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, isNull, ne } from 'drizzle-orm';
+import { and, asc, desc, eq, isNull, ne, or } from 'drizzle-orm';
 import {
   certificates,
   consentRecords,
@@ -202,11 +202,14 @@ export interface ApplicationSubjectBundle {
   readonly consentRecords: ReadonlyArray<{
     readonly id: string;
     readonly purpose: string;
+    readonly method: string;
+    readonly guardianRelationship: string | null;
     readonly status: string;
     readonly grantedAt: string;
     readonly expiresAt: string | null;
     readonly revokedAt: string | null;
     readonly notes: string | null;
+    readonly wordingVersion: string | null;
     readonly wordingSnapshot: string | null;
   }>;
 }
@@ -423,23 +426,33 @@ export async function buildApplicationSubjectBundle(
         ),
       )
       .orderBy(asc(correspondenceItems.sentAt)),
-    application.applicantUserId
+    application.applicantUserId || application.clientId
       ? scope.db
           .select({
             id: consentRecords.id,
             purpose: consentRecords.purpose,
+            method: consentRecords.method,
+            guardianRelationship: consentRecords.guardianRelationship,
             status: consentRecords.status,
             grantedAt: consentRecords.grantedAt,
             expiresAt: consentRecords.expiresAt,
             revokedAt: consentRecords.revokedAt,
             notes: consentRecords.notes,
+            wordingVersion: consentRecords.wordingVersion,
             wordingSnapshot: consentRecords.wordingSnapshot,
           })
           .from(consentRecords)
           .where(
             scope.where(
               consentRecords.organisationId,
-              eq(consentRecords.subjectUserId, application.applicantUserId),
+              application.applicantUserId && application.clientId
+                ? or(
+                    eq(consentRecords.subjectUserId, application.applicantUserId),
+                    eq(consentRecords.clientId, application.clientId),
+                  )
+                : application.applicantUserId
+                  ? eq(consentRecords.subjectUserId, application.applicantUserId)
+                  : eq(consentRecords.clientId, application.clientId!),
             ),
           )
           .orderBy(asc(consentRecords.grantedAt))
@@ -494,7 +507,7 @@ export async function buildApplicationSubjectBundle(
     'decisions (finalised only)',
     'certificates (issued/revoked only)',
     'correspondence_items (sent only)',
-    ...(application.applicantUserId ? ['consent_records'] : []),
+    ...(application.applicantUserId || application.clientId ? ['consent_records'] : []),
   ];
 
   const omittedSections: SubjectBundleOmittedSection[] = [
@@ -529,11 +542,11 @@ export async function buildApplicationSubjectBundle(
     });
   }
 
-  if (!application.applicantUserId) {
+  if (!application.applicantUserId && !application.clientId) {
     omittedSections.push({
       section: 'consentRecords',
       reason:
-        'No portal user account is linked to this application; any offline or paper consent records are held separately by the organisation.',
+        'No portal user account or client person record is linked to this application; any offline or paper consent records are held separately by the organisation.',
     });
   }
 
@@ -649,11 +662,14 @@ export async function buildApplicationSubjectBundle(
     consentRecords: openedConsents.map((consent) => ({
       id: consent.id,
       purpose: consent.purpose,
+      method: consent.method,
+      guardianRelationship: consent.guardianRelationship,
       status: consent.status,
       grantedAt: consent.grantedAt.toISOString(),
       expiresAt: consent.expiresAt?.toISOString() ?? null,
       revokedAt: consent.revokedAt?.toISOString() ?? null,
       notes: consent.notes,
+      wordingVersion: consent.wordingVersion,
       wordingSnapshot: consent.wordingSnapshot,
     })),
   };

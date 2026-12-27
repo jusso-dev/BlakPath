@@ -23,6 +23,20 @@ const sealing = vi.hoisted(() => ({
     async (organisationId: string, _rowId: string, wording: unknown) =>
       wording === null ? null : `sealed:${organisationId}:${JSON.stringify(wording)}`,
   ),
+  sealConsentNames: vi.fn(
+    async (
+      organisationId: string,
+      _rowId: string,
+      names: { witnessName?: string | null; guardianName?: string | null },
+    ) => ({
+      witnessName: names.witnessName
+        ? `sealed:${organisationId}:witness:${names.witnessName}`
+        : null,
+      guardianName: names.guardianName
+        ? `sealed:${organisationId}:guardian:${names.guardianName}`
+        : null,
+    }),
+  ),
   openConsentRows: vi.fn(async (_organisationId: string, rows: readonly unknown[]) => [
     ...rows,
   ]),
@@ -30,8 +44,13 @@ const sealing = vi.hoisted(() => ({
 
 vi.mock('@/lib/encryption/tenant-fields', () => sealing);
 
-const { recordConsent, withdrawConsent, listConsents, hasLiveConsent } =
-  await import('@/domains/consent');
+const {
+  recordConsent,
+  withdrawConsent,
+  listConsents,
+  listConsentsForClient,
+  hasLiveConsent,
+} = await import('@/domains/consent');
 const { consentRecords } = await import('@/db/schema');
 const { AuthorizationError } = await import('@/lib/permissions/errors');
 const { TenantContextError, runWithTenantContext } =
@@ -50,6 +69,7 @@ beforeEach(() => {
   audit.recordAudit.mockClear();
   trackAudit(audit.recordAudit);
   sealing.sealWordingSnapshot.mockClear();
+  sealing.sealConsentNames.mockClear();
   sealing.openConsentRows.mockClear();
 });
 
@@ -143,14 +163,141 @@ describe('consent', () => {
       ),
     ).rejects.toThrow(/permission/i);
 
-    script.results.push([{ id: 'consent-1', status: 'withdrawn' }]);
+    script.results.push([{ id: 'consent-1', status: 'withdrawn' }], []);
     await expect(
       runWithTenantContext(tenantContext(['application:assign']), () =>
         withdrawConsent('consent-1'),
       ),
     ).resolves.toMatchObject({ status: 'withdrawn' });
-    expect(script.writes.at(-1)?.payload).toMatchObject({ status: 'withdrawn' });
+    expect(script.writes[0]?.payload).toMatchObject({ status: 'withdrawn' });
     expect(script.wheres[0]).toBe(consentRecords.organisationId);
+  });
+
+  it('cascades consent withdrawal to revoke linked representative authorisations in the same transaction', async () => {
+    script.results.push(
+      [{ id: 'consent-rep', status: 'withdrawn' }],
+      [{ id: 'rep-auth-1' }, { id: 'rep-auth-2' }],
+    );
+
+    await expect(
+      runWithTenantContext(tenantContext(['application:assign']), () =>
+        withdrawConsent('consent-rep'),
+      ),
+    ).resolves.toMatchObject({ id: 'consent-rep', status: 'withdrawn' });
+
+    expect(script.writes).toHaveLength(2);
+    expect(script.writes[1]?.payload).toMatchObject({ status: 'revoked' });
+    expect(audit.recordAudit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'consent.withdrawn',
+        resourceId: 'consent-rep',
+        after: {
+          data: { revokedRepresentativeCount: 2 },
+          allow: ['revokedRepresentativeCount'],
+        },
+      }),
+      expect.anything(),
+    );
+    expect(audit.recordAudit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'representative.revoked',
+        resourceId: 'rep-auth-1',
+        reason: 'consent.withdrawn',
+      }),
+      expect.anything(),
+    );
+    expect(audit.recordAudit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'representative.revoked',
+        resourceId: 'rep-auth-2',
+        reason: 'consent.withdrawn',
+      }),
+      expect.anything(),
+    );
+    expectAuditedInTransaction('representative.revoked');
+  });
+
+  it('records versioned consent for non-account clients, verbal witnesses, and guardians with encrypted names', async () => {
+    const CLIENT_ID = '00000000-0000-4000-8000-0000000000cc';
+
+    // Requires either subjectUserId or clientId
+    await expect(
+      runWithTenantContext(tenantContext(['application:create']), () =>
+        recordConsent({ purpose: 'evidence-handling' }),
+      ),
+    ).rejects.toThrow();
+
+    // Verbal consent requires witnessName
+    await expect(
+      runWithTenantContext(tenantContext(['application:create']), () =>
+        recordConsent({
+          clientId: CLIENT_ID,
+          purpose: 'evidence-handling',
+          method: 'verbal_witnessed',
+        }),
+      ),
+    ).rejects.toThrow();
+
+    // Guardian consent requires guardianName and guardianRelationship
+    await expect(
+      runWithTenantContext(tenantContext(['application:create']), () =>
+        recordConsent({
+          clientId: CLIENT_ID,
+          purpose: 'evidence-handling',
+          method: 'guardian_representative',
+          guardianName: 'Aunty May',
+        }),
+      ),
+    ).rejects.toThrow();
+
+    // Record guardian consent for a non-account client with APP 5 wording version + SHA-256
+    script.results.push(
+      [{ id: CLIENT_ID }], // assertTenantClient
+      [{ consentWording: { title: 'Notice', version: '2026-12', body: 'Privacy text' } }],
+      [
+        {
+          id: 'consent-client-1',
+          clientId: CLIENT_ID,
+          subjectUserId: null,
+          method: 'guardian_representative',
+          wordingVersion: '2026-12',
+          status: 'granted',
+          wordingSnapshot: 'sealed',
+        },
+      ],
+    );
+
+    const created = await runWithTenantContext(
+      tenantContext(['application:create']),
+      () =>
+        recordConsent({
+          clientId: CLIENT_ID,
+          purpose: 'inter-organisation-sharing',
+          method: 'guardian_representative',
+          guardianName: 'Aunty May',
+          guardianRelationship: 'legal_guardian',
+        }),
+    );
+    expect(created).toMatchObject({ id: 'consent-client-1', clientId: CLIENT_ID });
+    const insertPayload = script.writes[0]?.payload as Record<string, unknown>;
+    expect(insertPayload.subjectUserId).toBeNull();
+    expect(insertPayload.clientId).toBe(CLIENT_ID);
+    expect(insertPayload.wordingVersion).toBe('2026-12');
+    expect(insertPayload.wordingSha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(insertPayload.guardianName).toBe(`sealed:${ORG_ID}:guardian:Aunty May`);
+    // Audit metadata never includes encrypted guardian/witness names.
+    expect(JSON.stringify(audit.recordAudit.mock.calls)).not.toContain('Aunty May');
+
+    // Staff can list consents for a non-account client; applicants are refused.
+    script.results.push([{ id: CLIENT_ID }], [{ id: 'consent-client-1' }]);
+    await expect(
+      runWithTenantContext(tenantContext(['application:read-any']), () =>
+        listConsentsForClient(CLIENT_ID),
+      ),
+    ).resolves.toEqual([{ id: 'consent-client-1' }]);
+    await expect(
+      asApplicant(() => listConsentsForClient(CLIENT_ID)),
+    ).rejects.toMatchObject({ code: 'POLICY_DENIED' });
   });
 
   it('lists grants and reports whether a live grant is on file', async () => {
@@ -245,11 +392,12 @@ describe('applicant-only callers', () => {
     script.results.push(
       [{ subjectUserId: USER_ID }],
       [{ id: 'consent-1', status: 'withdrawn' }],
+      [],
     );
     await expect(asApplicant(() => withdrawConsent('consent-1'))).resolves.toMatchObject({
       status: 'withdrawn',
     });
-    expect(script.ops).toEqual(['select', 'update']);
+    expect(script.ops).toEqual(['select', 'update', 'update']);
   });
 
   it('leaves staff able to read consent for any person', async () => {
