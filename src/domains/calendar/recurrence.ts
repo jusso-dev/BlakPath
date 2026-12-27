@@ -132,6 +132,22 @@ function zoneOffsetMs(utcMs: number, formatter: Intl.DateTimeFormat): number {
   return asUtc - wholeSecondUtc;
 }
 
+function matchesWall(
+  utcMs: number,
+  target: WallClockParts,
+  formatter: Intl.DateTimeFormat,
+): boolean {
+  const actual = wallPartsInZone(new Date(utcMs), formatter);
+  return (
+    actual.year === target.year &&
+    actual.month === target.month &&
+    actual.day === target.day &&
+    actual.hour === target.hour &&
+    actual.minute === target.minute &&
+    actual.second === target.second
+  );
+}
+
 function wallTimeToUtc(
   target: WallClockParts,
   ms: number,
@@ -146,9 +162,22 @@ function wallTimeToUtc(
     target.second,
     ms,
   );
-  const firstGuess = targetWallMs - zoneOffsetMs(targetWallMs, formatter);
-  const refinedOffset = zoneOffsetMs(firstGuess, formatter);
-  return new Date(targetWallMs - refinedOffset);
+  const offEarly = zoneOffsetMs(targetWallMs - 86_400_000, formatter);
+  const offLate = zoneOffsetMs(targetWallMs + 86_400_000, formatter);
+  const candEarly = targetWallMs - offEarly;
+  const candLate = targetWallMs - offLate;
+  const earlyMatches = matchesWall(candEarly, target, formatter);
+  const lateMatches = matchesWall(candLate, target, formatter);
+
+  if (earlyMatches && lateMatches) {
+    // Fall-back fold: local wall time occurs twice; choose the earlier instant (RFC 5545).
+    return new Date(Math.min(candEarly, candLate));
+  }
+  if (earlyMatches) return new Date(candEarly);
+  if (lateMatches) return new Date(candLate);
+  // Spring-forward gap: nonexistent local time; apply pre-transition offset
+  // (RFC 5545 §3.3.5 / Erratum 4271).
+  return new Date(candEarly);
 }
 
 /**

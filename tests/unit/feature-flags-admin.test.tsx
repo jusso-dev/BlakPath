@@ -48,6 +48,7 @@ const INITIAL_SNAPSHOT: OperatorFeatureFlagsSnapshot = {
       hasAiGovernanceApproval: true,
     },
   ],
+  organisationsTruncated: false,
 };
 
 beforeEach(() => {
@@ -149,5 +150,77 @@ describe('OperatorFeatureFlagsAdmin', () => {
       '/api/admin/feature-flags',
       expect.objectContaining({ method: 'DELETE' }),
     );
+  });
+
+  it('supports platform-wide aiFeatures emergency disable, lifting it, and filtering organisations', async () => {
+    const fetchMock = vi.mocked(fetch);
+    const emergencyDisabledSnapshot: OperatorFeatureFlagsSnapshot = {
+      ...INITIAL_SNAPSHOT,
+      platformDefaults: [
+        INITIAL_SNAPSHOT.platformDefaults[0]!,
+        {
+          key: 'aiFeatures',
+          enabled: false,
+          hasStoredRow: true,
+          updatedAt: '2026-11-03T00:00:00.000Z',
+        },
+      ],
+    };
+
+    fetchMock
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            result: {
+              key: 'aiFeatures',
+              organisationId: null,
+              enabled: false,
+              changed: true,
+            },
+            snapshot: emergencyDisabledSnapshot,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            result: { key: 'aiFeatures', organisationId: null, cleared: true },
+            snapshot: INITIAL_SNAPSHOT,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ ...INITIAL_SNAPSHOT, organisationsTruncated: true }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      );
+
+    render(<OperatorFeatureFlagsAdmin initial={INITIAL_SNAPSHOT} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Emergency disable all' }));
+    expect(await screen.findByText('Emergency disabled platform-wide')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Lift emergency disable' }));
+    expect(await screen.findByText('Tenant opt-in only')).toBeTruthy();
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      '/api/admin/feature-flags',
+      expect.objectContaining({
+        method: 'DELETE',
+        body: JSON.stringify({ key: 'aiFeatures', organisationId: null }),
+      }),
+    );
+
+    fireEvent.change(screen.getByLabelText('Filter organisations'), {
+      target: { value: 'Awabakal' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Filter' }));
+    expect(
+      await screen.findByText(/Showing the first 500 matching organisations/),
+    ).toBeTruthy();
+    expect(fetchMock).toHaveBeenLastCalledWith('/api/admin/feature-flags?q=Awabakal');
   });
 });

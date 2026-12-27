@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, ilike, inArray, isNull, or, sql } from 'drizzle-orm';
 import { db } from '@/db/client';
 import { aiGovernanceApprovals, featureFlags, organisations } from '@/db/schema';
 import { recordPlatformAudit } from '@/domains/audit/service';
@@ -29,7 +29,7 @@ import {
  *
  * GOVERNANCE INVARIANT: `aiFeatures` can NEVER be enabled by a platform
  * operator. Only an organisation administrator with step-up authentication and
- * a recorded governance approval can opt in (`/api/organisation/ai-features`).
+ * a recorded governance approval can opt in (`/api/settings/ai-features`).
  * Operators may inspect status and disable `aiFeatures` as a safety kill switch.
  */
 
@@ -69,34 +69,56 @@ export interface OperatorFeatureFlagOverrideView {
   readonly updatedAt: string;
 }
 
+export interface ListOperatorFeatureFlagsOptions {
+  readonly q?: string | null | undefined;
+}
+
 export interface OperatorFeatureFlagsSnapshot {
   readonly platformDefaults: readonly OperatorPlatformDefaultView[];
   readonly overrides: readonly OperatorFeatureFlagOverrideView[];
   readonly organisations: readonly OperatorOrganisationSummary[];
+  readonly organisationsTruncated: boolean;
 }
 
 const KNOWN_KEYS = new Set<string>(FEATURE_FLAG_KEYS);
+const ORG_LIST_LIMIT = 500;
 
 function isFeatureFlagKey(value: string): value is FeatureFlagKey {
   return KNOWN_KEYS.has(value);
+}
+
+function escapeLike(value: string): string {
+  return value.replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_');
 }
 
 /**
  * Read current platform defaults, organisation overrides, and organisation
  * directory metadata for the platform operator console.
  */
-export async function listOperatorFeatureFlags(): Promise<OperatorFeatureFlagsSnapshot> {
-  const [orgRows, flagRows, approvalRows] = await Promise.all([
-    db
-      .select({
-        id: organisations.id,
-        legalName: organisations.legalName,
-        slug: organisations.slug,
-        status: organisations.status,
-      })
-      .from(organisations)
-      .orderBy(asc(organisations.legalName))
-      .limit(500),
+export async function listOperatorFeatureFlags(
+  options?: ListOperatorFeatureFlagsOptions,
+): Promise<OperatorFeatureFlagsSnapshot> {
+  const query = options?.q?.trim() ?? '';
+  const orgQuery = db
+    .select({
+      id: organisations.id,
+      legalName: organisations.legalName,
+      slug: organisations.slug,
+      status: organisations.status,
+    })
+    .from(organisations);
+
+  const filteredOrgQuery = query
+    ? orgQuery.where(
+        or(
+          ilike(organisations.legalName, `%${escapeLike(query)}%`),
+          ilike(organisations.slug, `%${escapeLike(query)}%`),
+        ),
+      )
+    : orgQuery;
+
+  const [orgRowsRaw, flagRows, approvalRows] = await Promise.all([
+    filteredOrgQuery.orderBy(asc(organisations.legalName)).limit(ORG_LIST_LIMIT + 1),
     db
       .select({
         id: featureFlags.id,
@@ -113,8 +135,37 @@ export async function listOperatorFeatureFlags(): Promise<OperatorFeatureFlagsSn
       .from(aiGovernanceApprovals),
   ]);
 
+  const organisationsTruncated = orgRowsRaw.length > ORG_LIST_LIMIT;
+  const orgRows = organisationsTruncated
+    ? orgRowsRaw.slice(0, ORG_LIST_LIMIT)
+    : orgRowsRaw;
+
   const approvedOrgs = new Set(approvalRows.map((row) => row.organisationId));
   const orgById = new Map(orgRows.map((org) => [org.id, org]));
+
+  // Ensure active overrides are never hidden when organisations exceed the
+  // picker page cap or when the operator filters the organisation dropdown.
+  const missingOverrideOrgIds = [
+    ...new Set(
+      flagRows
+        .map((row) => row.organisationId)
+        .filter((id): id is string => id !== null && !orgById.has(id)),
+    ),
+  ];
+  if (missingOverrideOrgIds.length > 0) {
+    const extraOrgs = await db
+      .select({
+        id: organisations.id,
+        legalName: organisations.legalName,
+        slug: organisations.slug,
+        status: organisations.status,
+      })
+      .from(organisations)
+      .where(inArray(organisations.id, missingOverrideOrgIds));
+    for (const org of extraOrgs) {
+      orgById.set(org.id, org);
+    }
+  }
 
   const platformRowByKey = new Map<
     FeatureFlagKey,
@@ -177,6 +228,7 @@ export async function listOperatorFeatureFlags(): Promise<OperatorFeatureFlagsSn
     platformDefaults,
     overrides,
     organisations: orgSummaries,
+    organisationsTruncated,
   };
 }
 
@@ -232,7 +284,9 @@ export async function setOperatorFeatureFlag(
       .limit(1);
     if (!org) throw new FeatureFlagOrganisationNotFoundError();
 
+    const lockName = `feature-flag:org:${orgId}:${input.key}`;
     const changed = await db.transaction(async (tx) => {
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${lockName}))`);
       const existing = await tx
         .select({ id: featureFlags.id, enabled: featureFlags.enabled })
         .from(featureFlags)
@@ -398,35 +452,94 @@ export async function setOperatorFeatureFlag(
 }
 
 /**
- * Remove a per-organisation override so the tenant falls back to the platform
- * default. Audited on the platform chain when a row is actually removed.
+ * Remove a per-organisation override (so the tenant falls back to the platform
+ * default) or remove a stored platform default row (for example, lifting a
+ * platform-wide `aiFeatures` emergency disable back to tenant opt-in).
+ * Audited on the platform chain when a row is actually removed.
  */
 export async function clearOrganisationFeatureFlagOverride(
   raw: ClearFeatureFlagOverrideInput,
   actor: OperatorActor,
 ): Promise<{
   readonly key: FeatureFlagKey;
-  readonly organisationId: string;
+  readonly organisationId: string | null;
   readonly cleared: boolean;
 }> {
   const input = clearFeatureFlagOverrideSchema.parse(raw);
 
+  if (input.organisationId === null) {
+    const lockName = `feature-flag:platform:${input.key}`;
+    const cleared = await db.transaction(async (tx) => {
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${lockName}))`);
+      const deleted = await tx
+        .delete(featureFlags)
+        .where(and(isNull(featureFlags.organisationId), eq(featureFlags.key, input.key)))
+        .returning({ id: featureFlags.id, enabled: featureFlags.enabled });
+
+      const removed = deleted[0];
+      if (!removed) return false;
+
+      await recordPlatformAudit(
+        {
+          action: 'admin.feature_flag_changed',
+          resourceType: 'feature_flag',
+          resourceId: input.key,
+          result: 'success',
+          reason: 'feature_flag.platform_default_cleared',
+          actorUserId: actor.actorUserId,
+          actingRole: 'platform-operator',
+          sessionId: actor.sessionId,
+          correlationId: actor.correlationId,
+          requestId: actor.requestId,
+          ipAddress: actor.ipAddress ?? null,
+          userAgent: actor.userAgent ?? null,
+          before: {
+            data: {
+              key: input.key,
+              scope: 'platform',
+              organisationId: null,
+              overridePresent: true,
+              enabled: removed.enabled,
+            },
+            allow: ['key', 'scope', 'organisationId', 'overridePresent', 'enabled'],
+          },
+          after: {
+            data: {
+              key: input.key,
+              scope: 'platform',
+              organisationId: null,
+              overridePresent: false,
+              enabled: null,
+            },
+            allow: ['key', 'scope', 'organisationId', 'overridePresent', 'enabled'],
+          },
+        },
+        tx,
+      );
+      return true;
+    });
+
+    return {
+      key: input.key,
+      organisationId: null,
+      cleared,
+    };
+  }
+
+  const orgId = input.organisationId;
   const [org] = await db
     .select({ id: organisations.id })
     .from(organisations)
-    .where(eq(organisations.id, input.organisationId))
+    .where(eq(organisations.id, orgId))
     .limit(1);
   if (!org) throw new FeatureFlagOrganisationNotFoundError();
 
+  const lockName = `feature-flag:org:${orgId}:${input.key}`;
   const cleared = await db.transaction(async (tx) => {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${lockName}))`);
     const deleted = await tx
       .delete(featureFlags)
-      .where(
-        and(
-          eq(featureFlags.organisationId, input.organisationId),
-          eq(featureFlags.key, input.key),
-        ),
-      )
+      .where(and(eq(featureFlags.organisationId, orgId), eq(featureFlags.key, input.key)))
       .returning({ id: featureFlags.id, enabled: featureFlags.enabled });
 
     const removed = deleted[0];
@@ -450,7 +563,7 @@ export async function clearOrganisationFeatureFlagOverride(
           data: {
             key: input.key,
             scope: 'organisation',
-            organisationId: input.organisationId,
+            organisationId: orgId,
             overridePresent: true,
             enabled: removed.enabled,
           },
@@ -460,7 +573,7 @@ export async function clearOrganisationFeatureFlagOverride(
           data: {
             key: input.key,
             scope: 'organisation',
-            organisationId: input.organisationId,
+            organisationId: orgId,
             overridePresent: false,
             enabled: null,
           },
@@ -474,7 +587,7 @@ export async function clearOrganisationFeatureFlagOverride(
 
   return {
     key: input.key,
-    organisationId: input.organisationId,
+    organisationId: orgId,
     cleared,
   };
 }

@@ -51,6 +51,23 @@ function isUuid(value: string): boolean {
   return uuidSchema.safeParse(value).success;
 }
 
+function getPgError(error: unknown): { code?: string; constraint?: string } | null {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current && typeof current === 'object'; depth += 1) {
+    const record = current as { code?: unknown; constraint?: unknown; cause?: unknown };
+    if (typeof record.code === 'string') {
+      return {
+        code: record.code,
+        ...(typeof record.constraint === 'string'
+          ? { constraint: record.constraint }
+          : {}),
+      };
+    }
+    current = record.cause;
+  }
+  return null;
+}
+
 function assertRoleManage(): ReturnType<typeof requireTenantContext> {
   const ctx = requireTenantContext();
   requirePermission(subjectFromContext(ctx), 'membership:manage');
@@ -198,42 +215,54 @@ export async function createCustomRole(
     throw new RoleSlugConflictError();
   }
 
-  const created = await scope.db.transaction(async (tx) => {
-    const inserted = await tx
-      .insert(roles)
-      .values(
-        scope.insertValues({
-          slug: input.slug,
-          name: input.name,
-          description: input.description ?? null,
-          isSystem: false,
-        }),
-      )
-      .returning();
-    const row = expectRow(inserted[0], 'role');
+  let created;
+  try {
+    created = await scope.db.transaction(async (tx) => {
+      const inserted = await tx
+        .insert(roles)
+        .values(
+          scope.insertValues({
+            slug: input.slug,
+            name: input.name,
+            description: input.description ?? null,
+            isSystem: false,
+          }),
+        )
+        .returning();
+      const row = expectRow(inserted[0], 'role');
 
-    await tx.insert(rolePermissions).values(
-      input.permissions.map((permissionKey) => ({
-        roleId: row.id,
-        permissionKey,
-      })),
-    );
+      await tx.insert(rolePermissions).values(
+        input.permissions.map((permissionKey) => ({
+          roleId: row.id,
+          permissionKey,
+        })),
+      );
 
-    await recordAudit(
-      {
-        action: 'role.created',
-        resourceType: 'role',
-        resourceId: row.id,
-        result: 'success',
-        after: {
-          data: { slug: row.slug, permissions: input.permissions },
-          allow: ['slug', 'permissions'],
+      await recordAudit(
+        {
+          action: 'role.created',
+          resourceType: 'role',
+          resourceId: row.id,
+          result: 'success',
+          after: {
+            data: { slug: row.slug, permissions: input.permissions },
+            allow: ['slug', 'permissions'],
+          },
         },
-      },
-      tx,
-    );
-    return row;
-  });
+        tx,
+      );
+      return row;
+    });
+  } catch (error) {
+    const pgError = getPgError(error);
+    if (
+      pgError?.code === '23505' &&
+      (!pgError.constraint || pgError.constraint === 'roles_org_slug_unique')
+    ) {
+      throw new RoleSlugConflictError();
+    }
+    throw error;
+  }
 
   return {
     id: created.id,
@@ -275,16 +304,7 @@ export async function updateCustomRole(
   }
 
   const scope = currentScope();
-  const currentGrants = await scope.db
-    .select({ permissionKey: rolePermissions.permissionKey })
-    .from(rolePermissions)
-    .where(eq(rolePermissions.roleId, roleId));
-  const beforePermissions = currentGrants
-    .map((g) => g.permissionKey)
-    .filter((key): key is Permission => isPermission(key))
-    .sort();
-
-  const updated = await scope.db.transaction(async (tx) => {
+  const { saved: updated, beforePermissions } = await scope.db.transaction(async (tx) => {
     const patch: Partial<typeof roles.$inferInsert> = { updatedAt: new Date() };
     if (input.name !== undefined) patch.name = input.name;
     if (input.description !== undefined) patch.description = input.description;
@@ -300,7 +320,19 @@ export async function updateCustomRole(
         ),
       )
       .returning();
-    const saved = expectRow(rows[0], 'role');
+    const saved = rows[0];
+    if (!saved) throw new AuthorizationError('POLICY_DENIED');
+
+    // Read current grants inside the transaction after acquiring the row lock
+    // on `roles` so concurrent edits serialize and `before` stays accurate.
+    const currentGrants = await tx
+      .select({ permissionKey: rolePermissions.permissionKey })
+      .from(rolePermissions)
+      .where(eq(rolePermissions.roleId, roleId));
+    const currentPermissions = currentGrants
+      .map((g) => g.permissionKey)
+      .filter((key): key is Permission => isPermission(key))
+      .sort();
 
     if (input.permissions) {
       await tx.delete(rolePermissions).where(eq(rolePermissions.roleId, roleId));
@@ -316,7 +348,7 @@ export async function updateCustomRole(
           resourceType: 'role',
           resourceId: roleId,
           result: 'success',
-          before: { data: { permissions: beforePermissions }, allow: ['permissions'] },
+          before: { data: { permissions: currentPermissions }, allow: ['permissions'] },
           after: { data: { permissions: input.permissions }, allow: ['permissions'] },
         },
         tx,
@@ -336,7 +368,7 @@ export async function updateCustomRole(
       );
     }
 
-    return saved;
+    return { saved, beforePermissions: currentPermissions };
   });
 
   const memberRows = await scope.db
@@ -364,60 +396,87 @@ export async function updateCustomRole(
 /** Delete an unused tenant custom role. Refuses built-in roles or roles still assigned. */
 export async function deleteCustomRole(roleId: string): Promise<void> {
   assertRoleManage();
-  const existing = await loadOwnedCustomRole(roleId);
-  if (!existing) throw new AuthorizationError('POLICY_DENIED');
+  if (!isUuid(roleId)) throw new AuthorizationError('POLICY_DENIED');
 
   const scope = currentScope();
-  const [assignedMembers, linkedInvitations] = await Promise.all([
-    scope.db
-      .select({ id: membershipRoles.id })
-      .from(membershipRoles)
-      .innerJoin(memberships, eq(memberships.id, membershipRoles.membershipId))
-      .where(
-        and(
-          eq(memberships.organisationId, scope.organisationId),
-          eq(membershipRoles.roleId, roleId),
-        ),
-      )
-      .limit(1),
-    scope.db
-      .select({ id: membershipInvitations.id })
-      .from(membershipInvitations)
-      .where(
-        and(
-          eq(membershipInvitations.organisationId, scope.organisationId),
-          eq(membershipInvitations.roleId, roleId),
-        ),
-      )
-      .limit(1),
-  ]);
+  try {
+    await scope.db.transaction(async (tx) => {
+      // Lock the role row first so concurrent membership_roles or
+      // membership_invitations inserts referencing this role (which acquire
+      // FOR KEY SHARE on `roles`) serialise against our in-use checks.
+      const lockedRows = await tx
+        .select({ id: roles.id, slug: roles.slug })
+        .from(roles)
+        .where(
+          and(
+            eq(roles.id, roleId),
+            eq(roles.organisationId, scope.organisationId),
+            eq(roles.isSystem, false),
+          ),
+        )
+        .for('update');
+      const existing = lockedRows[0];
+      if (!existing) throw new AuthorizationError('POLICY_DENIED');
 
-  if (assignedMembers.length > 0 || linkedInvitations.length > 0) {
-    throw new RoleInUseError();
+      const assignedMembers = await tx
+        .select({ id: membershipRoles.id })
+        .from(membershipRoles)
+        .innerJoin(memberships, eq(memberships.id, membershipRoles.membershipId))
+        .where(
+          and(
+            eq(memberships.organisationId, scope.organisationId),
+            eq(membershipRoles.roleId, roleId),
+          ),
+        )
+        .limit(1);
+      if (assignedMembers.length > 0) {
+        throw new RoleInUseError();
+      }
+
+      // Invitations remain stored for organisation access history with
+      // ON DELETE RESTRICT on role_id, so any referencing invitation blocks deletion.
+      const linkedInvitations = await tx
+        .select({ id: membershipInvitations.id })
+        .from(membershipInvitations)
+        .where(
+          and(
+            eq(membershipInvitations.organisationId, scope.organisationId),
+            eq(membershipInvitations.roleId, roleId),
+          ),
+        )
+        .limit(1);
+      if (linkedInvitations.length > 0) {
+        throw new RoleInUseError();
+      }
+
+      const deleted = await tx
+        .delete(roles)
+        .where(
+          and(
+            eq(roles.id, roleId),
+            eq(roles.organisationId, scope.organisationId),
+            eq(roles.isSystem, false),
+          ),
+        )
+        .returning({ id: roles.id });
+      if (deleted.length === 0) throw new AuthorizationError('POLICY_DENIED');
+
+      await recordAudit(
+        {
+          action: 'role.deleted',
+          resourceType: 'role',
+          resourceId: roleId,
+          result: 'success',
+          before: { data: { slug: existing.slug }, allow: ['slug'] },
+        },
+        tx,
+      );
+    });
+  } catch (error) {
+    const pgError = getPgError(error);
+    if (pgError?.code === '23503') {
+      throw new RoleInUseError();
+    }
+    throw error;
   }
-
-  await scope.db.transaction(async (tx) => {
-    const deleted = await tx
-      .delete(roles)
-      .where(
-        and(
-          eq(roles.id, roleId),
-          eq(roles.organisationId, scope.organisationId),
-          eq(roles.isSystem, false),
-        ),
-      )
-      .returning({ id: roles.id });
-    if (deleted.length === 0) throw new AuthorizationError('POLICY_DENIED');
-
-    await recordAudit(
-      {
-        action: 'role.deleted',
-        resourceType: 'role',
-        resourceId: roleId,
-        result: 'success',
-        before: { data: { slug: existing.slug }, allow: ['slug'] },
-      },
-      tx,
-    );
-  });
 }

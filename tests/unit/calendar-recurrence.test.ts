@@ -81,6 +81,50 @@ describe('expandOccurrences', () => {
     ]);
   });
 
+  it('applies pre-transition offset across spring-forward nonexistent wall times (RFC 5545)', () => {
+    // America/New_York springs forward on Sun 2026-03-08 at 02:00 EST -> 03:00 EDT.
+    // Daily 02:30 starting Sat 2026-03-07 02:30 EST (07:30Z):
+    // - Sat 2026-03-07 02:30 EST -> 2026-03-07T07:30:00Z
+    // - Sun 2026-03-08 02:30 (gap) -> 02:30 EST = 03:30 EDT -> 2026-03-08T07:30:00Z
+    // - Mon 2026-03-09 02:30 EDT -> 2026-03-09T06:30:00Z
+    const start = new Date('2026-03-07T07:30:00.000Z');
+    const out = expandOccurrences({
+      start,
+      end: null,
+      rrule: 'FREQ=DAILY;COUNT=3',
+      timezone: 'America/New_York',
+      from: new Date('2026-03-07T00:00:00.000Z'),
+      to: new Date('2026-03-10T00:00:00.000Z'),
+    });
+    expect(out.map((o) => o.start.toISOString())).toEqual([
+      '2026-03-07T07:30:00.000Z',
+      '2026-03-08T07:30:00.000Z',
+      '2026-03-09T06:30:00.000Z',
+    ]);
+  });
+
+  it('chooses the earlier instant on fall-back ambiguous wall times (RFC 5545)', () => {
+    // Australia/Sydney falls back on Sun 2026-04-05 at 03:00 AEDT -> 02:00 AEST.
+    // Daily 02:30 starting Sat 2026-04-04 02:30 AEDT (+11h = 2026-04-03T15:30:00Z):
+    // - Sat 2026-04-04 02:30 AEDT -> 2026-04-03T15:30:00Z
+    // - Sun 2026-04-05 02:30 (fold: first 02:30 AEDT) -> 2026-04-04T15:30:00Z
+    // - Mon 2026-04-06 02:30 AEST -> 2026-04-05T16:30:00Z
+    const start = new Date('2026-04-03T15:30:00.000Z');
+    const out = expandOccurrences({
+      start,
+      end: null,
+      rrule: 'FREQ=DAILY;COUNT=3',
+      timezone: 'Australia/Sydney',
+      from: new Date('2026-04-03T00:00:00.000Z'),
+      to: new Date('2026-04-07T00:00:00.000Z'),
+    });
+    expect(out.map((o) => o.start.toISOString())).toEqual([
+      '2026-04-03T15:30:00.000Z',
+      '2026-04-04T15:30:00.000Z',
+      '2026-04-05T16:30:00.000Z',
+    ]);
+  });
+
   it('falls back safely when timezone is invalid', () => {
     const start = new Date('2026-09-01T09:00:00.000Z');
     const out = expandOccurrences({

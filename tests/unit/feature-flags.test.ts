@@ -169,6 +169,7 @@ describe('setOperatorFeatureFlag', () => {
       enabled: false,
       changed: true,
     });
+    expect(executeCalls).toBe(1);
     expect(onConflictCalls).toBe(1);
     expect(recordPlatformAudit).toHaveBeenCalledOnce();
     expect(vi.mocked(recordPlatformAudit).mock.calls[0]?.[0]).toMatchObject({
@@ -265,6 +266,7 @@ describe('clearOrganisationFeatureFlagOverride', () => {
       organisationId: ORG_A,
       cleared: true,
     });
+    expect(executeCalls).toBe(1);
     expect(recordPlatformAudit).toHaveBeenCalledOnce();
     expect(vi.mocked(recordPlatformAudit).mock.calls[0]?.[0]).toMatchObject({
       action: 'admin.feature_flag_changed',
@@ -283,6 +285,28 @@ describe('clearOrganisationFeatureFlagOverride', () => {
     );
     expect(result.cleared).toBe(false);
     expect(recordPlatformAudit).not.toHaveBeenCalled();
+  });
+
+  it('clears a platform-wide aiFeatures emergency disable row when organisationId is null', async () => {
+    selected.push([{ id: 'ff-plat-ai', enabled: false }]);
+
+    const result = await clearOrganisationFeatureFlagOverride(
+      { key: 'aiFeatures', organisationId: null },
+      ACTOR,
+    );
+    expect(result).toEqual({
+      key: 'aiFeatures',
+      organisationId: null,
+      cleared: true,
+    });
+    expect(executeCalls).toBe(1);
+    expect(recordPlatformAudit).toHaveBeenCalledOnce();
+    expect(vi.mocked(recordPlatformAudit).mock.calls[0]?.[0]).toMatchObject({
+      action: 'admin.feature_flag_changed',
+      resourceId: 'aiFeatures',
+      result: 'success',
+      reason: 'feature_flag.platform_default_cleared',
+    });
   });
 });
 
@@ -351,11 +375,57 @@ describe('listOperatorFeatureFlags', () => {
         updatedAt: now.toISOString(),
       },
     ]);
+    expect(snapshot.organisationsTruncated).toBe(false);
     expect(
       snapshot.organisations.find((o) => o.id === ORG_A)?.hasAiGovernanceApproval,
     ).toBe(true);
     expect(
       snapshot.organisations.find((o) => o.id === ORG_B)?.hasAiGovernanceApproval,
     ).toBe(false);
+  });
+
+  it('loads override organisations that fall outside a filtered or capped directory page', async () => {
+    const now = new Date('2026-11-01T00:00:00.000Z');
+    const orgOutside = '00000000-0000-4000-8000-000000009999';
+    const pageOf501 = Array.from({ length: 501 }, (_, idx) => ({
+      id: `00000000-0000-4000-8000-${String(idx + 1).padStart(12, '0')}`,
+      legalName: `Council ${String(idx + 1).padStart(3, '0')}`,
+      slug: `council-${idx + 1}`,
+      status: 'active',
+    }));
+    selected.push(
+      pageOf501,
+      [
+        {
+          id: 'ff-extra',
+          organisationId: orgOutside,
+          key: 'aiFeatures',
+          enabled: true,
+          updatedAt: now,
+        },
+      ],
+      [{ organisationId: orgOutside }],
+      // Follow-up fetch for missing override organisations:
+      [
+        {
+          id: orgOutside,
+          legalName: 'Wurundjeri Council',
+          slug: 'wurundjeri',
+          status: 'active',
+        },
+      ],
+    );
+
+    const snapshot = await listOperatorFeatureFlags({ q: 'council' });
+    expect(snapshot.organisations).toHaveLength(500);
+    expect(snapshot.organisationsTruncated).toBe(true);
+    expect(snapshot.overrides).toEqual([
+      expect.objectContaining({
+        organisationId: orgOutside,
+        organisationName: 'Wurundjeri Council',
+        enabled: true,
+        hasAiGovernanceApproval: true,
+      }),
+    ]);
   });
 });

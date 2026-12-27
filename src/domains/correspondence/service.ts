@@ -768,7 +768,7 @@ export async function sendCorrespondence(
   if (!owned) throw new AuthorizationError('POLICY_DENIED');
   if (
     expectedApplicationId !== undefined &&
-    owned.applicationId !== expectedApplicationId
+    owned.applicationId.toLowerCase() !== expectedApplicationId.toLowerCase()
   ) {
     throw new AuthorizationError('POLICY_DENIED');
   }

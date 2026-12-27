@@ -12,7 +12,9 @@ export class RoleSeparationOfDutiesError extends Error {
 
 export class RoleInUseError extends Error {
   constructor() {
-    super('Reassign members and cancel invitations using this role before deleting it.');
+    super(
+      'This role cannot be deleted while it is assigned to members or referenced by organisation invitations.',
+    );
     this.name = 'RoleInUseError';
   }
 }

@@ -38,9 +38,12 @@ function operatorActor(
   };
 }
 
-export const GET = tenantHandler(async function GET(): Promise<Response> {
+export const GET = tenantHandler(async function GET(
+  request: NextRequest,
+): Promise<Response> {
   await requirePlatformOperatorIdentity();
-  const snapshot = await listOperatorFeatureFlags();
+  const q = request.nextUrl.searchParams.get('q');
+  const snapshot = await listOperatorFeatureFlags({ q });
   return NextResponse.json(snapshot);
 });
 
@@ -52,7 +55,8 @@ export const PUT = tenantHandler(async function PUT(
     typeof setOperatorFeatureFlag
   >[0];
   const result = await setOperatorFeatureFlag(body, operatorActor(request, operator));
-  const snapshot = await listOperatorFeatureFlags();
+  const q = request.nextUrl.searchParams.get('q');
+  const snapshot = await listOperatorFeatureFlags({ q });
   return NextResponse.json({ result, snapshot });
 });
 
@@ -67,6 +71,7 @@ export const DELETE = tenantHandler(async function DELETE(
     body,
     operatorActor(request, operator),
   );
-  const snapshot = await listOperatorFeatureFlags();
+  const q = request.nextUrl.searchParams.get('q');
+  const snapshot = await listOperatorFeatureFlags({ q });
   return NextResponse.json({ result, snapshot });
 });

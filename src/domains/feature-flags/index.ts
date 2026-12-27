@@ -20,6 +20,7 @@ export {
   clearOrganisationFeatureFlagOverride,
   listOperatorFeatureFlags,
   setOperatorFeatureFlag,
+  type ListOperatorFeatureFlagsOptions,
   type OperatorActor,
   type OperatorFeatureFlagOverrideView,
   type OperatorFeatureFlagsSnapshot,

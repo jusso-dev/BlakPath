@@ -14,7 +14,7 @@ export type SetFeatureFlagInput = z.infer<typeof setFeatureFlagSchema>;
 export const clearFeatureFlagOverrideSchema = z
   .object({
     key: z.enum(FEATURE_FLAG_KEYS),
-    organisationId: z.uuid(),
+    organisationId: z.uuid().nullable(),
   })
   .strict();
 

@@ -148,7 +148,8 @@ const BY_NAME: Record<string, { status: number; code: string; error: string }> =
   RoleInUseError: {
     status: 409,
     code: 'ROLE_IN_USE',
-    error: 'Reassign members and cancel invitations using this role before deleting it.',
+    error:
+      'This role cannot be deleted while it is assigned to members or referenced by organisation invitations.',
   },
   RoleSlugConflictError: {
     status: 409,

@@ -7,6 +7,7 @@ import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import {
   FEATURE_FLAG_CATALOG,
@@ -37,6 +38,8 @@ export function OperatorFeatureFlagsAdmin({
   initial: OperatorFeatureFlagsSnapshot;
 }) {
   const [snapshot, setSnapshot] = useState<OperatorFeatureFlagsSnapshot>(initial);
+  const [orgQueryInput, setOrgQueryInput] = useState<string>('');
+  const [activeOrgQuery, setActiveOrgQuery] = useState<string>('');
   const [selectedOrgId, setSelectedOrgId] = useState<string>(
     initial.organisations[0]?.id ?? '',
   );
@@ -56,10 +59,43 @@ export function OperatorFeatureFlagsAdmin({
   const selectedDef = getFeatureFlagDefinition(selectedKey);
   const canEnableSelected = operatorCanSetFlag(selectedKey, selectedOrgId || null, true);
 
+  function endpointForQuery(query: string): string {
+    return query
+      ? `/api/admin/feature-flags?q=${encodeURIComponent(query)}`
+      : '/api/admin/feature-flags';
+  }
+
+  function applySnapshot(next: OperatorFeatureFlagsSnapshot) {
+    setSnapshot(next);
+    if (!next.organisations.some((org) => org.id === selectedOrgId)) {
+      setSelectedOrgId(next.organisations[0]?.id ?? '');
+    }
+  }
+
   function onFlagKeyChange(nextKey: FeatureFlagKey) {
     setSelectedKey(nextKey);
     if (!getFeatureFlagDefinition(nextKey).operatorCanEnable) {
       setSelectedEnabled('false');
+    }
+  }
+
+  async function filterOrganisations(nextQuery: string) {
+    const trimmed = nextQuery.trim();
+    setBusy('filter-orgs');
+    setError(null);
+    try {
+      const response = await fetch(endpointForQuery(trimmed));
+      if (!response.ok) {
+        setError(await readError(response));
+        return;
+      }
+      const next = (await response.json()) as OperatorFeatureFlagsSnapshot;
+      setActiveOrgQuery(trimmed);
+      applySnapshot(next);
+    } catch {
+      setError('Could not load organisations.');
+    } finally {
+      setBusy(null);
     }
   }
 
@@ -74,7 +110,7 @@ export function OperatorFeatureFlagsAdmin({
     try {
       const response = await withStepUp(
         () =>
-          fetch('/api/admin/feature-flags', {
+          fetch(endpointForQuery(activeOrgQuery), {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload),
@@ -88,7 +124,7 @@ export function OperatorFeatureFlagsAdmin({
       const data = (await response.json()) as {
         snapshot: OperatorFeatureFlagsSnapshot;
       };
-      setSnapshot(data.snapshot);
+      applySnapshot(data.snapshot);
       setStatusMessage(successText);
     } catch {
       setError('That feature-flag change could not be saved.');
@@ -99,16 +135,17 @@ export function OperatorFeatureFlagsAdmin({
 
   async function clearOverride(
     key: FeatureFlagKey,
-    organisationId: string,
+    organisationId: string | null,
     orgName: string,
+    successText?: string,
   ) {
-    setBusy(`clear:${organisationId}:${key}`);
+    setBusy(`clear:${organisationId ?? 'platform'}:${key}`);
     setError(null);
     setStatusMessage(null);
     try {
       const response = await withStepUp(
         () =>
-          fetch('/api/admin/feature-flags', {
+          fetch(endpointForQuery(activeOrgQuery), {
             method: 'DELETE',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ key, organisationId }),
@@ -122,9 +159,10 @@ export function OperatorFeatureFlagsAdmin({
       const data = (await response.json()) as {
         snapshot: OperatorFeatureFlagsSnapshot;
       };
-      setSnapshot(data.snapshot);
+      applySnapshot(data.snapshot);
       setStatusMessage(
-        `Cleared ${getFeatureFlagDefinition(key).label} override for ${orgName}.`,
+        successText ??
+          `Cleared ${getFeatureFlagDefinition(key).label} override for ${orgName}.`,
       );
     } catch {
       setError('Could not clear that override.');
@@ -179,9 +217,13 @@ export function OperatorFeatureFlagsAdmin({
                 (item) => item.key === def.key,
               );
               const enabled = current?.enabled ?? def.defaultEnabled;
+              const hasStoredRow = current?.hasStoredRow ?? false;
               const nextEnabled = !enabled;
               const canToggle = operatorCanSetFlag(def.key, null, nextEnabled);
+              const isEmergencyDisabled =
+                !def.operatorCanEnable && hasStoredRow && !enabled;
               const actionKey = `platform:${def.key}`;
+              const clearPlatformKey = `clear:platform:${def.key}`;
               return (
                 <li
                   key={def.key}
@@ -194,10 +236,20 @@ export function OperatorFeatureFlagsAdmin({
                         {def.key}
                       </code>
                       <Badge
-                        tone={enabled ? 'success' : 'neutral'}
+                        tone={
+                          isEmergencyDisabled
+                            ? 'destructive'
+                            : enabled
+                              ? 'success'
+                              : 'neutral'
+                        }
                         icon={enabled ? ToggleRight : ToggleLeft}
                       >
-                        {enabled ? 'Enabled' : 'Disabled'}
+                        {isEmergencyDisabled
+                          ? 'Emergency disabled platform-wide'
+                          : enabled
+                            ? 'Enabled'
+                            : 'Disabled'}
                       </Badge>
                     </div>
                     <p className="text-muted-foreground text-sm">{def.description}</p>
@@ -211,7 +263,7 @@ export function OperatorFeatureFlagsAdmin({
                       </p>
                     ) : null}
                   </div>
-                  <div className="shrink-0">
+                  <div className="flex shrink-0 flex-wrap items-center gap-2">
                     {canToggle ? (
                       <Button
                         type="button"
@@ -232,10 +284,46 @@ export function OperatorFeatureFlagsAdmin({
                             ? 'Disable default'
                             : 'Enable default'}
                       </Button>
+                    ) : isEmergencyDisabled ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={locked}
+                        onClick={() =>
+                          void clearOverride(
+                            def.key,
+                            null,
+                            'platform default',
+                            `Lifted platform-wide emergency disable for ${def.label}. Organisations remain opt-in only.`,
+                          )
+                        }
+                      >
+                        {busy === clearPlatformKey
+                          ? 'Lifting…'
+                          : 'Lift emergency disable'}
+                      </Button>
                     ) : (
-                      <span className="text-muted-foreground text-xs">
-                        Tenant opt-in only
-                      </span>
+                      <>
+                        <span className="text-muted-foreground text-xs">
+                          Tenant opt-in only
+                        </span>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={locked}
+                          onClick={() =>
+                            void applyFlag(
+                              actionKey,
+                              { key: def.key, organisationId: null, enabled: false },
+                              `Emergency disabled ${def.label} across all organisations.`,
+                            )
+                          }
+                        >
+                          {busy === actionKey ? 'Saving…' : 'Emergency disable all'}
+                        </Button>
+                      </>
                     )}
                   </div>
                 </li>
@@ -249,10 +337,55 @@ export function OperatorFeatureFlagsAdmin({
         <CardHeader>
           <CardTitle className="text-base">Set an organisation override</CardTitle>
         </CardHeader>
-        <CardContent>
+        <CardContent className="grid gap-4">
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              void filterOrganisations(orgQueryInput);
+            }}
+            className="flex flex-wrap items-end gap-2"
+          >
+            <div className="grid min-w-[14rem] flex-1 gap-1.5">
+              <Label htmlFor="ff-org-filter">Filter organisations</Label>
+              <Input
+                id="ff-org-filter"
+                value={orgQueryInput}
+                disabled={locked}
+                placeholder="Search by legal name or slug"
+                onChange={(event) => setOrgQueryInput(event.target.value)}
+              />
+            </div>
+            <Button type="submit" size="sm" variant="outline" disabled={locked}>
+              {busy === 'filter-orgs' ? 'Searching…' : 'Filter'}
+            </Button>
+            {activeOrgQuery ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                disabled={locked}
+                onClick={() => {
+                  setOrgQueryInput('');
+                  void filterOrganisations('');
+                }}
+              >
+                Clear filter
+              </Button>
+            ) : null}
+          </form>
+
+          {snapshot.organisationsTruncated ? (
+            <p className="text-muted-foreground text-xs">
+              Showing the first 500 matching organisations. Filter by legal name or slug
+              to locate another organisation.
+            </p>
+          ) : null}
+
           {snapshot.organisations.length === 0 ? (
             <p className="text-muted-foreground text-sm">
-              No organisations are provisioned yet.
+              {activeOrgQuery
+                ? `No organisations match "${activeOrgQuery}".`
+                : 'No organisations are provisioned yet.'}
             </p>
           ) : (
             <form

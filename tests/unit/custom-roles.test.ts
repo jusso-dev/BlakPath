@@ -204,6 +204,86 @@ describe('custom roles service', () => {
     expect(script.audits[0]?.inTransaction).toBe(true);
   });
 
+  it('maps concurrent unique slug constraint violations to RoleSlugConflictError', async () => {
+    script.results.push([]); // pre-check sees no duplicate
+    const origTx = dbMock.db!.transaction as (
+      fn: (tx: unknown) => Promise<unknown>,
+    ) => Promise<unknown>;
+    dbMock.db!.transaction = async () => {
+      const pgError = Object.assign(new Error('duplicate key value'), {
+        code: '23505',
+        constraint: 'roles_org_slug_unique',
+      });
+      throw Object.assign(new Error('Failed query'), { cause: pgError });
+    };
+
+    await expect(
+      runWithTenantContext(tenantContext(['membership:manage']), () =>
+        createCustomRole({
+          slug: 'community-liaison',
+          name: 'Community Liaison',
+          permissions: ['application:read-assigned'],
+        }),
+      ),
+    ).rejects.toBeInstanceOf(RoleSlugConflictError);
+    dbMock.db!.transaction = origTx;
+  });
+
+  it('reads current grants inside the update transaction under row lock and audits before/after', async () => {
+    script.results.push(
+      [
+        {
+          id: ROLE_ID,
+          organisationId: ORG_ID,
+          slug: 'community-liaison',
+          name: 'Community Liaison',
+          description: null,
+          isSystem: false,
+        },
+      ], // loadOwnedCustomRole
+      [
+        {
+          id: ROLE_ID,
+          organisationId: ORG_ID,
+          slug: 'community-liaison',
+          name: 'Community Liaison Updated',
+          description: 'Updated',
+          isSystem: false,
+        },
+      ], // tx.update(roles).returning()
+      [{ permissionKey: 'application:read-assigned' }], // tx.select(rolePermissions)
+      [], // tx.delete(rolePermissions)
+      [], // tx.insert(rolePermissions)
+      [{ membershipId: 'mem-1' }], // memberRows count
+    );
+
+    const updated = await runWithTenantContext(tenantContext(['membership:manage']), () =>
+      updateCustomRole(ROLE_ID, {
+        name: 'Community Liaison Updated',
+        description: 'Updated',
+        permissions: ['application:read-assigned', 'correspondence:send'],
+      }),
+    );
+
+    expect(updated.name).toBe('Community Liaison Updated');
+    expect(updated.memberCount).toBe(1);
+    expect(auditSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'role.permissions_changed',
+        before: {
+          data: { permissions: ['application:read-assigned'] },
+          allow: ['permissions'],
+        },
+        after: {
+          data: { permissions: ['application:read-assigned', 'correspondence:send'] },
+          allow: ['permissions'],
+        },
+      }),
+      expect.anything(),
+    );
+    expect(script.audits.every((a) => a.inTransaction)).toBe(true);
+  });
+
   it('refuses modifying or deleting non-custom roles and blocks deleting a role still in use', async () => {
     // Missing or system role -> loadOwnedCustomRole returns empty
     script.results.push([]);
@@ -213,20 +293,24 @@ describe('custom roles service', () => {
       ),
     ).rejects.toBeInstanceOf(AuthorizationError);
 
-    // Role in use by an active member -> RoleInUseError
+    // Role in use by an active member -> RoleInUseError inside transaction
     script.reset();
     script.results.push(
-      [
-        {
-          id: ROLE_ID,
-          organisationId: ORG_ID,
-          slug: 'community-liaison',
-          name: 'Community Liaison',
-          isSystem: false,
-        },
-      ],
-      [{ id: 'mr-1' }],
-      [],
+      [{ id: ROLE_ID, slug: 'community-liaison' }], // SELECT ... FOR UPDATE
+      [{ id: 'mr-1' }], // membership_roles check
+    );
+    await expect(
+      runWithTenantContext(tenantContext(['membership:manage']), () =>
+        deleteCustomRole(ROLE_ID),
+      ),
+    ).rejects.toBeInstanceOf(RoleInUseError);
+
+    // Role referenced by an invitation -> RoleInUseError inside transaction
+    script.reset();
+    script.results.push(
+      [{ id: ROLE_ID, slug: 'community-liaison' }], // SELECT ... FOR UPDATE
+      [], // membership_roles check
+      [{ id: 'inv-1' }], // membership_invitations check
     );
     await expect(
       runWithTenantContext(tenantContext(['membership:manage']), () =>
@@ -237,18 +321,10 @@ describe('custom roles service', () => {
     // Unused custom role deletes cleanly with transactional audit
     script.reset();
     script.results.push(
-      [
-        {
-          id: ROLE_ID,
-          organisationId: ORG_ID,
-          slug: 'community-liaison',
-          name: 'Community Liaison',
-          isSystem: false,
-        },
-      ],
-      [],
-      [],
-      [{ id: ROLE_ID }],
+      [{ id: ROLE_ID, slug: 'community-liaison' }], // SELECT ... FOR UPDATE
+      [], // membership_roles
+      [], // membership_invitations
+      [{ id: ROLE_ID }], // DELETE ... RETURNING
     );
     await runWithTenantContext(tenantContext(['membership:manage']), () =>
       deleteCustomRole(ROLE_ID),

@@ -4,7 +4,6 @@ import { Lock, Pencil, Plus, ShieldCheck, Trash2 } from 'lucide-react';
 import { useMemo, useState, type FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
 import { StepUpDialog, useStepUp } from '@/components/auth/step-up-dialog';
-import { staffJson } from '@/components/staff-tools/request';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -16,6 +15,7 @@ import {
   evaluateRoleSeparationOfDuties,
 } from '@/domains/roles/separation-of-duties';
 import type { OrganisationRoleView } from '@/domains/roles/service';
+import { responseNeedsStepUp, withStepUp } from '@/lib/auth/step-up-flow';
 import { useHydrated } from '@/lib/hooks/use-hydrated';
 import {
   PERMISSION_CATALOG,
@@ -24,13 +24,69 @@ import {
   type PermissionCategory,
 } from '@/lib/permissions/catalog';
 
+const ROLE_SLUG_PATTERN = /^[a-z][a-z0-9-]{1,48}[a-z0-9]$/;
+
 function slugifyName(name: string): string {
-  return name
+  let candidate = name
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 50);
+    .replace(/^-+|-+$/g, '');
+  if (candidate && !/^[a-z]/.test(candidate)) {
+    candidate = `role-${candidate}`;
+  }
+  return candidate.slice(0, 50).replace(/-+$/g, '');
+}
+
+async function roleMutation(
+  url: string,
+  method: 'POST' | 'PATCH' | 'DELETE',
+  body: unknown,
+  reauthenticate: () => Promise<boolean>,
+): Promise<void> {
+  const init: RequestInit = {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+  };
+  if (body !== undefined) init.body = JSON.stringify(body);
+
+  let response: Response;
+  try {
+    response = await withStepUp(() => fetch(url, init), reauthenticate);
+  } catch {
+    throw new Error('That could not be saved. Check your connection and try again.');
+  }
+
+  if (response.ok) return;
+  if (await responseNeedsStepUp(response)) {
+    throw new Error('Confirm it is you to continue. You stay signed in.');
+  }
+  const payload = (await response.json().catch(() => null)) as {
+    code?: string;
+    error?: string;
+  } | null;
+  if (payload?.code === 'ROLE_IN_USE') {
+    throw new Error(
+      'This role cannot be deleted while it is assigned to members or referenced by organisation invitations.',
+    );
+  }
+  if (payload?.code === 'ROLE_SLUG_CONFLICT') {
+    throw new Error('A role with that identifier already exists in this organisation.');
+  }
+  if (payload?.code === 'SEPARATION_OF_DUTIES') {
+    throw new Error(
+      'This combination of permissions conflicts with separation of duties.',
+    );
+  }
+  if (response.status === 403) {
+    throw new Error(
+      'Your role does not allow that action, or the record is no longer available.',
+    );
+  }
+  if (response.status === 400) {
+    throw new Error(payload?.error ?? 'Check the role details and try again.');
+  }
+  throw new Error('That role change could not be saved. Refresh the page and try again.');
 }
 
 function categoryLabel(category: PermissionCategory): string {
@@ -119,8 +175,11 @@ export function CustomRoleEditor({ roles }: { roles: readonly OrganisationRoleVi
       setError('Enter a role name.');
       return;
     }
-    if (!editingRoleId && !slug.trim()) {
-      setError('Enter a role identifier.');
+    const normalizedSlug = slug.trim().toLowerCase();
+    if (!editingRoleId && !ROLE_SLUG_PATTERN.test(normalizedSlug)) {
+      setError(
+        'Role identifier must be 3–50 lowercase letters, numbers, or hyphens, starting with a letter and ending with a letter or number.',
+      );
       return;
     }
     if (selectedPermissions.length === 0) {
@@ -133,7 +192,7 @@ export function CustomRoleEditor({ roles }: { roles: readonly OrganisationRoleVi
     setMessage(null);
     try {
       if (editingRoleId) {
-        await staffJson(
+        await roleMutation(
           `/api/roles/${editingRoleId}`,
           'PATCH',
           {
@@ -145,11 +204,11 @@ export function CustomRoleEditor({ roles }: { roles: readonly OrganisationRoleVi
         );
         setMessage(`Updated custom role "${name.trim()}".`);
       } else {
-        await staffJson(
+        await roleMutation(
           '/api/roles',
           'POST',
           {
-            slug: slug.trim().toLowerCase(),
+            slug: normalizedSlug,
             name: name.trim(),
             ...(description.trim() ? { description: description.trim() } : {}),
             permissions: selectedPermissions,
@@ -178,7 +237,7 @@ export function CustomRoleEditor({ roles }: { roles: readonly OrganisationRoleVi
     setError(null);
     setMessage(null);
     try {
-      await staffJson(`/api/roles/${role.id}`, 'DELETE', undefined, () =>
+      await roleMutation(`/api/roles/${role.id}`, 'DELETE', undefined, () =>
         stepUp.request(),
       );
       setConfirmDeleteId(null);

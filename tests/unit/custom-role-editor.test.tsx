@@ -126,4 +126,49 @@ describe('CustomRoleEditor UI', () => {
     );
     expect(navigation.refresh).toHaveBeenCalled();
   });
+
+  it('normalises digit-leading and truncated role identifiers and shows actionable conflict messages', async () => {
+    const fetchMock = vi.mocked(fetch);
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          code: 'ROLE_IN_USE',
+          error: 'Role in use',
+        }),
+        { status: 409, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+
+    render(<CustomRoleEditor roles={ROLES} />);
+
+    // Actionable 409 error when deleting a role referenced by invitations
+    fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm delete' }));
+    expect(
+      await screen.findByText(
+        'This role cannot be deleted while it is assigned to members or referenced by organisation invitations.',
+      ),
+    ).toBeTruthy();
+
+    // Auto-generated slug prefixes digits and strips trailing hyphens on truncation
+    fireEvent.click(screen.getByRole('button', { name: 'New custom role' }));
+    fireEvent.change(screen.getByLabelText('Role name'), {
+      target: { value: '24 Hour Intake Coordinator' },
+    });
+    expect((screen.getByLabelText('Role identifier') as HTMLInputElement).value).toBe(
+      'role-24-hour-intake-coordinator',
+    );
+
+    fireEvent.change(screen.getByLabelText('Role identifier'), {
+      target: { value: 'bad-slug-' },
+    });
+    fireEvent.click(screen.getByLabelText(/application:read-assigned/));
+    fireEvent.click(screen.getByRole('button', { name: 'Create custom role' }));
+    expect(
+      screen.getByText(
+        /Role identifier must be 3–50 lowercase letters, numbers, or hyphens/,
+      ),
+    ).toBeTruthy();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 });

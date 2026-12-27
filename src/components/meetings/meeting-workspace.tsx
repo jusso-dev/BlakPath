@@ -477,6 +477,11 @@ export function MeetingWorkspace({
           ) : (
             <p className="text-muted-foreground text-sm">Quorum has not been attested.</p>
           )}
+          {meeting.quorumNote ? (
+            <p className="hidden text-sm whitespace-pre-wrap print:block">
+              Quorum note: {meeting.quorumNote}
+            </p>
+          ) : null}
           <form
             className="grid gap-3 print:hidden"
             onSubmit={(event) => {
