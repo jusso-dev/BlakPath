@@ -5,6 +5,8 @@ denies the request. The client address is `cf-connecting-ip` only. That header
 is the client because the load balancer accepts Cloudflare ranges and nothing
 else (`infra/k8s/base/service-ingress.yaml`, `inbound-cidrs`). Do not widen those
 ranges, and do not key limits on `x-forwarded-for`.
+Redis that does not answer within 2 seconds counts as a store error, so a
+request is refused and not left hanging. Queueing a job gives up after 5.
 
 Auth windows are enforced by Better Auth with the same Redis counter. Other
 routes enforce the table below. `/form/:token`, `/verify/:code` and `/c/:token` are limited
