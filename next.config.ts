@@ -30,11 +30,17 @@ const nextConfig: NextConfig = {
   output: 'standalone',
   // Standalone tracing does not follow the cwd read of the RDS CA bundle.
   // The Docker runner also copies the file; this covers `next start` output.
-  // Noto Sans files are read from disk when a certificate is rendered.
+  // Noto Sans files are read from disk when a certificate or printed letter is rendered.
   outputFileTracingIncludes: {
     '*': ['./certs/rds-global-bundle.pem'],
     '/api/certificates': ['./src/domains/certificates/fonts/**/*'],
     '/api/certificates/route': ['./src/domains/certificates/fonts/**/*'],
+    '/api/applications/[id]/correspondence/[correspondenceId]/send': [
+      './src/domains/certificates/fonts/**/*',
+    ],
+    '/api/applications/[id]/correspondence/[correspondenceId]/send/route': [
+      './src/domains/certificates/fonts/**/*',
+    ],
   },
   serverExternalPackages: [
     '@node-rs/argon2',
