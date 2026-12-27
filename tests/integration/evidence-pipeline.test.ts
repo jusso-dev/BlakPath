@@ -65,10 +65,13 @@ interface StoredObject {
   contentType: string;
 }
 
-/** Enough of S3 for this pipeline. Runs `onHead` once before a HeadObject. */
+/** Enough of S3 for this pipeline. Runs `onHead` and `onCopied` once each. */
 function memoryStorage() {
   const objects = new Map<string, StoredObject>();
-  const hooks: { onHead: (() => Promise<void>) | null } = { onHead: null };
+  const hooks: Record<'onHead' | 'onCopied', (() => Promise<void>) | null> = {
+    onHead: null,
+    onCopied: null,
+  };
   const at = (bucket: unknown, key: unknown) => `${String(bucket)}/${String(key)}`;
   const etag = (object: StoredObject) =>
     `"${createHash('md5').update(object.body).digest('hex')}"`;
@@ -108,6 +111,19 @@ function memoryStorage() {
           body: source.body,
           contentType: String(input.ContentType),
         });
+        const hook = hooks.onCopied;
+        hooks.onCopied = null;
+        await hook?.();
+        return {};
+      }
+      case 'ListObjectVersionsCommand': {
+        const key = String(input.Prefix);
+        const found = objects.has(at(input.Bucket, key));
+        return { Versions: found ? [{ Key: key, VersionId: 'v1' }] : [] };
+      }
+      case 'DeleteObjectsCommand': {
+        const { Objects } = input.Delete as { Objects: { Key: string }[] };
+        for (const { Key } of Objects) objects.delete(at(input.Bucket, Key));
         return {};
       }
       case 'DeleteObjectCommand':
@@ -277,6 +293,53 @@ integration('evidence pipeline', () => {
     expect(late.status).toBe('clean');
     expect((await stored(id)).status).toBe('clean');
     expect(scanner.queued).toEqual([id]);
+  });
+
+  it.each([
+    {
+      disposal: 'anonymised',
+      patch: { quarantineKey: null, evidenceKey: null, anonymisedAt: new Date() },
+    },
+    { disposal: 'destroyed', patch: { deletedAt: new Date() } },
+  ])('does not bring back a file $disposal during its scan', async ({ patch }) => {
+    const { schema, db } = runtime;
+    const { id } = await staffUpload();
+    await asStaff(() => runtime.evidence.completeUpload(id));
+    // Retention disposes of the record after the scanned copy is stored and
+    // before the result is written.
+    store.hooks.onCopied = async () => {
+      await db.update(schema.evidence).set(patch).where(eq(schema.evidence.id, id));
+    };
+    await scan(id);
+
+    expect(await stored(id)).toMatchObject({
+      status: 'quarantined',
+      evidenceKey: null,
+      sha256: null,
+    });
+    expect([...store.objects.keys()]).toEqual([]);
+    const audits = await db
+      .select({ action: schema.auditEvents.action })
+      .from(schema.auditEvents)
+      .where(eq(schema.auditEvents.resourceId, id));
+    expect(audits.map((row) => row.action)).not.toContain('evidence.scan_clean');
+  });
+
+  it('keeps the file when the same scan finishes twice', async () => {
+    const { id, key } = await staffUpload();
+    await asStaff(() => runtime.evidence.completeUpload(id));
+    const { schema, db } = runtime;
+    store.hooks.onCopied = async () => {
+      await db
+        .update(schema.evidence)
+        .set({ status: 'clean', evidenceKey: key })
+        .where(eq(schema.evidence.id, id));
+    };
+    await scan(id);
+    expect(await stored(id)).toMatchObject({ status: 'clean', evidenceKey: key });
+    expect([...store.objects.keys()]).toEqual([
+      store.at(runtime.storage.EVIDENCE_BUCKET, key),
+    ]);
   });
 
   it('takes a public form file to the case staff open from the response', async () => {

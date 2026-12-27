@@ -22,6 +22,7 @@ import { logger } from '@/lib/observability/logger';
 import { queueNotification } from '@/domains/notifications';
 import { notifyWorkflowEvent } from '@/domains/notifications/dispatch';
 import {
+  deleteAllObjectVersions,
   deleteObject,
   EVIDENCE_BUCKET,
   getObjectStream,
@@ -780,20 +781,51 @@ export async function processEvidenceScan(input: ProcessScanInput): Promise<void
     result: 'success',
   });
 
-  // The status change and its audit commit or roll back together.
+  // The status change and its audit commit or roll back together. Only a file
+  // still waiting for this scan is settled: retention may have disposed of the
+  // record, or a repeated job finished first, while the scan ran.
   const settle = async (
     patch: EvidencePatch,
     audit: Parameters<typeof recordAudit>[0],
-  ) => {
-    await scope.db.transaction(async (tx) => {
-      await tx
+  ): Promise<boolean> => {
+    const settled = await scope.db.transaction(async (tx) => {
+      const updated = await tx
         .update(evidence)
         .set(patch)
         .where(
-          and(eq(evidence.organisationId, organisationId), eq(evidence.id, evidenceId)),
-        );
+          and(
+            eq(evidence.organisationId, organisationId),
+            eq(evidence.id, evidenceId),
+            eq(evidence.status, 'quarantined'),
+            eq(evidence.quarantineKey, key),
+            isNull(evidence.deletedAt),
+          ),
+        )
+        .returning({ id: evidence.id });
+      if (updated.length === 0) return false;
       await systemAudit(organisationId, correlationId, audit, tx);
+      return true;
     });
+    if (!settled) await discardUnclaimedCopy();
+    return settled;
+  };
+
+  // Disposal could not know about a copy this scan stored after it looked, so
+  // remove it here unless the record does point at it.
+  const discardUnclaimedCopy = async () => {
+    const [current] = await scope.db
+      .select({ evidenceKey: evidence.evidenceKey, deletedAt: evidence.deletedAt })
+      .from(evidence)
+      .where(
+        and(eq(evidence.organisationId, organisationId), eq(evidence.id, evidenceId)),
+      )
+      .limit(1);
+    if (current?.evidenceKey === key && !current.deletedAt) return;
+    await deleteAllObjectVersions({ bucket: EVIDENCE_BUCKET, key });
+    logger.warn(
+      { organisationId, evidenceId },
+      'scan: record was settled or disposed of during the scan; result discarded',
+    );
   };
 
   // Staff who work with evidence on this case hear that it is ready. A public
@@ -859,7 +891,7 @@ export async function processEvidenceScan(input: ProcessScanInput): Promise<void
       } finally {
         promotedBody.destroy();
       }
-      await settle(
+      const settled = await settle(
         {
           status: 'clean',
           evidenceKey: key,
@@ -877,7 +909,7 @@ export async function processEvidenceScan(input: ProcessScanInput): Promise<void
           reason: 'evidence.promoted_object_present',
         },
       );
-      await notifyEvidenceClean();
+      if (settled) await notifyEvidenceClean();
       return;
     }
     await settle(
@@ -978,7 +1010,7 @@ export async function processEvidenceScan(input: ProcessScanInput): Promise<void
 
   if (!verdict.clean) {
     await deleteObject({ bucket: QUARANTINE_BUCKET, key });
-    await settle(
+    const settled = await settle(
       {
         status: 'infected',
         detectedContentType: verifiedType,
@@ -997,7 +1029,7 @@ export async function processEvidenceScan(input: ProcessScanInput): Promise<void
 
     // Let the uploader know, calmly and without file details. Best-effort: a
     // notification failure must never change the fail-secure scan outcome.
-    if (row.uploadedByUserId) {
+    if (settled && row.uploadedByUserId) {
       try {
         await queueNotification(
           {
@@ -1029,7 +1061,7 @@ export async function processEvidenceScan(input: ProcessScanInput): Promise<void
     contentType: verifiedType,
     ifMatch: etag,
   });
-  await settle(
+  const settled = await settle(
     {
       status: 'clean',
       evidenceKey: key,
@@ -1045,6 +1077,7 @@ export async function processEvidenceScan(input: ProcessScanInput): Promise<void
       result: 'success',
     },
   );
+  if (!settled) return;
   await notifyEvidenceClean();
   logger.debug(
     { organisationId, evidenceId, bucket: EVIDENCE_BUCKET },
