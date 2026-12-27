@@ -19,6 +19,7 @@ import {
   type Subject,
 } from '@/lib/permissions/check';
 import type { Permission } from '@/lib/permissions/catalog';
+import { ConcurrencyConflictError } from '@/lib/concurrency/error';
 import { AuthorizationError } from '@/lib/permissions/errors';
 import {
   decideFamilyLinkSchema,
@@ -124,6 +125,29 @@ async function loadLink(id: string): Promise<FamilyLinkRow | null> {
   if (!row) return null;
   const [opened] = await openFamilyRows(scope.organisationId, [row]);
   return opened ?? null;
+}
+
+/**
+ * A link is settled once, by whoever acts first. Without this, an approval and
+ * a dispute sent together would both succeed and the later one would win.
+ */
+function stillRequested(linkId: string) {
+  return currentScope().where(
+    familyLinks.organisationId,
+    eq(familyLinks.id, linkId),
+    eq(familyLinks.status, 'requested'),
+    isNull(familyLinks.deletedAt),
+  );
+}
+
+function firstToAct(rows: FamilyLinkRow[]): FamilyLinkRow {
+  const row = rows[0];
+  if (!row) {
+    throw new ConcurrencyConflictError(
+      'This link changed while you were working. Refresh and try again.',
+    );
+  }
+  return row;
 }
 
 function assertLinkOnApplication(
@@ -241,9 +265,9 @@ async function decideLink(
         decidedAt: new Date(),
         decisionNote,
       })
-      .where(scope.where(familyLinks.organisationId, eq(familyLinks.id, linkId)))
+      .where(stillRequested(linkId))
       .returning();
-    const decided = expectRow(updated[0], 'family link');
+    const decided = firstToAct(updated);
 
     await recordAudit(
       {
@@ -301,9 +325,9 @@ export async function withdrawFamilyLink(
     const updated = await tx
       .update(familyLinks)
       .set({ status: 'withdrawn' })
-      .where(scope.where(familyLinks.organisationId, eq(familyLinks.id, linkId)))
+      .where(stillRequested(linkId))
       .returning();
-    const withdrawn = expectRow(updated[0], 'family link');
+    const withdrawn = firstToAct(updated);
 
     await recordAudit(
       {
