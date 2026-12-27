@@ -12,6 +12,7 @@ import { expectRow } from '@/db/expect-row';
 import { auditReason } from '@/domains/audit/hash';
 import { recordAudit, type AuditTransaction } from '@/domains/audit/service';
 import { createNotification } from '@/domains/notifications';
+import { ConcurrencyConflictError } from '@/lib/concurrency/error';
 import { sanitiseError } from '@/lib/http/error-response';
 import { logger } from '@/lib/observability/logger';
 import { requireTenantContext, type TenantContext } from '@/lib/tenancy/context';
@@ -432,6 +433,20 @@ async function loadInTenant(id: string): Promise<BreakGlassRow | null> {
   return scope.assertOwned(rows[0]) ?? null;
 }
 
+/**
+ * Row from an update that only matches the status it was allowed from. None
+ * means someone else acted first, and their answer stands.
+ */
+function firstToAct(rows: BreakGlassRow[]): BreakGlassRow {
+  const row = rows[0];
+  if (!row) {
+    throw new ConcurrencyConflictError(
+      'This request changed while you were working. Refresh and try again.',
+    );
+  }
+  return row;
+}
+
 export async function approveBreakGlass(requestId: string): Promise<BreakGlassRow> {
   const ctx = requireTenantContext();
   requirePermission(subjectFromContext(ctx), 'break-glass:approve');
@@ -453,10 +468,11 @@ export async function approveBreakGlass(requestId: string): Promise<BreakGlassRo
         scope.where(
           breakGlassRequests.organisationId,
           eq(breakGlassRequests.id, requestId),
+          eq(breakGlassRequests.status, 'requested'),
         ),
       )
       .returning();
-    const row = expectRow(updated[0], 'break-glass request');
+    const row = firstToAct(updated);
 
     await recordAudit(
       {
@@ -494,10 +510,11 @@ export async function denyBreakGlass(
         scope.where(
           breakGlassRequests.organisationId,
           eq(breakGlassRequests.id, requestId),
+          eq(breakGlassRequests.status, 'requested'),
         ),
       )
       .returning();
-    const row = expectRow(updated[0], 'break-glass request');
+    const row = firstToAct(updated);
 
     await recordAudit(
       {
@@ -532,10 +549,11 @@ export async function revokeBreakGlass(requestId: string): Promise<BreakGlassRow
         scope.where(
           breakGlassRequests.organisationId,
           eq(breakGlassRequests.id, requestId),
+          inArray(breakGlassRequests.status, ['approved', 'active']),
         ),
       )
       .returning();
-    const row = expectRow(updated[0], 'break-glass request');
+    const row = firstToAct(updated);
 
     await recordAudit(
       {

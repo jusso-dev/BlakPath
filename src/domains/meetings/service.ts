@@ -733,11 +733,26 @@ export async function clearConflict(conflictId: string): Promise<ConflictRow> {
         scope.where(
           conflictDeclarations.organisationId,
           eq(conflictDeclarations.id, conflictId),
+          ne(conflictDeclarations.status, 'cleared'),
         ),
       )
       .returning();
-    if (!updated[0]) throw new AuthorizationError('POLICY_DENIED');
-    const row = expectRow(updated[0], 'conflict declaration');
+    const row = updated[0];
+    if (!row) {
+      // Already cleared: keep who cleared it, and when.
+      const [earlier] = await tx
+        .select()
+        .from(conflictDeclarations)
+        .where(
+          scope.where(
+            conflictDeclarations.organisationId,
+            eq(conflictDeclarations.id, conflictId),
+          ),
+        )
+        .limit(1);
+      if (!earlier) throw new AuthorizationError('POLICY_DENIED');
+      return earlier;
+    }
 
     await recordAudit(
       {

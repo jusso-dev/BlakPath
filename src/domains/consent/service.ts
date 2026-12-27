@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { and, asc, eq, gt, inArray, isNull, or, sql } from 'drizzle-orm';
+import { and, asc, eq, gt, inArray, isNull, ne, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { uuidv7 } from 'uuidv7';
 import {
@@ -301,10 +301,25 @@ export async function withdrawConsent(id: string): Promise<ConsentRow> {
     const updated = await tx
       .update(consentRecords)
       .set({ status: 'withdrawn', revokedAt: now })
-      .where(scope.where(consentRecords.organisationId, eq(consentRecords.id, id)))
+      .where(
+        scope.where(
+          consentRecords.organisationId,
+          eq(consentRecords.id, id),
+          ne(consentRecords.status, 'withdrawn'),
+        ),
+      )
       .returning();
     const withdrawn = updated[0];
-    if (!withdrawn) throw new AuthorizationError('POLICY_DENIED');
+    if (!withdrawn) {
+      // Already withdrawn: the date the person withdrew must not move.
+      const [earlier] = await tx
+        .select()
+        .from(consentRecords)
+        .where(scope.where(consentRecords.organisationId, eq(consentRecords.id, id)))
+        .limit(1);
+      if (!earlier) throw new AuthorizationError('POLICY_DENIED');
+      return earlier;
+    }
 
     // Downstream effect (#41): withdrawing a consent immediately revokes any
     // pending or active representative authorisations backed by that grant.

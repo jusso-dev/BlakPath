@@ -1,4 +1,4 @@
-import { and, desc, eq, gt, isNull, or } from 'drizzle-orm';
+import { and, desc, eq, gt, isNull, ne, or } from 'drizzle-orm';
 import { z, ZodError } from 'zod';
 import { consentRecords, representativeAuthorisations } from '@/db/schema';
 import { currentScope } from '@/db/tenant-db';
@@ -307,11 +307,26 @@ export async function revokeRepresentativeAccess(id: string): Promise<Representa
         scope.where(
           representativeAuthorisations.organisationId,
           eq(representativeAuthorisations.id, id),
+          ne(representativeAuthorisations.status, 'revoked'),
         ),
       )
       .returning();
     const row = updated[0];
-    if (!row) throw new AuthorizationError('POLICY_DENIED');
+    if (!row) {
+      // Already revoked: the date access ended must not move.
+      const [earlier] = await tx
+        .select()
+        .from(representativeAuthorisations)
+        .where(
+          scope.where(
+            representativeAuthorisations.organisationId,
+            eq(representativeAuthorisations.id, id),
+          ),
+        )
+        .limit(1);
+      if (!earlier) throw new AuthorizationError('POLICY_DENIED');
+      return earlier;
+    }
     await recordAudit(
       {
         action: 'representative.revoked',
