@@ -532,4 +532,20 @@ describe('MeetingCalendar UI', () => {
     );
     expect(screen.getByRole('button', { name: 'Server updated clinic' })).toBeTruthy();
   });
+
+  it('says what an import left out', async () => {
+    vi.mocked(fetch).mockResolvedValue(
+      Response.json({ created: 3, cancelled: 1, unreadable: 2, repeating: 1 }),
+    );
+    const { container } = render(<MeetingCalendar events={[]} />);
+    const input = container.querySelector('input[type="file"]');
+    if (!input) throw new Error('Expected a file input.');
+    const file = new File(['BEGIN:VCALENDAR'], 'meetings.ics', { type: 'text/calendar' });
+    fireEvent.change(input, { target: { files: [file] } });
+    expect(
+      await screen.findByText(
+        'Imported 3 meetings. 1 meeting repeats: only the first date was added. Left out 1 cancelled. Left out 2 because the time could not be read. Add them by hand.',
+      ),
+    ).toBeTruthy();
+  });
 });

@@ -192,7 +192,7 @@ describe('exdates', () => {
     });
     expect(ics).toContain('RRULE:FREQ=WEEKLY;COUNT=4');
     expect(ics).toContain('EXDATE:20260908T090000Z');
-    const [parsed] = parseIcs(ics);
+    const [parsed] = parseIcs(ics).events;
     expect(parsed?.rrule).toBe('FREQ=WEEKLY;COUNT=4');
     expect(parsed?.exdates).toEqual([new Date(Date.UTC(2026, 8, 8, 9, 0, 0))]);
   });
