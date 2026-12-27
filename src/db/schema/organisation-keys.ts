@@ -143,9 +143,9 @@ export const organisationKeyRewraps = pgTable(
 );
 
 /**
- * Version-2 envelopes the re-wrap job can find. Writers (field encryption)
- * upsert a binding here. The envelope is ciphertext. This table does not hold
- * a second plaintext copy.
+ * Unused. It was meant to be a catalogue of envelopes for the re-wrap job, but
+ * nothing ever wrote to it. The job reads the columns in the encryption
+ * inventory instead. Drop the table in a later contract migration.
  */
 export const tenantEncryptedFields = pgTable(
   'tenant_encrypted_fields',

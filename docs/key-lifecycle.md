@@ -58,17 +58,27 @@ accepts the previous ARN until the job clears it.
 
 `replaceOrganisationKey` enqueues `key-rewrap`. The job:
 
-1. Re-wraps each version-2 envelope in `tenant_encrypted_fields`. The data key
-   and field ciphertext stay the same. `kid` and `wrappedDek` move to the new
-   CMK. Issue #120 must upsert that catalog when it encrypts a field. Until
-   then the catalog can be empty and the field phase finishes with nothing to do.
+1. Re-wraps each version-2 envelope in the columns listed in
+   `src/lib/encryption/inventory.ts`. The data key and field ciphertext stay the
+   same. `kid` and `wrappedDek` move to the new CMK. A value edited after it was
+   read is left alone. The job starts a minute after the replacement so requests
+   that loaded the old key can finish.
 2. Copies each evidence and quarantine object onto itself with
    `ServerSideEncryption=aws:kms` and the new tenant CMK. A local S3 endpoint
    cannot pretend that rotation happened and the copy fails closed.
 3. Checkpoints the cursor and counts after each saved item. Killing the worker
    loses at most the item in flight. The next attempt resumes. `last_error` is
-   an error name, not a payload. Completion audits `key.rewrap_completed` once,
-   then clears `previous_kms_key_arn`.
+   an error name, not a payload.
+4. Counts the fields still wrapped by the old CMK and walks them again if there
+   are any. `previous_kms_key_arn` is cleared only at 0. Completion then audits
+   `key.rewrap_completed` once.
+
+The blind-index key moves to the new CMK in the same write that changes the ARN,
+so name and reference search keep working throughout.
+
+**Do not disable or delete the old CMK yet.** The object pass covers evidence
+files only. Certificate PDFs, letter PDFs, certificate logos and report exports
+stay encrypted under the old CMK and become unreadable without it.
 
 Progress is `phase`, `fields_done`, `objects_done`, and the optional totals.
 
