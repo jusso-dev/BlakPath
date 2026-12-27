@@ -33,6 +33,7 @@ export {
   getCalendarEventDetails,
   inviteAttendees,
   listCalendarEvents,
+  listCalendarStaffOptions,
   listOccurrences,
   processReminderSweep,
   removeAttendee,
@@ -43,4 +44,5 @@ export {
   type CalendarEventDetails,
   type CalendarEventReminderRow,
   type CalendarEventRow,
+  type CalendarStaffOption,
 } from './service';

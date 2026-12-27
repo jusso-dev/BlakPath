@@ -1,0 +1,331 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  describeRecurrence,
+  formatReminderLead,
+} from '@/components/calendar/calendar-event-detail';
+import { MeetingCalendar } from '@/components/calendar/meeting-calendar';
+
+const navigation = vi.hoisted(() => ({ refresh: vi.fn(), push: vi.fn() }));
+
+vi.mock('next/navigation', () => ({
+  useRouter: () => navigation,
+}));
+
+function todayIsoAt(hour: number, minute = 0): string {
+  const d = new Date();
+  d.setHours(hour, minute, 0, 0);
+  return d.toISOString();
+}
+
+beforeEach(() => {
+  navigation.refresh.mockClear();
+  vi.stubGlobal('fetch', vi.fn());
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+describe('calendar formatting helpers', () => {
+  it('formats reminder lead times in human-readable units', () => {
+    expect(formatReminderLead(0)).toBe('At event start');
+    expect(formatReminderLead(15)).toBe('15 minutes before');
+    expect(formatReminderLead(60)).toBe('1 hour before');
+    expect(formatReminderLead(120)).toBe('2 hours before');
+    expect(formatReminderLead(1440)).toBe('1 day before');
+    expect(formatReminderLead(2880)).toBe('2 days before');
+    expect(formatReminderLead(10080)).toBe('1 week before');
+  });
+
+  it('describes RRULE recurrence cleanly', () => {
+    expect(describeRecurrence(null)).toBeNull();
+    expect(describeRecurrence('FREQ=WEEKLY;COUNT=4')).toBe('Weekly · 4 occurrences');
+    expect(describeRecurrence('FREQ=DAILY;COUNT=1')).toBe('Daily · 1 occurrence');
+  });
+});
+
+describe('MeetingCalendar UI', () => {
+  it('switches to Day view and displays all-day and timed events', async () => {
+    render(
+      <MeetingCalendar
+        events={[
+          {
+            id: 'mtg-1',
+            title: 'Committee sitting',
+            start: todayIsoAt(10, 0),
+            end: todayIsoAt(11, 30),
+            status: 'scheduled',
+            location: 'Council hall',
+            href: '/meetings/mtg-1',
+          },
+        ]}
+        calendarEvents={[
+          {
+            id: 'cal-allday',
+            title: 'Community open day',
+            start: todayIsoAt(9, 0),
+            allDay: true,
+            status: 'scheduled',
+            location: 'Main office',
+          },
+        ]}
+      />,
+    );
+
+    const dayButton = await screen.findByRole('button', { name: 'Day' });
+    fireEvent.click(dayButton);
+
+    expect(screen.getByLabelText('Day view')).toBeTruthy();
+    expect(screen.getByText('Community open day')).toBeTruthy();
+    expect(screen.getByText(/Committee sitting/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Previous day' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Next day' })).toBeTruthy();
+  });
+
+  it('expands recurring calendar events across occurrences in Agenda view', async () => {
+    render(
+      <MeetingCalendar
+        events={[]}
+        calendarEvents={[
+          {
+            id: 'cal-recur',
+            title: 'Weekly intake clinic',
+            start: todayIsoAt(14, 0),
+            end: todayIsoAt(15, 0),
+            status: 'scheduled',
+            rrule: 'FREQ=WEEKLY;COUNT=3',
+          },
+        ]}
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Agenda' }));
+    const matches = screen.getAllByText('Weekly intake clinic');
+    expect(matches).toHaveLength(3);
+  });
+
+  it('creates an event with recurrence and resource and updates the view immediately', async () => {
+    const fetchMock = vi.mocked(fetch);
+    const createdStart = todayIsoAt(13, 0);
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          event: {
+            id: 'cal-new',
+            title: 'Elder consultation',
+            description: 'Tea provided',
+            location: 'Community room',
+            resource: 'Room A',
+            startAt: createdStart,
+            endAt: null,
+            allDay: false,
+            rrule: 'FREQ=WEEKLY;COUNT=2',
+            exdate: null,
+            timezone: 'Australia/Sydney',
+            status: 'scheduled',
+          },
+          conflicts: [],
+        }),
+        { status: 201, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+
+    render(<MeetingCalendar events={[]} calendarEvents={[]} />);
+
+    fireEvent.change(await screen.findByLabelText('Event title'), {
+      target: { value: 'Elder consultation' },
+    });
+    const d = new Date(createdStart);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const localInput = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    fireEvent.change(screen.getByLabelText('Start'), { target: { value: localInput } });
+    fireEvent.change(screen.getByLabelText('Resource (optional)'), {
+      target: { value: 'Room A' },
+    });
+    fireEvent.change(screen.getByLabelText('Repeats'), {
+      target: { value: 'WEEKLY' },
+    });
+    fireEvent.change(screen.getByLabelText('Occurrences'), {
+      target: { value: '2' },
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Create event' }));
+
+    expect(await screen.findByText('Event created.')).toBeTruthy();
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/calendar/events',
+      expect.objectContaining({ method: 'POST' }),
+    );
+    const body = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as Record<
+      string,
+      unknown
+    >;
+    expect(body.title).toBe('Elder consultation');
+    expect(body.resource).toBe('Room A');
+    expect(body.rrule).toBe('FREQ=WEEKLY;COUNT=2');
+    expect(navigation.refresh).toHaveBeenCalled();
+  });
+
+  it('opens event details, displays attendees and reminders, and supports RSVP & reminders', async () => {
+    const fetchMock = vi.mocked(fetch);
+    const eventStart = todayIsoAt(11, 0);
+    const detailPayload = {
+      event: {
+        id: 'cal-1',
+        title: 'Intake clinic',
+        description: 'Support walk-in applicants',
+        location: 'Office',
+        resource: 'Room 2',
+        startAt: eventStart,
+        endAt: todayIsoAt(12, 0),
+        allDay: false,
+        rrule: null,
+        exdate: null,
+        timezone: 'Australia/Sydney',
+        status: 'scheduled',
+      },
+      attendees: [
+        {
+          id: 'att-1',
+          userId: 'user-self',
+          email: null,
+          displayName: 'Case Officer',
+          responseStatus: 'needs-action',
+        },
+        {
+          id: 'att-2',
+          userId: null,
+          email: 'guest@example.test',
+          displayName: 'Community Elder',
+          responseStatus: 'tentative',
+        },
+      ],
+      reminders: [
+        {
+          id: 'rem-1',
+          minutesBefore: 30,
+          channel: 'in-app',
+          sentAt: null,
+        },
+      ],
+    };
+
+    // Initial GET details
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify(detailPayload), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    // PATCH RSVP
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ attendee: { id: 'att-1', responseStatus: 'accepted' } }),
+        {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        },
+      ),
+    );
+    // Reload GET details after RSVP
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          ...detailPayload,
+          attendees: [
+            { ...detailPayload.attendees[0], responseStatus: 'accepted' },
+            detailPayload.attendees[1],
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+    // POST add reminder
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          reminder: { id: 'rem-2', minutesBefore: 1440, channel: 'email', sentAt: null },
+        }),
+        { status: 201, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+    // Reload GET details after reminder
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          ...detailPayload,
+          reminders: [
+            detailPayload.reminders[0],
+            { id: 'rem-2', minutesBefore: 1440, channel: 'email', sentAt: null },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+
+    render(
+      <MeetingCalendar
+        events={[]}
+        calendarEvents={[
+          {
+            id: 'cal-1',
+            title: 'Intake clinic',
+            start: eventStart,
+            status: 'scheduled',
+          },
+        ]}
+        canCreateEvent
+        canUpdateEvent
+        canDeleteEvent={false}
+        currentUserId="user-self"
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Agenda' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Intake clinic' }));
+
+    expect(await screen.findByLabelText('Event details')).toBeTruthy();
+    expect(await screen.findByText('Support walk-in applicants')).toBeTruthy();
+    expect(screen.getByText('Community Elder')).toBeTruthy();
+    expect(
+      screen.getByRole('button', { name: 'Remove 30 minutes before reminder' }),
+    ).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /delete event/i })).toBeNull();
+
+    // Update RSVP
+    fireEvent.change(screen.getByLabelText('RSVP for Case Officer'), {
+      target: { value: 'accepted' },
+    });
+    expect(await screen.findByText('Attendance response saved.')).toBeTruthy();
+
+    // Add reminder
+    fireEvent.change(screen.getByLabelText('When'), { target: { value: '1440' } });
+    fireEvent.change(screen.getByLabelText('Channel'), { target: { value: 'email' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add reminder' }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('button', { name: 'Remove 1 day before reminder' }),
+      ).toBeTruthy();
+    });
+  });
+
+  it('hides create and move forms when the viewer lacks write permissions', async () => {
+    render(
+      <MeetingCalendar
+        events={[]}
+        calendarEvents={[]}
+        canCreateEvent={false}
+        canUpdateEvent={false}
+      />,
+    );
+
+    await screen.findByRole('button', { name: 'Week' });
+    expect(screen.queryByLabelText('Create calendar event')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Week' }));
+    expect(screen.queryByLabelText('Move calendar event')).toBeNull();
+  });
+});

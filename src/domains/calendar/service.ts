@@ -7,6 +7,7 @@ import {
   featureFlags,
   meetings,
   memberships,
+  users,
 } from '@/db/schema';
 import { currentScope, scopeFor } from '@/db/tenant-db';
 import { expectRow } from '@/db/expect-row';
@@ -47,6 +48,30 @@ export interface CalendarEventDetails {
   event: CalendarEventRow;
   attendees: CalendarEventAttendeeRow[];
   reminders: CalendarEventReminderRow[];
+}
+
+export interface CalendarStaffOption {
+  userId: string;
+  name: string;
+  email: string;
+}
+
+/** Active organisation members available to invite to a calendar event. */
+export async function listCalendarStaffOptions(): Promise<CalendarStaffOption[]> {
+  const ctx = requireTenantContext();
+  requirePermission(subjectFromContext(ctx), 'calendar:update-any');
+  const scope = currentScope();
+  return scope.db
+    .select({
+      userId: users.id,
+      name: users.name,
+      email: users.email,
+    })
+    .from(memberships)
+    .innerJoin(users, eq(users.id, memberships.userId))
+    .where(scope.where(memberships.organisationId, eq(memberships.status, 'active')))
+    .orderBy(asc(users.name))
+    .limit(200);
 }
 
 const CALENDAR_READ = ['calendar:read-any', 'meeting:pack-access'] as const;
