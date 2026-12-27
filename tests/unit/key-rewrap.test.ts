@@ -104,6 +104,11 @@ describe('key replacement re-wrap', () => {
         }
         fields.set(item.id, item);
       },
+      async countUnder(kmsKeyArn: string) {
+        return [...fields.values()].filter(
+          (item) => parseKid(item.envelope.kid).arn === kmsKeyArn,
+        ).length;
+      },
     };
     const objectStore = {
       async list(afterId: string | null, limit: number) {
@@ -251,6 +256,8 @@ describe('key replacement re-wrap', () => {
           save: async (next) => {
             fieldItem = next;
           },
+          countUnder: async (arn) =>
+            parseKid(fieldItem.envelope.kid).arn === arn ? 1 : 0,
         },
         objects: {
           list: async (afterId) => (afterId ? [] : [objectItem]),
@@ -267,6 +274,62 @@ describe('key replacement re-wrap', () => {
     expect(audit).toHaveBeenCalledTimes(1);
     expect(parseKid(fieldItem.envelope.kid).arn).toBe(TO);
     expect(objectItem.kmsKeyArn).toBe(TO);
+  });
+
+  describe('before the previous key is cleared', () => {
+    /** A finished walk, then `counts` as the number of fields still on the old key. */
+    async function finish(counts: number[]) {
+      const row: PersistedRewrap = {
+        id: 'rewrap-1',
+        organisationId: ORG,
+        fromKmsKeyArn: FROM,
+        fromKeyVersion: 1,
+        toKmsKeyArn: TO,
+        toKeyVersion: 2,
+        status: 'running',
+        phase: 'done',
+        fieldsDone: 3,
+        fieldsTotal: null,
+        objectsDone: 0,
+        objectsTotal: null,
+        fieldCursor: 'clients.notes:last',
+        objectCursor: null,
+        lastError: null,
+      };
+      const list = vi.fn(async (_afterId: string | null) => []);
+      const clearPreviousKey = vi.fn(async () => undefined);
+      const run = processOrganisationKeyRewrap({
+        organisationId: ORG,
+        rewrapId: row.id,
+        deps: {
+          load: async () => row,
+          save: async () => undefined,
+          clearPreviousKey,
+          provider: new LocalKeyProvider(randomBytes(32)),
+          audit: async () => undefined,
+          fields: {
+            list,
+            save: async () => undefined,
+            countUnder: async () => (counts.length > 1 ? counts.shift() : counts[0]) ?? 0,
+          },
+          objects: { list: async () => [], copyInPlace: async () => undefined },
+        },
+      });
+      return { run, list, clearPreviousKey };
+    }
+
+    it('walks the fields again from the start when some are left', async () => {
+      const { run, list, clearPreviousKey } = await finish([2, 0]);
+      await run;
+      expect(list).toHaveBeenCalledWith(null, expect.any(Number));
+      expect(clearPreviousKey).toHaveBeenCalledOnce();
+    });
+
+    it('keeps the previous key when fields stay on it', async () => {
+      const { run, clearPreviousKey } = await finish([1]);
+      await expect(run).rejects.toThrow('still wrapped by the key being replaced');
+      expect(clearPreviousKey).not.toHaveBeenCalled();
+    });
   });
 
   it('expands evidence rows into copy targets and builds an SSE-KMS copy', () => {

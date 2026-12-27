@@ -7,6 +7,9 @@ import {
 } from './envelope';
 import type { KeyProvider } from './key-provider';
 
+/** Encryption-context purpose of the wrapped blind-index key. */
+export const BLIND_INDEX_PURPOSE = 'blind-index';
+
 /**
  * Key replacement re-wrap.
  *
@@ -35,7 +38,10 @@ export interface RewrapObjectItem {
 export interface FieldRewrapStore {
   /** Ids strictly greater than `afterId`, ascending. */
   list(afterId: string | null, limit: number): Promise<readonly RewrapFieldItem[]>;
+  /** Write the item back unless the stored value changed since `list` read it. */
   save(item: RewrapFieldItem): Promise<void>;
+  /** Stored fields still wrapped by this CMK. */
+  countUnder(kmsKeyArn: string): Promise<number>;
 }
 
 export interface ObjectRewrapStore {
@@ -136,6 +142,40 @@ export async function rewrapFieldEnvelope(input: {
   }
 }
 
+/**
+ * Move the wrapped blind-index key to the replacement CMK. The HMAC key itself
+ * stays the same, so every stored index keeps matching.
+ */
+export async function rewrapBlindIndexKey(input: {
+  organisationId: string;
+  fromArn: string;
+  toArn: string;
+  wrappedDek: string;
+  provider: KeyProvider;
+}): Promise<string> {
+  const encryptionContext = {
+    org_id: input.organisationId,
+    purpose: BLIND_INDEX_PURPOSE,
+  };
+  const dek = Buffer.from(
+    await input.provider.decrypt({
+      keyArn: input.fromArn,
+      ciphertextBlob: Buffer.from(input.wrappedDek, 'base64'),
+      encryptionContext,
+    }),
+  );
+  try {
+    const wrapped = await input.provider.wrap({
+      keyArn: input.toArn,
+      plaintext: dek,
+      encryptionContext,
+    });
+    return wrapped.toString('base64');
+  } finally {
+    dek.fill(0);
+  }
+}
+
 function checkpoint(state: RewrapState): RewrapState {
   return { ...state };
 }
@@ -178,7 +218,8 @@ export async function runRewrapPass(input: {
           item,
           provider: input.provider,
         });
-        await input.fields.save(next);
+        // Same object back means it is already on the new key.
+        if (next !== item) await input.fields.save(next);
         state.fieldCursor = item.id;
         state.fieldsDone += 1;
         budget -= 1;

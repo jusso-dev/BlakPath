@@ -43,6 +43,15 @@ export interface ProcessRewrapDeps {
   audit(row: PersistedRewrap): Promise<void>;
 }
 
+/** Extra field passes for writes that were in flight when the key changed. */
+const MAX_FIELD_PASSES = 5;
+
+/**
+ * Requests that loaded the old key just before the replacement can still commit
+ * a field under it. Starting later lets them finish first.
+ */
+const REWRAP_START_DELAY_MS = 60_000;
+
 interface KeyRewrapJob extends TenantJob {
   rewrapId: string;
 }
@@ -178,7 +187,8 @@ async function defaultDeps(
 /**
  * Run one replacement to the end, checkpointing after every item. A throw
  * leaves the cursor on the last saved item and keeps the job `running`, so
- * the next attempt resumes. Already-rewrapped items are skipped.
+ * the next attempt resumes. Already-rewrapped items are skipped. The previous
+ * key is cleared only once no stored field is wrapped by it.
  */
 export async function processOrganisationKeyRewrap(input: {
   organisationId: string;
@@ -197,23 +207,35 @@ export async function processOrganisationKeyRewrap(input: {
   if (loaded.status === 'failed') throw new Error('Re-wrap has failed');
 
   let latest = loaded;
+  const run = (state: RewrapState) =>
+    runRewrapToCompletion({
+      organisationId: latest.organisationId,
+      fromArn: latest.fromKmsKeyArn,
+      toArn: latest.toKmsKeyArn,
+      toVersion: latest.toKeyVersion,
+      state,
+      fields: deps.fields,
+      objects: deps.objects,
+      provider: deps.provider,
+      onCheckpoint: async (next) => {
+        latest = withState(latest, next);
+        latest = { ...latest, lastError: null, status: 'running' };
+        await deps.save(latest);
+      },
+    });
   try {
-    if (latest.phase !== 'done') {
-      await runRewrapToCompletion({
-        organisationId: latest.organisationId,
-        fromArn: latest.fromKmsKeyArn,
-        toArn: latest.toKmsKeyArn,
-        toVersion: latest.toKeyVersion,
-        state: toState(latest),
-        fields: deps.fields,
-        objects: deps.objects,
-        provider: deps.provider,
-        onCheckpoint: async (state) => {
-          latest = withState(latest, state);
-          latest = { ...latest, lastError: null, status: 'running' };
-          await deps.save(latest);
-        },
-      });
+    if (latest.phase !== 'done') await run(toState(latest));
+    // Nothing opens under the old key once its ARN is cleared, so count what is
+    // stored instead of trusting that the walk saw everything.
+    for (
+      let pass = 0;
+      (await deps.fields.countUnder(latest.fromKmsKeyArn)) > 0;
+      pass += 1
+    ) {
+      if (pass >= MAX_FIELD_PASSES) {
+        throw new Error('Fields are still wrapped by the key being replaced');
+      }
+      await run({ ...toState(latest), phase: 'fields', fieldCursor: null });
     }
     await deps.clearPreviousKey(latest.organisationId);
     latest = {
@@ -244,6 +266,7 @@ export async function enqueueKeyRewrap(input: {
   };
   await addJob(QueueName.KeyRewrap, 'rewrap', payload, {
     jobId: `key-rewrap:${input.rewrapId}`,
+    delay: REWRAP_START_DELAY_MS,
   });
 }
 

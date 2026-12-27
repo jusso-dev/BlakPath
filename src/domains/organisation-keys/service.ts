@@ -1,4 +1,4 @@
-import { and, eq, ne } from 'drizzle-orm';
+import { and, eq, isNull, ne } from 'drizzle-orm';
 import { db, type Database } from '@/db/client';
 import { organisationKeyRewraps, organisationKeys } from '@/db/schema';
 import { recordPlatformAudit, type AuditTransaction } from '@/domains/audit';
@@ -12,7 +12,7 @@ import {
 import { parseKeyArn, type KeyProvider } from '@/lib/encryption/key-provider';
 import { KmsKeyProvider } from '@/lib/encryption/kms-provider';
 import { createKeyProvider, DEV_TENANT_KEY_ARN } from '@/lib/encryption/provider';
-import { replacementRequired } from '@/lib/encryption/rewrap';
+import { replacementRequired, rewrapBlindIndexKey } from '@/lib/encryption/rewrap';
 import { env, isProduction } from '@/lib/env';
 
 export type OrganisationKeyRow = typeof organisationKeys.$inferSelect;
@@ -221,11 +221,16 @@ export interface KeyReplacement {
  * the job finishes. The same ARN is KMS automatic rotation and does not start
  * a job. The row stays `active` so the tenant is not locked, and the handshake
  * fields reset so the new CMK is validated again.
+ *
+ * The blind-index key moves in the same write as the ARN. Lookups unwrap it
+ * under the current ARN only, so leaving it for the job would fail the next
+ * search and mark the new key unavailable.
  */
 export async function rotateOrganisationKey(
   organisationId: string,
   kmsKeyArn: string,
   database: Database = db,
+  provider?: KeyProvider,
 ): Promise<KeyReplacement> {
   assertTenantKeyArn(kmsKeyArn);
   const current = await getOrganisationKey(organisationId, database);
@@ -242,6 +247,16 @@ export async function rotateOrganisationKey(
     throw new Error('A key replacement is already in progress');
   }
   const nextVersion = current.keyVersion + 1;
+  const wrappedDek = current.blindIndexWrappedDek;
+  const blindIndexWrappedDek = wrappedDek
+    ? await rewrapBlindIndexKey({
+        organisationId,
+        fromArn: current.kmsKeyArn,
+        toArn: kmsKeyArn,
+        wrappedDek,
+        provider: provider ?? createKeyProvider(),
+      })
+    : null;
   return database.transaction(async (tx) => {
     const updated = await tx
       .update(organisationKeys)
@@ -250,6 +265,7 @@ export async function rotateOrganisationKey(
         keyVersion: nextVersion,
         previousKmsKeyArn: current.kmsKeyArn,
         previousKeyVersion: current.keyVersion,
+        blindIndexWrappedDek,
         rotatedAt: new Date(),
         status: 'active',
         validationStatus: 'pending',
@@ -259,10 +275,20 @@ export async function rotateOrganisationKey(
         escrow: false,
         escrowPackageDigest: null,
       })
-      .where(eq(organisationKeys.organisationId, organisationId))
+      .where(
+        and(
+          eq(organisationKeys.organisationId, organisationId),
+          // Refuse if another change landed since the row was read above.
+          eq(organisationKeys.kmsKeyArn, current.kmsKeyArn),
+          wrappedDek
+            ? eq(organisationKeys.blindIndexWrappedDek, wrappedDek)
+            : isNull(organisationKeys.blindIndexWrappedDek),
+        ),
+      )
       .returning();
     const row = updated[0];
-    if (!row) throw new Error('Failed to rotate organisation key');
+    if (!row)
+      throw new Error('The organisation key changed. Start the replacement again.');
     const inserted = await tx
       .insert(organisationKeyRewraps)
       .values({
