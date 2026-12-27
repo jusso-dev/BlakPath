@@ -67,7 +67,7 @@ vi.mock('@/db/client', () => {
 });
 
 vi.mock('@/lib/encryption/tenant-fields', () => ({
-  openApplicantName: vi.fn(async (_org: string, _row: string, stored: string) => stored),
+  openApplicationRows: vi.fn(async (_org: string, rows: readonly unknown[]) => rows),
 }));
 
 vi.mock('@/lib/tenancy/context', () => ({
@@ -245,9 +245,11 @@ describe('certificate re-issue', () => {
     state.permissions = new Set(['certificate:generate', 'certificate:revoke']);
     const revokedAt = new Date('2026-10-14T00:00:00Z');
     queueReads();
+    // Revoke, insert the replacement, then link the revoked row to it.
     state.results.push(
       [{ ...SIGNED, status: 'revoked', revokedAt }],
       [{ id: 'cert-2', status: 'draft', reference: 'COA-2' }],
+      [{ ...SIGNED, status: 'revoked', revokedAt }],
     );
 
     const replacement = await reissueCertificate('cert-1');

@@ -34,7 +34,7 @@ import {
 } from '@/lib/permissions/check';
 import { AuthorizationError } from '@/lib/permissions/errors';
 import { env } from '@/lib/env';
-import { openApplicantName } from '@/lib/encryption/tenant-fields';
+import { openApplicationRows } from '@/lib/encryption/tenant-fields';
 import {
   EVIDENCE_BUCKET,
   getObjectBytes,
@@ -327,15 +327,13 @@ export async function generateCertificate(
     .limit(1);
   if (liveRows[0]) throw new CertificateConflictError();
 
-  const applicantName = await openApplicantName(
+  const holderDetails = await openHolderDetails(
     scope.organisationId,
     decision.applicationId,
-    application.applicantName,
+    application,
   );
-  const holder = createHolderBinding({
-    name: applicantName,
-    dateOfBirth: dateOfBirthFromIntake(application.intake),
-  });
+  const applicantName = holderDetails.name;
+  const holder = createHolderBinding(holderDetails);
 
   const id = uuidv7();
   const now = new Date();
@@ -512,6 +510,23 @@ export function canonicalPayloadForVersion(input: StoredSealInput): string | nul
 }
 
 /**
+ * Open the sealed name and intake before hashing them. Both columns are tenant
+ * ciphertext, so hashing the stored values would bind the certificate to
+ * envelopes that no typed name or date of birth can ever match.
+ */
+async function openHolderDetails(
+  organisationId: string,
+  applicationId: string,
+  stored: { applicantName: string; intake: unknown },
+): Promise<{ name: string; dateOfBirth: string | null }> {
+  const opened = await openApplicationRows(organisationId, [
+    { id: applicationId, applicantName: stored.applicantName, intake: stored.intake },
+  ]);
+  const row = expectRow(opened[0], 'application');
+  return { name: row.applicantName, dateOfBirth: dateOfBirthFromIntake(row.intake) };
+}
+
+/**
  * Binding stored at generation matches the name rendered onto the PDF.
  * Drafts created before that column existed are bound here from the application
  * recorded at sign time.
@@ -549,10 +564,9 @@ async function holderBindingForSign(existing: CertificateRow): Promise<{
     )
     .limit(1);
   if (!application) throw new AuthorizationError('POLICY_DENIED');
-  const created = createHolderBinding({
-    name: application.applicantName,
-    dateOfBirth: dateOfBirthFromIntake(application.intake),
-  });
+  const created = createHolderBinding(
+    await openHolderDetails(scope.organisationId, existing.applicationId, application),
+  );
   return { ...created, pdfSha256: existing.sha256 };
 }
 
@@ -732,15 +746,13 @@ export async function reissueCertificate(id: string): Promise<CertificateRow> {
     .limit(1);
   const application = appRows[0];
   if (!application) throw new AuthorizationError('POLICY_DENIED');
-  const applicantName = await openApplicantName(
+  const holderDetails = await openHolderDetails(
     scope.organisationId,
     existing.applicationId,
-    application.applicantName,
+    application,
   );
-  const holder = createHolderBinding({
-    name: applicantName,
-    dateOfBirth: dateOfBirthFromIntake(application.intake),
-  });
+  const applicantName = holderDetails.name;
+  const holder = createHolderBinding(holderDetails);
 
   const newId = uuidv7();
   const now = new Date();
@@ -760,7 +772,9 @@ export async function reissueCertificate(id: string): Promise<CertificateRow> {
   let result: { revoked: CertificateRow; replacement: CertificateRow };
   try {
     result = await scope.db.transaction(async (tx) => {
-      // Revoke first: the live-per-decision index is checked per statement.
+      // Revoke first: the live-per-decision index is checked per statement. The
+      // link to the replacement follows its insert, because that foreign key is
+      // checked per statement too.
       const updated = await tx
         .update(certificates)
         .set({
@@ -768,7 +782,6 @@ export async function reissueCertificate(id: string): Promise<CertificateRow> {
           revokedByUserId: ctx.userId,
           revokedAt: now,
           revokedReason: supersededRevokeReason(reference),
-          supersededByCertificateId: newId,
           version: nextRowVersion(),
         })
         .where(
@@ -786,7 +799,6 @@ export async function reissueCertificate(id: string): Promise<CertificateRow> {
           'This certificate was already revoked or changed. Refresh and try again.',
         );
       }
-      const revoked = expectRow(updated[0], 'certificate');
 
       const inserted = await tx
         .insert(certificates)
@@ -809,6 +821,13 @@ export async function reissueCertificate(id: string): Promise<CertificateRow> {
         )
         .returning();
       const replacement = expectRow(inserted[0], 'certificate');
+
+      const linked = await tx
+        .update(certificates)
+        .set({ supersededByCertificateId: newId })
+        .where(scope.where(certificates.organisationId, eq(certificates.id, existing.id)))
+        .returning();
+      const revoked = expectRow(linked[0], 'certificate');
 
       await recordAudit(
         {
