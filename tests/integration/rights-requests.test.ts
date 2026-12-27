@@ -98,6 +98,7 @@ integration('rights requests', () => {
   let home: Tenant;
   let away: Tenant;
   const userIds: string[] = [];
+  const extraTenants: Tenant[] = [];
 
   async function makeTenant(label: string): Promise<Tenant> {
     const organisationId = randomUUID();
@@ -178,7 +179,7 @@ integration('rights requests', () => {
   afterAll(async () => {
     if (!rt) return;
     const { eq, inArray } = rt.drizzle;
-    for (const tenant of [home, away]) {
+    for (const tenant of [home, away, ...extraTenants]) {
       if (!tenant) continue;
       await rt.db
         .delete(rt.schema.organisations)
@@ -415,6 +416,45 @@ integration('rights requests', () => {
     ]);
     expect(await ids({ type: 'complaint', due: 'due_soon' })).toEqual([]);
     expect(await ids({ type: 'complaint', status: 'completed' })).toEqual([]);
+  });
+
+  it('counts for the dashboard exactly what the register shows each person', async () => {
+    const tenant = await makeTenant('due');
+    extraTenants.push(tenant);
+    const { addCalendarDays, todayCalendarDate } =
+      await import('@/domains/rights-requests/due-date');
+    const today = todayCalendarDate();
+    // Due 30 days after receipt: overdue, due today, due in a week, due later.
+    for (const [received, link] of [
+      [-31, { applicationId: tenant.applicationId }],
+      [-31, { clientId: tenant.clientId }],
+      [-30, { applicationId: tenant.applicationId }],
+      [-23, { requesterName: 'Fixture Person' }],
+      [-22, { requesterName: 'Fixture Person' }],
+    ] as const) {
+      await create(tenant.office, {
+        receivedOn: addCalendarDays(today, received),
+        ...link,
+      });
+    }
+
+    const counts = (context: TenantContext) =>
+      as(context, () => rt.rights.countRightsRequestsDue());
+    const shown = async (context: TenantContext, due: 'overdue' | 'due_soon') =>
+      (await as(context, () => rt.rights.listRightsRequests({ due }))).items.length;
+
+    expect(await counts(tenant.office)).toEqual({ overdue: 2, dueSoon: 2 });
+    for (const context of [tenant.office, tenant.caseWorker]) {
+      expect(await counts(context)).toEqual({
+        overdue: await shown(context, 'overdue'),
+        dueSoon: await shown(context, 'due_soon'),
+      });
+    }
+    // The case worker is not on this case, so nothing hints that it exists.
+    expect(await counts(tenant.caseWorker)).toEqual({ overdue: 0, dueSoon: 0 });
+
+    const reader = { ...tenant.office, permissions: new Set(['application:read-any']) };
+    expect(await counts(reader)).toEqual({ overdue: 0, dueSoon: 0 });
   });
 
   it('keeps the request when a staff account is deleted', async () => {

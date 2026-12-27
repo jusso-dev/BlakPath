@@ -1,6 +1,7 @@
 import {
   and,
   asc,
+  count,
   desc,
   eq,
   exists,
@@ -649,6 +650,43 @@ export async function listRightsRequests(
     items: page.map((row) => toListItem(row, row, subject, today)),
     truncated: rows.length > PAGE_SIZE,
   };
+}
+
+/**
+ * Open requests that are overdue or due soon, for the dashboard. Counts only
+ * what the register would show this person, and nothing for someone who cannot
+ * use it, so the dashboard never hints at a request they may not see.
+ */
+export async function countRightsRequestsDue(): Promise<{
+  overdue: number;
+  dueSoon: number;
+}> {
+  const subject = subjectFromContext(requireTenantContext());
+  const mayUseRegister =
+    RIGHTS_REQUEST_PERMISSIONS.some((key) => hasPermission(subject, key)) &&
+    RIGHTS_REQUEST_CASE_READ_PERMISSIONS.some((key) => hasPermission(subject, key));
+  if (!mayUseRegister) return { overdue: 0, dueSoon: 0 };
+
+  const scope = currentScope();
+  const today = todayCalendarDate();
+  const countWhere = async (due: RightsRequestFilters['due']): Promise<number> => {
+    const [row] = await scope.db
+      .select({ n: count() })
+      .from(rightsRequests)
+      .where(
+        scope.where(
+          rightsRequests.organisationId,
+          visibleTo(subject),
+          ...filterConditions({ due }, today),
+        ),
+      );
+    return Number(row?.n ?? 0);
+  };
+  const [overdue, dueSoon] = await Promise.all([
+    countWhere('overdue'),
+    countWhere('due_soon'),
+  ]);
+  return { overdue, dueSoon };
 }
 
 /** People the actor may link a request to. Names only; contact details stay sealed. */

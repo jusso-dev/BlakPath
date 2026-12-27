@@ -9,6 +9,7 @@ import {
   tasks,
 } from '@/db/schema';
 import { currentScope } from '@/db/tenant-db';
+import { countRightsRequestsDue } from '@/domains/rights-requests';
 import { requireTenantContext } from '@/lib/tenancy/context';
 import { requireAny, subjectFromContext } from '@/lib/permissions/check';
 import { deriveAttention, type AttentionItem, type PipelineCounts } from './attention';
@@ -77,6 +78,7 @@ export async function getOrganisationStats(): Promise<{
     meetingsUpcomingRows,
     tasksByColumnRows,
     tasksOverdueRows,
+    rightsRequestsDue,
   ] = await Promise.all([
     scope.db
       .select({ key: applications.status, n: count() })
@@ -173,6 +175,7 @@ export async function getOrganisationStats(): Promise<{
           isNull(tasks.deletedAt),
         ),
       ),
+    countRightsRequestsDue(),
   ]);
 
   const counts: PipelineCounts = {
@@ -185,6 +188,8 @@ export async function getOrganisationStats(): Promise<{
     meetingsUpcoming: n(meetingsUpcomingRows[0]?.n),
     tasksByColumn: toRecord(tasksByColumnRows),
     tasksOverdue: n(tasksOverdueRows[0]?.n),
+    rightsRequestsOverdue: rightsRequestsDue.overdue,
+    rightsRequestsDueSoon: rightsRequestsDue.dueSoon,
   };
 
   return {
