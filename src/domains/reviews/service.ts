@@ -117,6 +117,25 @@ export async function addReviewComment(
 
   const scope = currentScope();
   return scope.db.transaction(async (tx) => {
+    // Finalising updates this row, so it waits for the comment or has already
+    // committed, and then nothing matches.
+    const open = await tx
+      .select({ id: reviews.id })
+      .from(reviews)
+      .where(
+        scope.where(
+          reviews.organisationId,
+          eq(reviews.id, reviewId),
+          eq(reviews.status, 'draft'),
+          isNull(reviews.deletedAt),
+        ),
+      )
+      .for('share');
+    if (!open[0]) {
+      throw new ConcurrencyConflictError(
+        'This review changed while you were working. Refresh and try again.',
+      );
+    }
     const inserted = await tx
       .insert(reviewComments)
       .values(

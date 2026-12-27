@@ -1,6 +1,7 @@
 import { and, desc, eq, inArray, isNull } from 'drizzle-orm';
 import { uuidv7 } from 'uuidv7';
 import { conflictDeclarations, decisions, decisionVotes } from '@/db/schema';
+import type { Database } from '@/db/client';
 import { currentScope } from '@/db/tenant-db';
 import { expectRow } from '@/db/expect-row';
 import {
@@ -211,6 +212,35 @@ export async function proposeDecision(
   return expectRow(row, 'decision');
 }
 
+/**
+ * Hold the decision open while a vote is written. Finalising updates this row,
+ * so it either waits for the vote or has already committed, and then nothing
+ * matches. Shared, so members voting together do not wait for each other.
+ */
+async function lockOpenDecision(
+  tx: Parameters<Parameters<Database['transaction']>[0]>[0],
+  decisionId: string,
+): Promise<void> {
+  const scope = currentScope();
+  const rows = await tx
+    .select({ id: decisions.id })
+    .from(decisions)
+    .where(
+      scope.where(
+        decisions.organisationId,
+        eq(decisions.id, decisionId),
+        eq(decisions.status, 'proposed'),
+        isNull(decisions.deletedAt),
+      ),
+    )
+    .for('share');
+  if (!rows[0]) {
+    throw new ConcurrencyConflictError(
+      'This decision changed while you were working. Refresh and try again.',
+    );
+  }
+}
+
 /** Cast or change a committee vote on a proposed decision. */
 export async function castVote(
   decisionId: string,
@@ -232,41 +262,8 @@ export async function castVote(
   assertNotConflicted(ctx.userId, await conflictedUserIds(decision.applicationId));
 
   const scope = currentScope();
-  const existingRows = await scope.db
-    .select()
-    .from(decisionVotes)
-    .where(
-      scope.where(
-        decisionVotes.organisationId,
-        eq(decisionVotes.decisionId, decisionId),
-        eq(decisionVotes.voterUserId, ctx.userId),
-      ),
-    )
-    .limit(1);
-  const existing = existingRows[0];
-
   return scope.db.transaction(async (tx) => {
-    if (existing) {
-      const updated = await tx
-        .update(decisionVotes)
-        .set({ choice: input.choice, note: input.note ?? null })
-        .where(
-          scope.where(decisionVotes.organisationId, eq(decisionVotes.id, existing.id)),
-        )
-        .returning();
-      const row = expectRow(updated[0], 'vote');
-      await recordAudit(
-        {
-          action: 'vote.changed',
-          resourceType: 'vote',
-          resourceId: row.id,
-          result: 'success',
-        },
-        tx,
-      );
-      return row;
-    }
-
+    await lockOpenDecision(tx, decisionId);
     const inserted = await tx
       .insert(decisionVotes)
       .values(
@@ -277,11 +274,39 @@ export async function castVote(
           note: input.note ?? null,
         }),
       )
+      .onConflictDoNothing({
+        target: [decisionVotes.decisionId, decisionVotes.voterUserId],
+      })
       .returning();
-    const row = expectRow(inserted[0], 'vote');
+    if (inserted[0]) {
+      await recordAudit(
+        {
+          action: 'vote.cast',
+          resourceType: 'vote',
+          resourceId: inserted[0].id,
+          result: 'success',
+        },
+        tx,
+      );
+      return inserted[0];
+    }
+
+    // One vote per member: they already have one, so this changes it.
+    const updated = await tx
+      .update(decisionVotes)
+      .set({ choice: input.choice, note: input.note ?? null })
+      .where(
+        scope.where(
+          decisionVotes.organisationId,
+          eq(decisionVotes.decisionId, decisionId),
+          eq(decisionVotes.voterUserId, ctx.userId),
+        ),
+      )
+      .returning();
+    const row = expectRow(updated[0], 'vote');
     await recordAudit(
       {
-        action: 'vote.cast',
+        action: 'vote.changed',
         resourceType: 'vote',
         resourceId: row.id,
         result: 'success',
@@ -305,7 +330,8 @@ export async function withdrawVote(decisionId: string): Promise<void> {
 
   const scope = currentScope();
   await scope.db.transaction(async (tx) => {
-    await tx
+    await lockOpenDecision(tx, decisionId);
+    const removed = await tx
       .delete(decisionVotes)
       .where(
         scope.where(
@@ -313,7 +339,10 @@ export async function withdrawVote(decisionId: string): Promise<void> {
           eq(decisionVotes.decisionId, decisionId),
           eq(decisionVotes.voterUserId, ctx.userId),
         ),
-      );
+      )
+      .returning({ id: decisionVotes.id });
+    // Nothing to withdraw, so nothing to put in the audit trail.
+    if (removed.length === 0) return;
 
     await recordAudit(
       {
