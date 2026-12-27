@@ -49,7 +49,7 @@ const productionReview: Record<string, Review> = {
   nodemailer: { latestMajor: 10 },
   'pdf-lib': { latestMajor: 1 },
   pino: { latestMajor: 10 },
-  postgres: { latestMajor: 3 },
+  postgres: { latestMajor: 4 },
   qrcode: { latestMajor: 1 },
   react: { latestMajor: 19 },
   'react-dom': { latestMajor: 19 },
