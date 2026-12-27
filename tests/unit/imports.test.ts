@@ -77,10 +77,10 @@ describe('application import', () => {
     );
   });
 
-  it('creates each valid row through intake and records per-row failures', async () => {
+  it('creates each valid row through intake and records client-safe per-row failures', async () => {
     apps.createApplication
       .mockResolvedValueOnce({ id: 'app-1' })
-      .mockRejectedValueOnce(new Error('client is not in this organisation'));
+      .mockRejectedValueOnce(new Error('internal postgres detail: secret_table'));
 
     const result = await runWithTenantContext(tenantContext(['application:create']), () =>
       runApplicationImport({
@@ -92,7 +92,7 @@ describe('application import', () => {
       dryRun: false,
       total: 2,
       created: 1,
-      failures: [{ index: 1, error: 'client is not in this organisation' }],
+      failures: [{ index: 1, error: 'Could not import this row.' }],
     });
     expect(apps.createApplication).toHaveBeenCalledTimes(2);
     expect(apps.createApplication).toHaveBeenNthCalledWith(1, {

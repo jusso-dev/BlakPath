@@ -29,10 +29,24 @@ const terminologyKey = z
   .trim()
   .regex(/^[a-z][a-z0-9_]{0,63}$/);
 
+export const DECEASED_NAME_WARNING_TERM_KEY = 'deceased_name_warning';
+
 export const terminologySchema = z
-  .record(terminologyKey, z.string().trim().min(1).max(200))
+  .record(terminologyKey, z.string().trim().min(1).max(500))
   .refine((value) => Object.keys(value).length <= 40, {
     message: 'At most 40 terms.',
+  })
+  .superRefine((value, ctx) => {
+    for (const [key, text] of Object.entries(value)) {
+      const limit = key === DECEASED_NAME_WARNING_TERM_KEY ? 500 : 200;
+      if (text.length > limit) {
+        ctx.addIssue({
+          code: 'custom',
+          path: [key],
+          message: `Term "${key}" must be at most ${limit} characters.`,
+        });
+      }
+    }
   });
 export type Terminology = z.infer<typeof terminologySchema>;
 

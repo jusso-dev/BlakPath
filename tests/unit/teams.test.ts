@@ -18,7 +18,9 @@ vi.mock('@/domains/audit/service', () => ({
 
 const {
   addTeamMemberSchema,
+  createClient,
   createClientSchema,
+  createGroup,
   createGroupSchema,
   createTeam,
   createTeamSchema,
@@ -110,5 +112,27 @@ describe('team service', () => {
       runWithTenantContext(tenantContext(['membership:manage']), () => listTeams()),
     ).resolves.toEqual([{ id: TEAM, name: 'Intake' }]);
     expect(script.ops).toEqual(['select']);
+  });
+
+  it('refuses creating a group linked to a team outside the active tenant', async () => {
+    script.results.push([]);
+    await expect(
+      runWithTenantContext(tenantContext(['group:create']), () =>
+        createGroup({ slug: 'elders', name: 'Elders', teamId: TEAM }),
+      ),
+    ).rejects.toBeInstanceOf(AuthorizationError);
+    expect(script.ops).toEqual(['select']);
+    expect(audit.recordAudit).not.toHaveBeenCalled();
+  });
+
+  it('refuses creating a client linked to a user without an active membership', async () => {
+    script.results.push([]);
+    await expect(
+      runWithTenantContext(tenantContext(['client:create']), () =>
+        createClient({ displayName: 'Ada', linkedUserId: MEMBER }),
+      ),
+    ).rejects.toBeInstanceOf(AuthorizationError);
+    expect(script.ops).toEqual(['select']);
+    expect(audit.recordAudit).not.toHaveBeenCalled();
   });
 });

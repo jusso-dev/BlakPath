@@ -452,11 +452,14 @@ export async function createApplication(
     }
   }
 
-  // Optional client link must belong to this tenant, else the matter could
-  // silently attach to another tenant's person record. Applicants cannot
-  // attach a client or name a different person as the applicant.
+  // Optional client and applicant user links must belong to this tenant, else
+  // the matter could attach to another tenant's person record. Applicants
+  // cannot attach a client or name a different person as the applicant.
   const clientId =
     !applicantOnly && input.clientId ? await resolveClientId(input.clientId) : null;
+  if (!applicantOnly && input.applicantUserId && input.applicantUserId !== ctx.userId) {
+    await assertActiveAssignee(input.applicantUserId);
+  }
 
   const id = uuidv7();
   const reference = makeReference(id);

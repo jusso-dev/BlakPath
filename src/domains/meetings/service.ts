@@ -530,14 +530,17 @@ export async function bulkAddAgendaItems(
 export async function removeAgendaItem(itemId: string): Promise<void> {
   const ctx = requireTenantContext();
   requirePermission(subjectFromContext(ctx), 'meeting:agenda-manage');
+  if (!isUuid(itemId)) throw new AuthorizationError('POLICY_DENIED');
 
   const scope = currentScope();
   await scope.db.transaction(async (tx) => {
-    await tx
+    const deleted = await tx
       .delete(meetingAgendaItems)
       .where(
         scope.where(meetingAgendaItems.organisationId, eq(meetingAgendaItems.id, itemId)),
-      );
+      )
+      .returning({ id: meetingAgendaItems.id });
+    if (deleted.length === 0) throw new AuthorizationError('POLICY_DENIED');
 
     await recordAudit(
       {
@@ -636,6 +639,24 @@ export async function declareConflict(
 
   const input = declareConflictSchema.parse(rawInput);
   const scope = currentScope();
+  const [ownedApp] = await scope.db
+    .select({ id: applications.id, organisationId: applications.organisationId })
+    .from(applications)
+    .where(
+      scope.where(
+        applications.organisationId,
+        eq(applications.id, input.applicationId),
+        isNull(applications.deletedAt),
+      ),
+    )
+    .limit(1);
+  if (!scope.assertOwned(ownedApp)) {
+    throw new AuthorizationError('POLICY_DENIED');
+  }
+  if (input.meetingId) {
+    const meeting = await loadMeeting(input.meetingId);
+    if (!meeting) throw new AuthorizationError('POLICY_DENIED');
+  }
   const id = uuidv7();
   const reason = await sealConflictReason(scope.organisationId, id, input.reason ?? null);
   const declared = await scope.db.transaction(async (tx) => {
@@ -675,6 +696,7 @@ export async function declareConflict(
 export async function clearConflict(conflictId: string): Promise<ConflictRow> {
   const ctx = requireTenantContext();
   requirePermission(subjectFromContext(ctx), 'meeting:agenda-manage');
+  if (!isUuid(conflictId)) throw new AuthorizationError('POLICY_DENIED');
 
   const scope = currentScope();
   const cleared = await scope.db.transaction(async (tx) => {

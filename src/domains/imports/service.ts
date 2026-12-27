@@ -1,9 +1,10 @@
-import { z } from 'zod';
+import { z, ZodError } from 'zod';
 import { createApplication } from '@/domains/applications/service';
 import { createApplicationSchema } from '@/domains/applications/schemas';
 import { recordAudit } from '@/domains/audit/service';
 import { requireTenantContext } from '@/lib/tenancy/context';
 import { requirePermission, subjectFromContext } from '@/lib/permissions/check';
+import { AuthorizationError } from '@/lib/permissions/errors';
 import { currentScope } from '@/db/tenant-db';
 
 /**
@@ -30,6 +31,12 @@ export interface ImportResult {
   failures: { index: number; error: string }[];
 }
 
+function clientSafeRowError(error: unknown): string {
+  if (error instanceof ZodError) return 'Row contains invalid fields.';
+  if (error instanceof AuthorizationError) return 'Not permitted for this row.';
+  return 'Could not import this row.';
+}
+
 export async function runApplicationImport(raw: unknown): Promise<ImportResult> {
   const ctx = requireTenantContext();
   requirePermission(subjectFromContext(ctx), 'application:create');
@@ -47,7 +54,7 @@ export async function runApplicationImport(raw: unknown): Promise<ImportResult> 
       } catch (error) {
         failures.push({
           index: i,
-          error: error instanceof Error ? error.message : 'Unknown error',
+          error: clientSafeRowError(error),
         });
       }
     }
@@ -59,7 +66,7 @@ export async function runApplicationImport(raw: unknown): Promise<ImportResult> 
       } catch (error) {
         failures.push({
           index: i,
-          error: error instanceof Error ? error.message : 'Unknown error',
+          error: clientSafeRowError(error),
         });
       }
     });

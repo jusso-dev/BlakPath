@@ -8,12 +8,18 @@ import {
   verificationTxtValue,
 } from '@/domains/organisation-settings/dns';
 import {
+  DECEASED_NAME_WARNING_TERM_KEY,
   addDomainSchema,
   brandingSchema,
   consentWordingSchema,
   escalationContactsSchema,
+  terminologySchema,
   updateSettingsSchema,
 } from '@/domains/organisation-settings/schemas';
+import {
+  DEFAULT_DECEASED_NAME_WARNING,
+  deceasedNameWarningFromTerminology,
+} from '@/domains/family-links/cultural-safety';
 
 const TOKEN = 'abcDEF_123-token';
 
@@ -154,14 +160,21 @@ describe('settings audit snapshots stay non-PII', () => {
     expect(cleared.data.summary).toEqual({});
   });
 
-  it('drops terminology values that look like an email or phone', () => {
+  it('drops terminology values that look like an email or phone and keeps deceased_name_warning out of labels', () => {
+    const warning =
+      'Community notice: this family link records someone who has passed. Pause before viewing the name.';
     const snapshot = settingsAuditMeta('terminology', {
       applicant: 'Community member',
       duty: secretEmail,
+      [DECEASED_NAME_WARNING_TERM_KEY]: warning,
     });
     const encoded = JSON.stringify(snapshot.data);
     expect(encoded).toContain('Community member');
     expect(encoded).not.toContain(secretEmail);
+    expect(encoded).not.toContain(warning);
+    expect(snapshot.data.summary).toMatchObject({
+      deceasedNameWarningLength: warning.length,
+    });
   });
 });
 
@@ -179,5 +192,25 @@ describe('settings schemas', () => {
     expect(
       consentWordingSchema.safeParse({ body: 'We record your consent.' }).success,
     ).toBe(true);
+  });
+
+  it('allows deceased_name_warning up to 500 chars while capping general terms at 200', () => {
+    const longWarning = 'w'.repeat(350);
+    expect(
+      terminologySchema.safeParse({ [DECEASED_NAME_WARNING_TERM_KEY]: longWarning })
+        .success,
+    ).toBe(true);
+    expect(terminologySchema.safeParse({ applicant: 'a'.repeat(201) }).success).toBe(
+      false,
+    );
+    expect(
+      deceasedNameWarningFromTerminology({
+        [DECEASED_NAME_WARNING_TERM_KEY]: longWarning,
+      }),
+    ).toBe(longWarning);
+    expect(
+      deceasedNameWarningFromTerminology({ deceasedNameWarning: 'Legacy notice' }),
+    ).toBe('Legacy notice');
+    expect(deceasedNameWarningFromTerminology(null)).toBe(DEFAULT_DECEASED_NAME_WARNING);
   });
 });

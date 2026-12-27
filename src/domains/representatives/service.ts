@@ -1,5 +1,5 @@
 import { and, desc, eq } from 'drizzle-orm';
-import { z } from 'zod';
+import { z, ZodError } from 'zod';
 import { consentRecords, representativeAuthorisations } from '@/db/schema';
 import { currentScope } from '@/db/tenant-db';
 import { expectRow } from '@/db/expect-row';
@@ -76,6 +76,15 @@ export async function requestRepresentativeAccess(
   const ctx = requireTenantContext();
   requireAny(subjectFromContext(ctx), REPRESENTATIVE_ACCESS_PERMISSIONS);
   const input = requestSchema.parse(raw);
+  if (input.expiresAt && input.expiresAt.getTime() <= Date.now()) {
+    throw new ZodError([
+      {
+        code: 'custom',
+        path: ['expiresAt'],
+        message: 'Expiry time must be in the future.',
+      },
+    ]);
+  }
   if (input.subjectUserId === input.representativeUserId) {
     throw new AuthorizationError('POLICY_DENIED');
   }
@@ -156,6 +165,16 @@ export async function activateRepresentativeAccess(
       resourceId: id,
       result: 'denied',
       reason: 'representative.subject_not_self',
+    });
+    throw new AuthorizationError('POLICY_DENIED');
+  }
+  if (existing.expiresAt && existing.expiresAt.getTime() <= Date.now()) {
+    await recordAudit({
+      action: 'representative.activated',
+      resourceType: 'representative_authorisation',
+      resourceId: id,
+      result: 'denied',
+      reason: 'representative.expired',
     });
     throw new AuthorizationError('POLICY_DENIED');
   }

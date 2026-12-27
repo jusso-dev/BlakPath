@@ -119,6 +119,25 @@ export async function requestUpload(
   }
 
   const scope = currentScope();
+  if (input.fulfilsRequestId) {
+    const [requestRow] = await scope.db
+      .select({
+        id: evidenceRequests.id,
+        organisationId: evidenceRequests.organisationId,
+      })
+      .from(evidenceRequests)
+      .where(
+        scope.where(
+          evidenceRequests.organisationId,
+          eq(evidenceRequests.id, input.fulfilsRequestId),
+          eq(evidenceRequests.applicationId, applicationId),
+        ),
+      )
+      .limit(1);
+    if (!scope.assertOwned(requestRow)) {
+      throw new AuthorizationError('POLICY_DENIED');
+    }
+  }
   const id = uuidv7();
   const key = objectKey(
     scope.organisationId,

@@ -170,6 +170,39 @@ describe('representative access', () => {
     expect(script.writes.at(-1)?.payload).toMatchObject({ status: 'active' });
   });
 
+  it('rejects requesting or activating an already-expired authorisation', async () => {
+    await expect(
+      asIntake(() =>
+        requestRepresentativeAccess({
+          ...request,
+          expiresAt: new Date(Date.now() - 60_000),
+        }),
+      ),
+    ).rejects.toThrow(/future/i);
+    expect(script.ops).toEqual([]);
+
+    script.results.push([
+      {
+        id: AUTH_ID,
+        organisationId: ORG_ID,
+        status: 'pending',
+        consentRecordId: CONSENT,
+        subjectUserId: SUBJECT,
+        expiresAt: new Date(Date.now() - 1_000),
+      },
+    ]);
+    await expect(
+      asIntake(() => activateRepresentativeAccess(AUTH_ID)),
+    ).rejects.toMatchObject({ code: 'POLICY_DENIED' });
+    expect(audit.recordAudit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'representative.activated',
+        result: 'denied',
+        reason: 'representative.expired',
+      }),
+    );
+  });
+
   it('does not activate a row from another organisation', async () => {
     script.results.push([
       {
