@@ -53,6 +53,7 @@ import {
   isOverBefore,
   type Booking,
 } from './recurrence';
+import { datesToRemind, REMINDER_GRACE_MS, reminderKey } from './reminder-times';
 import { formatEventTime } from './format';
 import { CalendarConflictError } from './errors';
 
@@ -463,6 +464,23 @@ export async function updateCalendarEvent(
       .where(scope.where(calendarEvents.organisationId, eq(calendarEvents.id, id)))
       .returning();
     const saved = expectRow(updated[0], 'calendar event');
+    if (
+      booking.startAt.getTime() !== existing.startAt.getTime() ||
+      booking.rrule !== existing.rrule ||
+      booking.exdate !== existing.exdate
+    ) {
+      // People reminded of the old time need the new one. The notice's key stops
+      // a date that has not changed from being sent twice.
+      await tx
+        .update(calendarEventReminders)
+        .set({ sentAt: null })
+        .where(
+          scope.where(
+            calendarEventReminders.organisationId,
+            eq(calendarEventReminders.eventId, id),
+          ),
+        );
+    }
     await recordAudit(
       {
         action: 'calendar.updated',
@@ -842,13 +860,14 @@ export async function respondAttendee(
  * Dispatch due reminders for one tenant. Runs in the worker (explicit scope,
  * no ambient context). A reminder is due when its event starts within
  * [now − 2h, now + 7d] (matching the 10,080-minute max lead) and the notify
- * time (start − minutesBefore) has passed.
- * Each pending reminder notifies every attendee holding a user account via
+ * time (start − minutesBefore) has passed. A repeating event is due for each of
+ * its dates in turn.
+ * Each due reminder notifies every attendee holding a user account via
  * the notification system (which also queues the email copy), then marks the
- * reminder sent so it fires once.
+ * reminder sent so it fires once for that date.
  *
- * Idempotent per (reminder, user): each notification carries the dedupe key
- * `calendar-reminder:<reminderId>:<userId>`, so a sweep that crashes after
+ * Idempotent per (reminder, user, date): each notification carries the dedupe
+ * key from `reminderKey`, so a sweep that crashes after
  * notifying some attendees but before marking the reminder sent re-runs
  * without creating — or emailing — a second notification. Times are shown in
  * the event's own zone, never as raw UTC.
@@ -864,38 +883,66 @@ export async function processReminderSweep(input: {
   const scope = scopeFor(organisationId);
 
   const notifyAtExpr = sql`${calendarEvents.startAt} - make_interval(mins => ${calendarEventReminders.minutesBefore})`;
-  const pending = await scope.db
-    .select({
-      reminderId: calendarEventReminders.id,
-      minutesBefore: calendarEventReminders.minutesBefore,
-      eventId: calendarEvents.id,
-      title: calendarEvents.title,
-      startAt: calendarEvents.startAt,
-      timezone: calendarEvents.timezone,
-      location: calendarEvents.location,
-    })
+  const columns = {
+    reminderId: calendarEventReminders.id,
+    minutesBefore: calendarEventReminders.minutesBefore,
+    sentAt: calendarEventReminders.sentAt,
+    eventId: calendarEvents.id,
+    title: calendarEvents.title,
+    startAt: calendarEvents.startAt,
+    endAt: calendarEvents.endAt,
+    allDay: calendarEvents.allDay,
+    rrule: calendarEvents.rrule,
+    exdate: calendarEvents.exdate,
+    timezone: calendarEvents.timezone,
+    location: calendarEvents.location,
+  };
+  const live = and(
+    eq(calendarEventReminders.organisationId, organisationId),
+    eq(calendarEvents.organisationId, organisationId),
+    eq(calendarEvents.status, 'scheduled'),
+    isNull(calendarEvents.deletedAt),
+  );
+  const single = await scope.db
+    .select(columns)
     .from(calendarEventReminders)
     .innerJoin(calendarEvents, eq(calendarEventReminders.eventId, calendarEvents.id))
     .where(
       and(
-        eq(calendarEventReminders.organisationId, organisationId),
+        live,
+        isNull(calendarEvents.rrule),
         isNull(calendarEventReminders.sentAt),
-        eq(calendarEvents.organisationId, organisationId),
-        eq(calendarEvents.status, 'scheduled'),
-        isNull(calendarEvents.deletedAt),
-        gte(calendarEvents.startAt, new Date(now.getTime() - 2 * 3_600_000)),
+        gte(calendarEvents.startAt, new Date(now.getTime() - REMINDER_GRACE_MS)),
         lte(calendarEvents.startAt, horizon),
         sql`${notifyAtExpr} <= ${now.toISOString()}::timestamptz`,
       ),
     )
     .orderBy(asc(notifyAtExpr))
     .limit(200);
+  // Which date is next cannot be worked out in SQL, so read each series that has
+  // started, or starts within the longest notice.
+  const repeating = await scope.db
+    .select(columns)
+    .from(calendarEventReminders)
+    .innerJoin(calendarEvents, eq(calendarEventReminders.eventId, calendarEvents.id))
+    .where(
+      and(live, isNotNull(calendarEvents.rrule), lte(calendarEvents.startAt, horizon)),
+    );
+  const pending = [
+    ...single,
+    ...repeating.filter((item) => !isOverBefore(item, now.getTime() - REMINDER_GRACE_MS)),
+  ];
 
   const { createNotification } = await import('@/domains/notifications/service');
   let sent = 0;
   for (const item of pending) {
-    const notifyAt = item.startAt.getTime() - item.minutesBefore * 60_000;
-    if (notifyAt > now.getTime()) continue;
+    const dates = datesToRemind({
+      event: item,
+      minutesBefore: item.minutesBefore,
+      sentAt: item.sentAt,
+      now,
+    });
+    if (dates.length === 0) continue;
     const attendees = await scope.db
       .select()
       .from(calendarEventAttendees)
@@ -909,21 +956,23 @@ export async function processReminderSweep(input: {
     const userIds = [
       ...new Set(attendees.map((a) => a.userId).filter((u): u is string => !!u)),
     ];
-    for (const userId of userIds) {
-      await createNotification(
-        {
-          organisationId,
-          userId,
-          type: 'calendar-reminder',
-          title: `Reminder: ${item.title}`,
-          body: `Starts ${formatEventTime(item.startAt, item.timezone)}${item.location ? ` at ${item.location}` : ''}.`,
-          resourceType: 'calendar_event',
-          resourceId: item.eventId,
-          dedupeKey: `calendar-reminder:${item.reminderId}:${userId}`,
-        },
-        correlationId,
-      );
-      sent += 1;
+    for (const start of dates) {
+      for (const userId of userIds) {
+        await createNotification(
+          {
+            organisationId,
+            userId,
+            type: 'calendar-reminder',
+            title: `Reminder: ${item.title}`,
+            body: `Starts ${formatEventTime(start, item.timezone)}${item.location ? ` at ${item.location}` : ''}.`,
+            resourceType: 'calendar_event',
+            resourceId: item.eventId,
+            dedupeKey: reminderKey(item.reminderId, userId, start),
+          },
+          correlationId,
+        );
+        sent += 1;
+      }
     }
     await scope.db
       .update(calendarEventReminders)

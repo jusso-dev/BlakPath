@@ -26,6 +26,7 @@ import {
 import { markEmailed, renderNotificationEmail } from '@/domains/notifications';
 import { wantsNotificationEmail } from '@/domains/notifications/workflow';
 import { formatEventTime } from '@/domains/calendar/format';
+import { reminderStart } from '@/domains/calendar/reminder-times';
 import { processOrganisationKeyRewrap } from '@/domains/organisation-keys/rewrap-job';
 import { isPlatformAuditJob, processAuditVerifyJob } from './audit-verify';
 import { acceptTenantJob } from './tenant-job';
@@ -228,7 +229,11 @@ const notificationProcessor: ProcessorFn = async (job, logger) => {
       )
       .limit(1);
     const event = eventRows[0];
-    if (event) startsAt = formatEventTime(event.startAt, event.timezone);
+    if (event) {
+      // A repeating event starts on its first date; the notice may be for another.
+      const start = reminderStart(notification.dedupeKey) ?? event.startAt;
+      startsAt = formatEventTime(start, event.timezone);
+    }
   }
 
   const { subject, text } = renderNotificationEmail({

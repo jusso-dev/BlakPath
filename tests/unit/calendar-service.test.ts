@@ -386,8 +386,12 @@ describe('calendar service hardening', () => {
           startAt: eventStart,
           timezone: 'Australia/Sydney',
           location: 'Hall',
+          rrule: null,
+          exdate: null,
+          sentAt: null,
         },
       ],
+      [], // repeating events
       [{ id: ATTENDEE_ID, organisationId: ORG_ID, eventId: EVENT_ID, userId: USER_ID }],
       [],
     );

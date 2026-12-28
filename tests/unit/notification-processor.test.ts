@@ -124,6 +124,31 @@ describe('notification processor', () => {
     expect(sent.text).not.toContain('T22:30');
   });
 
+  it('gives the date a repeating reminder is about, not the first date', async () => {
+    state.results.push(
+      [
+        {
+          id: 'n-1',
+          userId: 'user-1',
+          type: 'calendar-reminder',
+          title: `Reminder: ${caseDetail}`,
+          body: null,
+          resourceType: 'calendar_event',
+          resourceId: 'event-1',
+          dedupeKey: 'calendar-reminder:r-1:user-1:2026-10-28T22:30:00.000Z',
+          emailedAt: null,
+        },
+      ],
+      [{ emailNotifications: true }],
+      [{ email: 'sam@example.org', name: 'Sam' }],
+      [{ startAt: new Date('2026-10-14T22:30:00Z'), timezone: 'Australia/Sydney' }],
+    );
+    await processNotification(job(), logger);
+    expect(state.sendEmail.mock.calls[0]![0].text).toContain(
+      'Thursday 29 October 2026 at 9:30 am AEDT',
+    );
+  });
+
   it('skips (without retry) a recipient who is no longer an active member', async () => {
     state.results.push(
       [

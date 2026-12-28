@@ -96,7 +96,7 @@ export const calendarEventReminders = pgTable(
     minutesBefore: integer('minutes_before').notNull().default(30),
     /** in-app | email (app-checked). */
     channel: text('channel').notNull().default('in-app'),
-    /** When the reminder was dispatched; null = pending. */
+    /** When the reminder last went out; null = pending. Repeating events reuse it. */
     sentAt: timestamp('sent_at', { withTimezone: true }),
     ...timestamps,
   },

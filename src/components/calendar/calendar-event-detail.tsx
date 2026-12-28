@@ -1240,7 +1240,11 @@ export function CalendarEventDetail({
                         </p>
                         <p className="text-muted-foreground text-xs">
                           {reminder.channel === 'email' ? 'Email' : 'In-app'} ·{' '}
-                          {reminder.sentAt ? 'Sent' : 'Pending'}
+                          {!reminder.sentAt
+                            ? 'Pending'
+                            : details.event.rrule
+                              ? `Last sent ${new Date(reminder.sentAt).toLocaleDateString('en-AU')}`
+                              : 'Sent'}
                         </p>
                       </div>
                       {canUpdate ? (
