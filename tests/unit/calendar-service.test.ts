@@ -172,7 +172,7 @@ describe('calendar service hardening', () => {
   });
 
   it('rejects updateCalendarEvent when effective endAt is before existing startAt', async () => {
-    script.results.push([makeEventRow()]);
+    script.results.push([], [makeEventRow()]); // blocking setting, then the event
 
     await expect(
       runWithTenantContext(makeCtx(['calendar:update-any']), () =>
@@ -181,7 +181,7 @@ describe('calendar service hardening', () => {
         }),
       ),
     ).rejects.toBeInstanceOf(ZodError);
-    expect(script.ops).toEqual(['select']);
+    expect(script.ops).toEqual(['select', 'select']);
   });
 
   it('rejects malformed non-UUID event ids without hitting the database', async () => {

@@ -1,4 +1,17 @@
-import { and, asc, eq, gte, isNull, lte, or, sql } from 'drizzle-orm';
+import {
+  and,
+  asc,
+  eq,
+  gt,
+  gte,
+  isNotNull,
+  isNull,
+  lt,
+  lte,
+  ne,
+  or,
+  sql,
+} from 'drizzle-orm';
 import { z, ZodError } from 'zod';
 import {
   calendarEventAttendees,
@@ -31,7 +44,14 @@ import {
   type CreateCalendarEventInput,
   type UpdateCalendarEventInput,
 } from './schemas';
-import { expandOccurrences, overlaps } from './recurrence';
+import {
+  anyOverlap,
+  bookedTimes,
+  BOOKING_MARGIN_MS,
+  expandOccurrences,
+  isOverBefore,
+  type Booking,
+} from './recurrence';
 import { formatEventTime } from './format';
 import { CalendarConflictError } from './errors';
 
@@ -142,33 +162,71 @@ export async function getCalendarEventDetails(
   return { event, attendees, reminders };
 }
 
-/** Warn when same resource overlaps another scheduled event. */
-async function resourceConflicts(input: {
-  resource?: string | null;
-  start: Date;
-  end: Date | null;
-  ignoreId?: string;
-}): Promise<CalendarEventRow[]> {
-  if (!input.resource) return [];
-  const ctx = requireTenantContext();
-  void ctx;
+type Tx = Parameters<
+  Parameters<ReturnType<typeof currentScope>['db']['transaction']>[0]
+>[0];
+
+/** What `resourceConflicts` needs to know about the event being saved. */
+type ResourceBooking = Booking & { resource: string | null; status: string };
+
+function holdsResource(
+  booking: ResourceBooking,
+): booking is ResourceBooking & { resource: string } {
+  return Boolean(booking.resource) && booking.status === 'scheduled';
+}
+
+/**
+ * Take before checking a booking and keep until it is saved. Otherwise two
+ * people booking the same room at once would each find it free.
+ */
+async function lockResource(tx: Tx, booking: ResourceBooking): Promise<void> {
+  if (!holdsResource(booking)) return;
+  const name = `calendar-resource:${currentScope().organisationId}:${booking.resource}`;
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${name}, 0))`);
+}
+
+const MAX_CONFLICTS_REPORTED = 50;
+
+/** Other scheduled events holding the same resource on any of the same dates. */
+async function resourceConflicts(
+  tx: Tx,
+  booking: ResourceBooking,
+  ignoreId?: string,
+): Promise<CalendarEventRow[]> {
+  if (!holdsResource(booking)) return [];
+  const times = bookedTimes(booking);
+  const first = times[0];
+  const last = times.at(-1);
+  if (!first || !last) return [];
   const scope = currentScope();
-  const rows = await scope.db
+  const rows = await tx
     .select()
     .from(calendarEvents)
     .where(
       scope.where(
         calendarEvents.organisationId,
-        eq(calendarEvents.resource, input.resource),
+        eq(calendarEvents.resource, booking.resource),
         eq(calendarEvents.status, 'scheduled'),
         isNull(calendarEvents.deletedAt),
+        ignoreId ? ne(calendarEvents.id, ignoreId) : undefined,
+        lt(calendarEvents.startAt, new Date(last.end + BOOKING_MARGIN_MS)),
+        // A repeating event may have started long before.
+        or(
+          isNotNull(calendarEvents.rrule),
+          gt(
+            sql`coalesce(${calendarEvents.endAt}, ${calendarEvents.startAt})`,
+            sql`${new Date(first.start - BOOKING_MARGIN_MS).toISOString()}::timestamptz`,
+          ),
+        ),
       ),
     )
-    .limit(50);
-  return rows.filter(
-    (r) =>
-      r.id !== input.ignoreId && overlaps(input.start, input.end, r.startAt, r.endAt),
-  );
+    .orderBy(asc(calendarEvents.startAt));
+  return rows
+    .filter(
+      (row) =>
+        !isOverBefore(row, first.start) && anyOverlap(times, bookedTimes(row, last.end)),
+    )
+    .slice(0, MAX_CONFLICTS_REPORTED);
 }
 
 /**
@@ -223,34 +281,31 @@ export async function createCalendarEvent(
       throw new AuthorizationError('POLICY_DENIED');
     }
   }
-  // Hard-block check runs BEFORE insert so a rejected booking leaves no row.
-  throwIfBlocked(
-    await resourceConflicts({
-      resource: input.resource ?? null,
-      start: input.startAt,
-      end: input.endAt ?? null,
-    }),
-    input.force,
-    await resourceHardBlock(),
-  );
-  const event = await scope.db.transaction(async (tx) => {
+  const booking = {
+    resource: input.resource ?? null,
+    startAt: input.startAt,
+    endAt: input.endAt ?? null,
+    allDay: input.allDay ?? false,
+    rrule: input.rrule ?? null,
+    exdate: input.exdate ?? null,
+    timezone: input.timezone ?? 'Australia/Sydney',
+    status: 'scheduled',
+  };
+  const hardBlock = await resourceHardBlock();
+  return scope.db.transaction(async (tx) => {
+    await lockResource(tx, booking);
+    const conflicts = await resourceConflicts(tx, booking);
+    throwIfBlocked(conflicts, input.force, hardBlock);
     const inserted = await tx
       .insert(calendarEvents)
       .values(
         scope.insertValues({
+          ...booking,
           title: input.title,
           description: input.description ?? null,
           location: input.location ?? null,
-          resource: input.resource ?? null,
-          startAt: input.startAt,
-          endAt: input.endAt ?? null,
-          allDay: input.allDay ?? false,
-          rrule: input.rrule ?? null,
-          exdate: input.exdate ?? null,
-          timezone: input.timezone ?? 'Australia/Sydney',
           meetingId: input.meetingId ?? null,
           createdByUserId: ctx.userId,
-          status: 'scheduled',
         }),
       )
       .returning();
@@ -265,15 +320,8 @@ export async function createCalendarEvent(
       },
       tx,
     );
-    return created;
+    return { event: created, conflicts };
   });
-  const conflicts = await resourceConflicts({
-    resource: event.resource,
-    start: event.startAt,
-    end: event.endAt,
-    ignoreId: event.id,
-  });
-  return { event, conflicts };
 }
 
 export async function listCalendarEvents(range?: {
@@ -315,6 +363,21 @@ export async function listOccurrences(range: {
   );
 }
 
+function sameBooking(a: ResourceBooking, b: ResourceBooking): boolean {
+  const key = (x: ResourceBooking) =>
+    JSON.stringify([
+      x.resource,
+      x.startAt,
+      x.endAt,
+      x.allDay,
+      x.rrule,
+      x.exdate,
+      x.timezone,
+      x.status,
+    ]);
+  return key(a) === key(b);
+}
+
 export async function updateCalendarEvent(
   id: string,
   raw: UpdateCalendarEventInput,
@@ -322,32 +385,47 @@ export async function updateCalendarEvent(
   const ctx = requireTenantContext();
   requirePermission(subjectFromContext(ctx), 'calendar:update-any');
   const input = updateCalendarEventSchema.parse(raw);
-  const existing = await loadEvent(id);
-  if (!existing) throw new AuthorizationError('POLICY_DENIED');
-  const effectiveStart = input.startAt ?? existing.startAt;
-  const effectiveEnd = input.endAt !== undefined ? input.endAt : existing.endAt;
-  if (effectiveEnd !== null && effectiveEnd <= effectiveStart) {
-    throw new ZodError([
-      {
-        code: 'custom',
-        path: ['endAt'],
-        message: 'Event must end after it starts.',
-      },
-    ]);
-  }
-  // Hard-block check runs BEFORE update so a rejected move leaves no change.
-  throwIfBlocked(
-    await resourceConflicts({
-      resource: input.resource !== undefined ? input.resource : existing.resource,
-      start: effectiveStart,
-      end: effectiveEnd,
-      ignoreId: id,
-    }),
-    input.force,
-    await resourceHardBlock(),
-  );
+  if (!isUuid(id)) throw new AuthorizationError('POLICY_DENIED');
   const scope = currentScope();
-  const event = await scope.db.transaction(async (tx) => {
+  const hardBlock = await resourceHardBlock();
+  return scope.db.transaction(async (tx) => {
+    const [existing] = await tx
+      .select()
+      .from(calendarEvents)
+      .where(
+        scope.where(
+          calendarEvents.organisationId,
+          eq(calendarEvents.id, id),
+          isNull(calendarEvents.deletedAt),
+        ),
+      )
+      .for('update');
+    if (!existing) throw new AuthorizationError('POLICY_DENIED');
+    const booking = {
+      resource: input.resource !== undefined ? input.resource : existing.resource,
+      startAt: input.startAt ?? existing.startAt,
+      endAt: input.endAt !== undefined ? input.endAt : existing.endAt,
+      allDay: input.allDay ?? existing.allDay,
+      rrule: input.rrule !== undefined ? input.rrule : existing.rrule,
+      exdate: input.exdate !== undefined ? input.exdate : existing.exdate,
+      timezone: existing.timezone,
+      status: input.status ?? existing.status,
+    };
+    if (booking.endAt !== null && booking.endAt <= booking.startAt) {
+      throw new ZodError([
+        {
+          code: 'custom',
+          path: ['endAt'],
+          message: 'Event must end after it starts.',
+        },
+      ]);
+    }
+    await lockResource(tx, booking);
+    const conflicts = await resourceConflicts(tx, booking, id);
+    // A clash that was already there does not stop someone fixing the title.
+    if (!sameBooking(booking, existing)) {
+      throwIfBlocked(conflicts, input.force, hardBlock);
+    }
     const updated = await tx
       .update(calendarEvents)
       .set({
@@ -374,15 +452,8 @@ export async function updateCalendarEvent(
       },
       tx,
     );
-    return saved;
+    return { event: saved, conflicts };
   });
-  const conflicts = await resourceConflicts({
-    resource: event.resource,
-    start: event.startAt,
-    end: event.endAt,
-    ignoreId: event.id,
-  });
-  return { event, conflicts };
 }
 
 export async function deleteCalendarEvent(id: string): Promise<void> {
