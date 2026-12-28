@@ -127,7 +127,69 @@ integration('calendar import', () => {
         notes: null,
       },
     ]);
-    expect(result).toEqual({ created: 2, cancelled: 1, unreadable: 1, repeating: 1 });
+    expect(result).toEqual({
+      created: 2,
+      alreadyHere: 0,
+      cancelled: 1,
+      unreadable: 1,
+      repeating: 1,
+    });
+  }, 30_000);
+
+  it('adds only what is new when a calendar is imported again', async () => {
+    const { db } = await import('@/db/client');
+    const { meetings, organisations } = await import('@/db/schema');
+    const { runWithTenantContext } = await import('@/lib/tenancy/context');
+    const { exportMeetingsIcs, importMeetingsFromIcs } =
+      await import('@/domains/meetings');
+    const id = randomUUID();
+    await db.insert(organisations).values({
+      id,
+      legalName: 'Repeated Import Organisation',
+      slug: `calendar-again-${id.slice(0, 8)}`,
+      status: 'active',
+    });
+    const { ensureOrganisationKey } = await import('@/domains/organisation-keys');
+    await ensureOrganisationKey(id);
+    const organiser = {
+      ...context,
+      organisationId: id,
+      permissions: new Set(['meeting:create', 'meeting:agenda-manage']),
+    } as TenantContext;
+    const run = <T>(work: () => Promise<T>) => runWithTenantContext(organiser, work);
+    const add = (file: string) => run(() => importMeetingsFromIcs(file));
+    const count = () => db.$count(meetings, eq(meetings.organisationId, id));
+
+    // The button pressed twice.
+    const twice = await Promise.all([add(OUTLOOK), add(OUTLOOK)]);
+    expect(twice.map((result) => result.created).sort()).toEqual([0, 2]);
+    expect(twice.map((result) => result.alreadyHere).sort()).toEqual([0, 2]);
+    expect(await count()).toBe(2);
+
+    // The same title at another time or place is another meeting.
+    const event = (start: string, location: string) =>
+      `BEGIN:VEVENT\nDTSTART:${start}\nSUMMARY:Winter sitting\nLOCATION:${location}\nEND:VEVENT\n`;
+    const more = `BEGIN:VCALENDAR\n${event('20270705T000000Z', 'Hall')}${event('20270706T000000Z', 'Hall')}${event('20270706T000000Z', 'Hall')}END:VCALENDAR`;
+    expect(await add(more)).toMatchObject({ created: 2, alreadyHere: 1 });
+
+    // Our own export, after a meeting was renamed and one was cancelled.
+    const file = await run(() => exportMeetingsIcs(new Date()));
+    const [first, second] = await db
+      .select({ id: meetings.id })
+      .from(meetings)
+      .where(eq(meetings.organisationId, id));
+    if (!first || !second) throw new Error('Expected meetings.');
+    await db.update(meetings).set({ title: 'Renamed' }).where(eq(meetings.id, first.id));
+    await db
+      .update(meetings)
+      .set({ status: 'cancelled' })
+      .where(eq(meetings.id, second.id));
+    expect(await add(file)).toMatchObject({ created: 0, alreadyHere: 4 });
+
+    // Another organisation's copy does not stop this one adding its own.
+    const other = { ...organiser, organisationId } as TenantContext;
+    const theirs = await runWithTenantContext(other, () => importMeetingsFromIcs(more));
+    expect(theirs.created).toBe(2);
   }, 30_000);
 
   it('saves nothing when one meeting cannot be saved', async () => {

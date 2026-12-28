@@ -1,4 +1,17 @@
-import { and, asc, desc, eq, inArray, isNull, ne, type SQL } from 'drizzle-orm';
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  gte,
+  inArray,
+  isNull,
+  lte,
+  ne,
+  or,
+  sql,
+  type SQL,
+} from 'drizzle-orm';
 import { z } from 'zod';
 import {
   applications,
@@ -775,10 +788,13 @@ export async function clearConflict(conflictId: string): Promise<ConflictRow> {
  * Calendar import / export (RFC 5545 .ics)
  * ------------------------------------------------------------------------- */
 
+/** Marks a calendar event as one of our own meetings, by id. */
+const EXPORTED_UID_SUFFIX = '@blakpath';
+
 /** Map a meeting row to a calendar event. */
 function meetingToIcsEvent(meeting: MeetingRow): IcsEvent {
   return {
-    uid: `${meeting.id}@blakpath`,
+    uid: `${meeting.id}${EXPORTED_UID_SUFFIX}`,
     start: meeting.scheduledStart,
     ...(meeting.scheduledEnd ? { end: meeting.scheduledEnd } : {}),
     summary: meeting.title,
@@ -801,6 +817,8 @@ export async function exportMeetingsIcs(now: Date): Promise<string> {
 
 export interface MeetingImportResult {
   created: number;
+  /** Left out because the meeting is already here, or is in the file twice. */
+  alreadyHere: number;
   /** Left out because the file marks them cancelled. */
   cancelled: number;
   /** Left out because the start time or its time zone could not be read. */
@@ -812,8 +830,12 @@ export interface MeetingImportResult {
 /**
  * Create meetings from an uploaded `.ics`. Each VEVENT that is going ahead and has
  * a readable start becomes a scheduled meeting. Everything left out is counted, so
- * the person importing can check it. All or nothing: a failure saves none, so the
- * file can be imported again without duplicates. Requires `meeting:create`.
+ * the person importing can check it. All or nothing: a failure saves none.
+ *
+ * Importing a file again adds only what is new. A meeting is already here if it
+ * was exported from here, or has the same title, start and location. One that was
+ * cancelled here counts too, so an import does not bring it back.
+ * Requires `meeting:create`.
  */
 export async function importMeetingsFromIcs(
   icsText: string,
@@ -827,13 +849,18 @@ export async function importMeetingsFromIcs(
   const going = events.filter((event) => event.status !== 'CANCELLED');
 
   const scope = currentScope();
-  await scope.db.transaction(async (tx) => {
-    for (const event of going) {
+  const added = await scope.db.transaction(async (tx) => {
+    // One import at a time, so pressing the button twice does not add both.
+    const lockName = `meeting-import:${scope.organisationId}`;
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${lockName}, 0))`);
+    const fresh = await leaveOutKnownMeetings(tx, going);
+
+    for (const event of fresh) {
       const inserted = await tx
         .insert(meetings)
         .values(
           scope.insertValues({
-            title: event.summary || 'Imported meeting',
+            title: importedTitle(event),
             scheduledStart: event.start,
             scheduledEnd: event.end ?? null,
             location: event.location ?? null,
@@ -856,14 +883,77 @@ export async function importMeetingsFromIcs(
         tx,
       );
     }
+    return fresh;
   });
 
   return {
-    created: going.length,
+    created: added.length,
+    alreadyHere: going.length - added.length,
     cancelled: events.length - going.length,
     unreadable,
-    repeating: going.filter((event) => event.rrule).length,
+    repeating: added.filter((event) => event.rrule).length,
   };
+}
+
+type ParsedEvent = ReturnType<typeof parseIcs>['events'][number];
+
+function importedTitle(event: ParsedEvent): string {
+  return event.summary || 'Imported meeting';
+}
+
+/** The events that are not meetings here yet. Call with the import lock held. */
+async function leaveOutKnownMeetings(
+  tx: Parameters<Parameters<ReturnType<typeof currentScope>['db']['transaction']>[0]>[0],
+  events: readonly ParsedEvent[],
+): Promise<ParsedEvent[]> {
+  if (events.length === 0) return [];
+  const exportedId = (event: ParsedEvent): string | null => {
+    if (!event.uid?.endsWith(EXPORTED_UID_SUFFIX)) return null;
+    const id = event.uid.slice(0, -EXPORTED_UID_SUFFIX.length);
+    return isUuid(id) ? id.toLowerCase() : null;
+  };
+  const sameMeeting = (title: string, start: Date, location: string | null | undefined) =>
+    JSON.stringify([title, start.getTime(), location ?? null]);
+
+  const ids = events.map(exportedId).filter((id) => id !== null);
+  const starts = events.map((event) => event.start.getTime());
+  const earliest = starts.reduce((a, b) => Math.min(a, b));
+  const latest = starts.reduce((a, b) => Math.max(a, b));
+  const scope = currentScope();
+  const known = await tx
+    .select({
+      id: meetings.id,
+      title: meetings.title,
+      start: meetings.scheduledStart,
+      location: meetings.location,
+    })
+    .from(meetings)
+    .where(
+      scope.where(
+        meetings.organisationId,
+        isNull(meetings.deletedAt),
+        or(
+          and(
+            gte(meetings.scheduledStart, new Date(earliest)),
+            lte(meetings.scheduledStart, new Date(latest)),
+          ),
+          ids.length > 0 ? inArray(meetings.id, ids) : undefined,
+        ),
+      ),
+    );
+
+  const knownIds = new Set(known.map((row) => row.id));
+  const seen = new Set(
+    known.map((row) => sameMeeting(row.title, row.start, row.location)),
+  );
+  return events.filter((event) => {
+    const id = exportedId(event);
+    if (id && knownIds.has(id)) return false;
+    const key = sameMeeting(importedTitle(event), event.start, event.location);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 /** List a meeting's agenda in sitting order, with case references. */

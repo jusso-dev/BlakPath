@@ -535,7 +535,13 @@ describe('MeetingCalendar UI', () => {
 
   it('says what an import left out', async () => {
     vi.mocked(fetch).mockResolvedValue(
-      Response.json({ created: 3, cancelled: 1, unreadable: 2, repeating: 1 }),
+      Response.json({
+        created: 3,
+        alreadyHere: 4,
+        cancelled: 1,
+        unreadable: 2,
+        repeating: 1,
+      }),
     );
     const { container } = render(<MeetingCalendar events={[]} />);
     const input = container.querySelector('input[type="file"]');
@@ -544,7 +550,7 @@ describe('MeetingCalendar UI', () => {
     fireEvent.change(input, { target: { files: [file] } });
     expect(
       await screen.findByText(
-        'Imported 3 meetings. 1 meeting repeats: only the first date was added. Left out 1 cancelled. Left out 2 because the time could not be read. Add them by hand.',
+        'Imported 3 meetings. 1 meeting repeats: only the first date was added. Left out 4 already in BlakPath. Left out 1 cancelled. Left out 2 because the time could not be read. Add them by hand.',
       ),
     ).toBeTruthy();
   });
