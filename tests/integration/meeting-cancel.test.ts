@@ -135,6 +135,31 @@ integration('cancelling a meeting', () => {
     expect(await statusOf(only)).toBe('in_committee');
   }, 30_000);
 
+  it('leaves no case stranded when it is added as the meeting is cancelled', async () => {
+    for (let round = 0; round < 8; round += 1) {
+      const id = await meeting();
+      const [single, bulk] = [await readyCase(), await readyCase()];
+      const results = await Promise.allSettled([
+        add(id, single),
+        run(() => runtime.meetings.bulkAddAgendaItems(id, { applicationIds: [bulk] })),
+        cancel(id),
+      ]);
+      expect(results[2].status).toBe('fulfilled');
+      expect(await statusOf(single)).toBe('ready_for_committee');
+      expect(await statusOf(bulk)).toBe('ready_for_committee');
+    }
+  }, 60_000);
+
+  it('keeps a case that goes on another agenda as its meeting is cancelled', async () => {
+    for (let round = 0; round < 8; round += 1) {
+      const [first, second] = [await meeting(), await meeting(14)];
+      const applicationId = await readyCase();
+      await add(first, applicationId);
+      await Promise.all([cancel(first), add(second, applicationId)]);
+      expect(await statusOf(applicationId)).toBe('in_committee');
+    }
+  }, 60_000);
+
   it('returns a case taken off its only agenda', async () => {
     const id = await meeting();
     const applicationId = await readyCase();

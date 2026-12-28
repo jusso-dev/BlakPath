@@ -9,7 +9,6 @@ import {
   isNull,
   lte,
   ne,
-  notExists,
   or,
   sql,
   type SQL,
@@ -38,8 +37,10 @@ import {
   subjectFromContext,
 } from '@/lib/permissions/check';
 import { AuthorizationError } from '@/lib/permissions/errors';
-import { transitionApplication } from '@/domains/applications';
-import { ApplicationWorkflowError } from '@/domains/applications/workflow';
+import {
+  applyApplicationTransition,
+  recordApplicationTransitionAudit,
+} from '@/domains/applications';
 import { ConcurrencyConflictError } from '@/lib/concurrency/error';
 import { ClientSafeError } from '@/lib/http/error-response';
 import { logger } from '@/lib/observability/logger';
@@ -309,6 +310,74 @@ export async function cancelMeeting(meetingId: string): Promise<MeetingRow> {
 /** A sitting that began longer ago than this will not hear a case now. */
 const SITTING_OVER_AFTER_MS = 24 * 3_600_000;
 
+type Tx = Parameters<
+  Parameters<ReturnType<typeof currentScope>['db']['transaction']>[0]
+>[0];
+
+/**
+ * Whether a meeting can still take cases. Holds it until the transaction ends, so
+ * it cannot be cancelled between this check and the change that relies on it.
+ */
+async function holdOpenMeeting(tx: Tx, meetingId: string): Promise<boolean> {
+  const scope = currentScope();
+  const [meeting] = await tx
+    .select({ status: meetings.status })
+    .from(meetings)
+    .where(
+      scope.where(
+        meetings.organisationId,
+        eq(meetings.id, meetingId),
+        isNull(meetings.deletedAt),
+      ),
+    )
+    .for('share');
+  return meeting !== undefined && meeting.status !== 'cancelled';
+}
+
+/** Holds a case and says where it is up to. */
+async function holdCase(tx: Tx, applicationId: string): Promise<string | undefined> {
+  const scope = currentScope();
+  const [row] = await tx
+    .select({ status: applications.status })
+    .from(applications)
+    .where(
+      scope.where(
+        applications.organisationId,
+        eq(applications.id, applicationId),
+        isNull(applications.deletedAt),
+      ),
+    )
+    .for('update');
+  return row?.status;
+}
+
+/**
+ * Move a case that has just gone on an agenda into the committee stage. Only from
+ * `ready_for_committee`, and only while the meeting is still going ahead. In any
+ * other state the agenda item stays and the case is left as it is.
+ */
+async function scheduleForSitting(
+  meetingId: string,
+  applicationId: string,
+): Promise<void> {
+  await currentScope().db.transaction(async (tx) => {
+    if (!(await holdOpenMeeting(tx, meetingId))) return;
+    if ((await holdCase(tx, applicationId)) !== 'ready_for_committee') {
+      logger.debug(
+        { applicationId, meetingId },
+        'agenda add: application not in a schedulable state — leaving status unchanged',
+      );
+      return;
+    }
+    const applied = await applyApplicationTransition(
+      tx,
+      applicationId,
+      'schedule_committee',
+    );
+    await recordApplicationTransitionAudit('schedule_committee', applied, tx);
+  });
+}
+
 /**
  * Cases reach the committee stage by going on an agenda. When one has no sitting
  * left to be heard at, it goes back to being ready for the committee, so it is
@@ -320,62 +389,57 @@ const SITTING_OVER_AFTER_MS = 24 * 3_600_000;
 async function returnCasesWithoutASitting(
   applicationIds: readonly string[],
 ): Promise<void> {
-  if (applicationIds.length === 0) return;
-  const scope = currentScope();
-  const stillSitting = new Date(Date.now() - SITTING_OVER_AFTER_MS);
-  const stranded = await scope.db
-    .select({ id: applications.id })
-    .from(applications)
-    .where(
-      scope.where(
-        applications.organisationId,
-        inArray(applications.id, [...applicationIds]),
-        eq(applications.status, 'in_committee'),
-        isNull(applications.deletedAt),
-        notExists(
-          scope.db
-            .select({ one: meetingAgendaItems.id })
-            .from(meetingAgendaItems)
-            .innerJoin(meetings, eq(meetings.id, meetingAgendaItems.meetingId))
-            .where(
-              and(
-                eq(meetingAgendaItems.organisationId, applications.organisationId),
-                eq(meetingAgendaItems.applicationId, applications.id),
-                ne(meetings.status, 'cancelled'),
-                isNull(meetings.deletedAt),
-                gt(meetings.scheduledStart, stillSitting),
-              ),
-            ),
-        ),
-        notExists(
-          scope.db
-            .select({ one: decisions.id })
-            .from(decisions)
-            .where(
-              and(
-                eq(decisions.organisationId, applications.organisationId),
-                eq(decisions.applicationId, applications.id),
-                eq(decisions.status, 'proposed'),
-                isNull(decisions.deletedAt),
-              ),
-            ),
-        ),
-      ),
-    );
-  for (const { id } of stranded) {
+  for (const applicationId of applicationIds) {
     try {
-      await transitionApplication(id, 'unschedule_committee');
+      await returnCaseWithoutASitting(applicationId);
     } catch (error) {
-      // Someone else has just moved it on.
-      if (
-        error instanceof ApplicationWorkflowError ||
-        error instanceof ConcurrencyConflictError
-      ) {
-        continue;
-      }
-      logger.error({ applicationId: id, err: error }, 'case not returned from committee');
+      logger.error({ applicationId, err: error }, 'case not returned from committee');
     }
   }
+}
+
+async function returnCaseWithoutASitting(applicationId: string): Promise<void> {
+  const scope = currentScope();
+  const stillSitting = new Date(Date.now() - SITTING_OVER_AFTER_MS);
+  await scope.db.transaction(async (tx) => {
+    // Held first. A case going on another agenda now either has its item seen
+    // below, or waits here and is scheduled again afterwards.
+    if ((await holdCase(tx, applicationId)) !== 'in_committee') return;
+    const [sitting] = await tx
+      .select({ id: meetingAgendaItems.id })
+      .from(meetingAgendaItems)
+      .innerJoin(meetings, eq(meetings.id, meetingAgendaItems.meetingId))
+      .where(
+        scope.where(
+          meetingAgendaItems.organisationId,
+          eq(meetingAgendaItems.applicationId, applicationId),
+          ne(meetings.status, 'cancelled'),
+          isNull(meetings.deletedAt),
+          gt(meetings.scheduledStart, stillSitting),
+        ),
+      )
+      .limit(1);
+    if (sitting) return;
+    const [vote] = await tx
+      .select({ id: decisions.id })
+      .from(decisions)
+      .where(
+        scope.where(
+          decisions.organisationId,
+          eq(decisions.applicationId, applicationId),
+          eq(decisions.status, 'proposed'),
+          isNull(decisions.deletedAt),
+        ),
+      )
+      .limit(1);
+    if (vote) return;
+    const applied = await applyApplicationTransition(
+      tx,
+      applicationId,
+      'unschedule_committee',
+    );
+    await recordApplicationTransitionAudit('unschedule_committee', applied, tx);
+  });
 }
 
 /** One meeting the actor may read. Missing and out-of-tenant look the same. */
@@ -464,6 +528,9 @@ export async function addAgendaItem(
   }
 
   const row = await scope.db.transaction(async (tx) => {
+    if (!(await holdOpenMeeting(tx, meetingId))) {
+      throw new AuthorizationError('POLICY_DENIED');
+    }
     const inserted = await tx
       .insert(meetingAgendaItems)
       .values(
@@ -493,22 +560,12 @@ export async function addAgendaItem(
     return insertedRow;
   });
 
-  // Best-effort: placing a matter on the agenda advances it into the committee
-  // stage. Only legal from `ready_for_committee`. A lost race means another
-  // request already moved it. Either way the agenda item stays.
+  // Placing a matter on the agenda advances it into the committee stage. A lost
+  // race means another request already moved it. The agenda item stays.
   try {
-    await transitionApplication(input.applicationId, 'schedule_committee');
+    await scheduleForSitting(meetingId, input.applicationId);
   } catch (error) {
-    if (
-      !(error instanceof ApplicationWorkflowError) &&
-      !(error instanceof ConcurrencyConflictError)
-    ) {
-      throw error;
-    }
-    logger.debug(
-      { applicationId: input.applicationId, meetingId },
-      'agenda add: application not in a schedulable state — leaving status unchanged',
-    );
+    if (!(error instanceof ConcurrencyConflictError)) throw error;
   }
 
   return row;
@@ -591,6 +648,9 @@ export async function bulkAddAgendaItems(
   const succeeded: string[] = [];
   if (toAdd.length > 0) {
     const insertedRows = await scope.db.transaction(async (tx) => {
+      if (!(await holdOpenMeeting(tx, meetingId))) {
+        throw new AuthorizationError('POLICY_DENIED');
+      }
       const lastRows = await tx
         .select({ position: meetingAgendaItems.position })
         .from(meetingAgendaItems)
@@ -666,23 +726,15 @@ export async function bulkAddAgendaItems(
 
   for (const applicationId of toSchedule) {
     try {
-      await transitionApplication(applicationId, 'schedule_committee');
+      await scheduleForSitting(meetingId, applicationId);
     } catch (error) {
-      if (
-        error instanceof ApplicationWorkflowError ||
-        error instanceof ConcurrencyConflictError
-      ) {
-        logger.debug(
-          { applicationId, meetingId },
-          'bulk agenda add: application not in a schedulable state — leaving status unchanged',
-        );
-      } else {
-        schedulingPending.push(applicationId);
-        logger.warn(
-          { applicationId, meetingId, err: error },
-          'bulk agenda add: scheduling transition failed after agenda item committed',
-        );
-      }
+      // Another request has just moved it on.
+      if (error instanceof ConcurrencyConflictError) continue;
+      schedulingPending.push(applicationId);
+      logger.warn(
+        { applicationId, meetingId, err: error },
+        'bulk agenda add: scheduling transition failed after agenda item committed',
+      );
     }
   }
 

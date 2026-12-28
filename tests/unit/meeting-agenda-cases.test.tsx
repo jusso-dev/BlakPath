@@ -135,7 +135,7 @@ describe('cancelling a meeting', () => {
     expect(await screen.findByText('Meeting cancelled.')).toBeTruthy();
     expect(vi.mocked(fetch).mock.calls[0]).toMatchObject([
       '/api/meetings/meet-1',
-      { method: 'DELETE' },
+      { method: 'DELETE', headers: { 'Content-Type': 'application/json' } },
     ]);
     rerender(page(['ready-1'], 'cancelled'));
     expect(screen.getByText('This meeting is cancelled')).toBeTruthy();
