@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import type * as QueuesModule from '@/lib/queues';
 import type * as S3Module from '@/lib/storage/s3';
@@ -284,13 +285,23 @@ integration('export lifecycle', () => {
   });
 
   it('marks the destruction register download as UTF-8 for Excel', async () => {
+    const { db, sqlClient } = await import('@/db/client');
+    const { organisations } = await import('@/db/schema');
     const { runWithTenantContext } = await import('@/lib/tenancy/context');
     const { exportDestructionRegister } = await import('@/domains/retention');
     const { DESTRUCTION_REGISTER_COLUMNS } = await import('@/domains/retention/register');
-    const id = '00000000-0000-4000-8000-0000000000e1';
+    closeDatabase = () => sqlClient.end({ timeout: 5 });
+    // Left behind: its audit entry is append-only.
+    const id = randomUUID();
+    await db.insert(organisations).values({
+      id,
+      legalName: 'Destruction Register Organisation',
+      slug: `destruction-register-${id.slice(0, 8)}`,
+      status: 'active',
+    });
     const csv = await runWithTenantContext(
       {
-        organisationId: organisationId ?? '',
+        organisationId: id,
         userId: id,
         membershipId: id,
         permissions: new Set(['retention:manage']),
