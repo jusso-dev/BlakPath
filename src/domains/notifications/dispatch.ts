@@ -16,8 +16,10 @@ import { logger } from '@/lib/observability/logger';
 import { createNotification } from './service';
 import {
   isOverdueEvidenceRequest,
+  planMeetingNotifications,
   planWorkflowNotifications,
   type CaseAudience,
+  type MeetingChange,
   type PlannedNotification,
   type StaffMember,
   type WorkflowEvent,
@@ -252,6 +254,28 @@ export async function notifyWorkflowEvent(input: NotifyWorkflowInput): Promise<n
     logger.error(
       { err, organisationId, kind: event.kind },
       'workflow notification failed',
+    );
+    return 0;
+  }
+}
+
+/**
+ * Tell the committee about a cancelled or changed meeting. Returns how many were
+ * told. Never throws: the change has already been made.
+ */
+export async function notifyMeetingChange(input: {
+  readonly organisationId: string;
+  readonly correlationId: string;
+  readonly change: MeetingChange;
+}): Promise<number> {
+  const { organisationId, correlationId, change } = input;
+  try {
+    const planned = planMeetingNotifications(change, await loadStaff(organisationId));
+    return await deliver(organisationId, correlationId, planned);
+  } catch (err) {
+    logger.error(
+      { err, organisationId, kind: change.kind },
+      'meeting notification failed',
     );
     return 0;
   }

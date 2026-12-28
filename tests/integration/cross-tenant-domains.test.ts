@@ -1524,6 +1524,11 @@ const CASES: readonly TenantCase[] = [
     run: (t) => domain('meetings/service').attestQuorum(t.meeting, { present: true }),
   },
   {
+    fn: 'meetings/service.updateMeeting',
+    run: (t) =>
+      domain('meetings/service').updateMeeting(t.spareMeeting, { title: 'Fixture' }),
+  },
+  {
     fn: 'meetings/service.cancelMeeting',
     run: (t) => domain('meetings/service').cancelMeeting(t.spareMeeting),
   },
@@ -2538,7 +2543,7 @@ const TENANT_WIDE_WRITES: ReadonlyArray<{
 ];
 
 /** Raise these with new cases. A lower number means coverage was lost. */
-const EXPECTED_COVERAGE = { withForeignIds: 148, reads: 43, writes: 9, total: 198 };
+const EXPECTED_COVERAGE = { withForeignIds: 149, reads: 43, writes: 9, total: 199 };
 
 /* ---------------------------------------------------------------------------
  * Harness
