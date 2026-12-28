@@ -132,7 +132,8 @@ describe('changing a task on the board', () => {
     press('Yes, delete it');
     await waitFor(() => expect(screen.queryByText('Ring the family')).toBeNull());
     expect(sent(0).slice(0, 2)).toEqual(['DELETE', '/api/tasks/task-1']);
-    expect(document.activeElement?.textContent).toBe('To do');
+    // The keyboard moves just after the card goes.
+    await waitFor(() => expect(document.activeElement?.textContent).toBe('To do'));
   });
 
   it('keeps one card open while another is opened and closed', () => {
