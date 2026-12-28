@@ -498,6 +498,7 @@ export function CalendarEventDetail({
     try {
       const response = await fetch(`/api/calendar/events/${eventId}`, {
         method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
       });
       if (!response.ok) {
         setActionError(
@@ -595,6 +596,7 @@ export function CalendarEventDetail({
     try {
       const response = await fetch(`/api/calendar/attendees/${attendeeId}`, {
         method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
       });
       if (!response.ok) {
         setActionError('Could not remove attendee.');
@@ -617,6 +619,7 @@ export function CalendarEventDetail({
     try {
       const response = await fetch(`/api/calendar/events/${eventId}/invite`, {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
       });
       if (!response.ok) {
         setActionError('Could not send invitations.');
@@ -678,7 +681,7 @@ export function CalendarEventDetail({
     try {
       const response = await fetch(
         `/api/calendar/events/${eventId}/reminders/${reminderId}`,
-        { method: 'DELETE' },
+        { method: 'DELETE', headers: { 'Content-Type': 'application/json' } },
       );
       if (!response.ok) {
         setActionError('Could not remove reminder.');
