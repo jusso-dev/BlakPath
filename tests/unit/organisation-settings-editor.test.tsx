@@ -135,7 +135,7 @@ describe('organisation settings someone else has changed', () => {
     reply({ code: 'CONCURRENCY_CONFLICT' }, 409);
     reply({ error: 'Unavailable' }, 503);
     save('Consent wording');
-    await screen.findByRole('alert');
+    await screen.findByText(/newer copy could not be loaded/);
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
     expect(wording().value).toBe('My wording');
     expect(screen.queryByRole('button', { name: REPLACE })).toBeNull();
@@ -151,7 +151,7 @@ describe('organisation settings someone else has changed', () => {
     render(page());
     refuse({ consentWording: theirs }, 'org-2');
     save('Consent wording');
-    await screen.findByRole('alert');
+    await screen.findByText(/newer copy could not be loaded/);
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
     expect(screen.queryByText('Their wording')).toBeNull();
     expect(screen.queryByRole('button', { name: REPLACE })).toBeNull();
