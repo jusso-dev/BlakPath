@@ -87,6 +87,23 @@ export const updateCalendarEventSchema = z
     exdate: exdateSchema.nullable().optional(),
     /** Acknowledge resource conflicts and save anyway (warn-only tenants). */
     force: z.boolean().optional(),
+    /**
+     * What the person saw before editing. If any of these no longer holds, someone
+     * else changed it and the update is refused.
+     */
+    expected: z
+      .object({
+        title: z.string().optional(),
+        description: z.string().nullable().optional(),
+        location: z.string().nullable().optional(),
+        resource: z.string().nullable().optional(),
+        startAt: z.coerce.date().optional(),
+        endAt: z.coerce.date().nullable().optional(),
+        allDay: z.boolean().optional(),
+        rrule: z.string().nullable().optional(),
+        status: z.string().optional(),
+      })
+      .optional(),
   })
   .refine(
     (v) =>

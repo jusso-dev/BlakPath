@@ -154,4 +154,42 @@ integration('room bookings', () => {
       .where(eq(runtime.schema.calendarEvents.organisationId, organisationId));
     expect(stored).toHaveLength(3);
   });
+
+  it('does not let an old page undo what a colleague changed', async () => {
+    const { event } = await book('Sitting', '2027-02-01T00:00:00.000Z', {
+      endAt: new Date('2027-02-01T01:00:00.000Z'),
+    });
+    const { calendar } = runtime;
+    const update = (input: Parameters<typeof calendar.updateCalendarEvent>[1]) =>
+      run(() => calendar.updateCalendarEvent(event.id, input));
+    const time = { startAt: event.startAt, endAt: event.endAt };
+    const conflict = { code: 'CONCURRENCY_CONFLICT', status: 409 };
+
+    // As the page sends them: times and nulls as JSON.
+    const seen = JSON.parse(JSON.stringify(time)) as typeof time;
+    await update({ status: 'cancelled', expected: { status: 'scheduled' } });
+    await expect(
+      update({ status: 'completed', expected: { status: 'scheduled' } }),
+    ).rejects.toMatchObject(conflict);
+    // Someone changing something else is not a clash, and does not bring it back.
+    const renamed = await update({ title: 'New name', expected: { title: 'Sitting' } });
+    expect(renamed.event).toMatchObject({ title: 'New name', status: 'cancelled' });
+
+    // Dragging it, from a page loaded before a colleague made it repeat.
+    const once = { ...seen, allDay: false, rrule: null };
+    await update({ rrule: 'FREQ=WEEKLY;COUNT=4', expected: once });
+    await expect(
+      update({ startAt: new Date('2027-01-31T00:00:00.000Z'), expected: once }),
+    ).rejects.toMatchObject(conflict);
+
+    const later = new Date('2027-02-01T03:00:00.000Z');
+    const moves = await Promise.allSettled([
+      update({ endAt: later, expected: seen }),
+      update({ endAt: new Date('2027-02-01T04:00:00.000Z'), expected: seen }),
+    ]);
+    expect(moves.filter((move) => move.status === 'fulfilled')).toHaveLength(1);
+    expect(moves.find((move) => move.status === 'rejected')).toMatchObject({
+      reason: conflict,
+    });
+  });
 });

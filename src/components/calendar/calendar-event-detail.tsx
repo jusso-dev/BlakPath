@@ -15,6 +15,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { SavedElsewhere } from '@/components/concurrency/saved-elsewhere';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -154,6 +155,62 @@ function rsvpBadge(status: string): {
   return { tone: 'neutral', icon: Circle, label: 'Needs action' };
 }
 
+type EditableField =
+  | 'title'
+  | 'description'
+  | 'location'
+  | 'resource'
+  | 'startAt'
+  | 'endAt'
+  | 'allDay'
+  | 'rrule'
+  | 'status';
+type EventChanges = Partial<Pick<CalendarDetailEvent, EditableField>>;
+
+/** These say together when the event is, so a change to one is checked against all. */
+const TIME_FIELDS = ['startAt', 'endAt', 'allDay', 'rrule'] as const;
+
+/** What the changed fields held in the copy the person was looking at. */
+function expectedValues(changes: EventChanges, seen: CalendarDetailEvent): EventChanges {
+  const fields = new Set(Object.keys(changes) as EditableField[]);
+  if (TIME_FIELDS.some((field) => fields.has(field))) {
+    for (const field of TIME_FIELDS) fields.add(field);
+  }
+  return Object.fromEntries([...fields].map((field) => [field, seen[field]]));
+}
+
+function describeTime(event: CalendarDetailEvent): string {
+  const show = (iso: string) =>
+    event.allDay
+      ? new Date(iso).toLocaleDateString('en-AU')
+      : new Date(iso).toLocaleString('en-AU');
+  return [
+    show(event.startAt) + (event.endAt ? ` – ${show(event.endAt)}` : ''),
+    event.allDay ? 'all day' : null,
+    describeRecurrence(event.rrule),
+  ]
+    .filter(Boolean)
+    .join(', ');
+}
+
+/** The saved values of what this person is changing, one line each. */
+function savedValues(changes: EventChanges, saved: CalendarDetailEvent): string[] {
+  const lines: string[] = [];
+  if (changes.title !== undefined) lines.push(`Title: ${saved.title}`);
+  if (TIME_FIELDS.some((field) => changes[field] !== undefined)) {
+    lines.push(`When: ${describeTime(saved)}`);
+  }
+  if (changes.location !== undefined) lines.push(`Location: ${saved.location ?? 'none'}`);
+  if (changes.resource !== undefined) lines.push(`Resource: ${saved.resource ?? 'none'}`);
+  if (changes.status !== undefined) {
+    lines.push(`Status: ${eventStatusBadge(saved.status).label}`);
+  }
+  if (changes.description !== undefined) {
+    lines.push(`Description: ${saved.description ?? 'none'}`);
+  }
+  return lines;
+}
+
 function buildRrule(freq: 'none' | 'DAILY' | 'WEEKLY', count: string): string | null {
   if (freq === 'none') return null;
   const parsed = Math.min(365, Math.max(1, Math.trunc(Number(count) || 4)));
@@ -179,6 +236,14 @@ export function CalendarEventDetail({
   const [actionError, setActionError] = useState<string | null>(null);
 
   // Edit form state
+  /** The event as it was when this person began editing. */
+  const [editBase, setEditBase] = useState<CalendarDetailEvent | null>(null);
+  /** Set when a save was refused because someone else changed the event. */
+  const [refused, setRefused] = useState(false);
+  /** Fields in saves that were refused. */
+  const [attempted, setAttempted] = useState<readonly EditableField[]>([]);
+  /** The event as it is saved now, once read after a refusal. */
+  const [newer, setNewer] = useState<CalendarDetailEvent | null>(null);
   const [editing, setEditing] = useState(false);
   const [editTitle, setEditTitle] = useState('');
   const [editStart, setEditStart] = useState('');
@@ -209,10 +274,18 @@ export function CalendarEventDetail({
   // Delete confirmation
   const [confirmDelete, setConfirmDelete] = useState(false);
   const lastSavedRevision = useRef<string | undefined>(undefined);
+  const editingNow = useRef(false);
+  useEffect(() => {
+    editingNow.current = editing;
+  }, [editing]);
 
   function hydrateEditForm(event: CalendarDetailEvent) {
     const startInput = toLocalDateTimeInput(event.startAt);
     const endInput = toLocalDateTimeInput(event.endAt);
+    setEditBase(event);
+    setRefused(false);
+    setAttempted([]);
+    setNewer(null);
     setEditTitle(event.title);
     setEditStart(startInput);
     setEditEnd(endInput);
@@ -256,8 +329,8 @@ export function CalendarEventDetail({
         const payload = (await response.json()) as EventDetailsPayload;
         if (!active) return;
         setDetails(payload);
-        hydrateEditForm(payload.event);
-        setEditing(false);
+        // Someone part way through an edit keeps it. Saving checks for clashes.
+        if (!editingNow.current) hydrateEditForm(payload.event);
         setLoadError(null);
       } catch {
         if (!active) return;
@@ -272,18 +345,57 @@ export function CalendarEventDetail({
     };
   }, [eventId, eventRevision]);
 
-  async function refreshDetails(): Promise<boolean> {
+  /** Reads the event again. Null if it could not be read. */
+  async function refreshDetails(): Promise<CalendarDetailEvent | null> {
     const response = await fetch(`/api/calendar/events/${eventId}`);
-    if (!response.ok) return false;
+    if (!response.ok) return null;
     const payload = (await response.json()) as EventDetailsPayload;
     setDetails(payload);
-    return true;
+    return payload.event;
+  }
+
+  /** What the form holds. A field left alone keeps its exact saved value. */
+  function formValues(base: CalendarDetailEvent): Required<EventChanges> {
+    const text = (typed: string, saved: string | null) =>
+      typed.trim() === (saved ?? '').trim() ? saved : typed.trim() || null;
+    // The times shown have no seconds, so only send one that was edited.
+    const time = (typed: string, shown: string, saved: string | null) => {
+      if (typed === shown) return saved;
+      const date = new Date(typed);
+      return Number.isNaN(date.getTime()) ? null : date.toISOString();
+    };
+    return {
+      title: editTitle.trim(),
+      description: text(editDescription, base.description),
+      location: text(editLocation, base.location),
+      resource: text(editResource, base.resource),
+      // Empty while someone is part way through typing a start time.
+      startAt: time(editStart, initialEditStart, base.startAt) ?? '',
+      endAt: time(editEnd, initialEditEnd, base.endAt),
+      allDay: editAllDay,
+      // Keeps an existing rule, such as one with an end date, unless edited.
+      rrule: editRecurrenceDirty ? buildRrule(editFreq, editCount) : base.rrule,
+      status: editStatus,
+    };
+  }
+
+  /**
+   * Only what this person changed, so the rest keeps whatever is saved now. A
+   * field they tried to save still counts if they put its first value back.
+   */
+  function editedFields(base: CalendarDetailEvent): EventChanges {
+    const values = formValues(base);
+    const fields = (Object.keys(values) as EditableField[]).filter(
+      (field) =>
+        (values[field] !== base[field] || attempted.includes(field)) &&
+        values[field] !== newer?.[field],
+    );
+    return Object.fromEntries(fields.map((field) => [field, values[field]]));
   }
 
   async function reloadAfterMutation(successText: string) {
     try {
-      const ok = await refreshDetails();
-      if (!ok) {
+      if (!(await refreshDetails())) {
         setStatusMessage(
           `${successText} Could not refresh details; reopen to view the latest list.`,
         );
@@ -303,42 +415,54 @@ export function CalendarEventDetail({
       setActionError('Provide a title and start time.');
       return;
     }
+    if (!editBase) return;
+    const changes = editedFields(editBase);
+    if (Object.keys(changes).length === 0) {
+      setActionError(null);
+      setEditing(false);
+      setStatusMessage(
+        newer ? 'The event already has your changes.' : 'Nothing was changed.',
+      );
+      return;
+    }
     setBusy('edit');
     setActionError(null);
     setStatusMessage(null);
     try {
-      const patchBody: Record<string, unknown> = {
-        title: editTitle.trim(),
-        allDay: editAllDay,
-        location: editLocation.trim() ? editLocation.trim() : null,
-        resource: editResource.trim() ? editResource.trim() : null,
-        description: editDescription.trim() ? editDescription.trim() : null,
-        status: editStatus,
-      };
-      // Preserve server timestamp precision (seconds/milliseconds) unless edited.
-      if (editStart !== initialEditStart) {
-        patchBody.startAt = new Date(editStart).toISOString();
-      }
-      if (editEnd !== initialEditEnd) {
-        patchBody.endAt = editEnd ? new Date(editEnd).toISOString() : null;
-      }
-      // Preserve existing RRULE (including UNTIL boundaries) unless recurrence changed.
-      if (editRecurrenceDirty) {
-        patchBody.rrule = buildRrule(editFreq, editCount);
-      }
       const response = await fetch(`/api/calendar/events/${eventId}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(patchBody),
+        body: JSON.stringify({
+          ...changes,
+          expected: expectedValues(changes, newer ?? editBase),
+        }),
       });
       if (response.status === 409) {
-        const data = (await response.json()) as { conflicts?: { title: string }[] };
+        const data = (await response.json()) as {
+          code?: string;
+          conflicts?: { title: string }[];
+        };
+        if (data.code === 'CONCURRENCY_CONFLICT') {
+          setRefused(true);
+          setAttempted((fields) => [
+            ...fields,
+            ...(Object.keys(changes) as EditableField[]),
+          ]);
+          const latest = await refreshDetails().catch(() => null);
+          setNewer(latest);
+          if (!latest) {
+            setActionError('The newer event could not be loaded. Save again to retry.');
+          }
+          return;
+        }
         const names = (data.conflicts ?? []).map((c) => c.title).join(', ');
         setActionError(`Blocked: resource already booked${names ? ` (${names})` : ''}.`);
         return;
       }
       if (response.status === 403) {
-        setActionError('You do not have permission to update this event.');
+        setActionError(
+          'You do not have permission to update this event, or it has been deleted.',
+        );
         return;
       }
       if (!response.ok) {
@@ -571,6 +695,8 @@ export function CalendarEventDetail({
   }
 
   const staffById = new Map(staffOptions.map((s) => [s.userId, s]));
+
+  const savedLines = editBase && newer ? savedValues(editedFields(editBase), newer) : [];
 
   return (
     <section
@@ -866,9 +992,32 @@ export function CalendarEventDetail({
                   onChange={(e) => setEditDescription(e.target.value)}
                 />
               </div>
+              {refused && editBase ? (
+                <div className="sm:col-span-2">
+                  <SavedElsewhere
+                    what="event"
+                    overtaken={newer !== null}
+                    saving={busy === 'edit'}
+                    onDiscard={() => {
+                      if (newer) hydrateEditForm(newer);
+                    }}
+                  >
+                    {savedLines.length === 0 ? <p>It already has your changes.</p> : null}
+                    {savedLines.map((line) => (
+                      <p key={line} className="whitespace-pre-wrap">
+                        {line}
+                      </p>
+                    ))}
+                  </SavedElsewhere>
+                </div>
+              ) : null}
               <div className="flex gap-2 sm:col-span-2">
                 <Button type="submit" size="sm" disabled={busy === 'edit'}>
-                  {busy === 'edit' ? 'Saving…' : 'Save changes'}
+                  {busy === 'edit'
+                    ? 'Saving…'
+                    : newer
+                      ? 'Replace these with my changes'
+                      : 'Save changes'}
                 </Button>
               </div>
             </form>

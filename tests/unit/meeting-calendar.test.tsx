@@ -1,5 +1,13 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import axe from 'axe-core';
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   describeRecurrence,
@@ -448,10 +456,11 @@ describe('MeetingCalendar UI', () => {
         url === '/api/calendar/events/cal-precise' && init?.method === 'PATCH',
     );
     const patchBody = JSON.parse(String(patchCall?.[1]?.body)) as Record<string, unknown>;
-    expect(patchBody.title).toBe('Updated yarning circle');
-    expect(patchBody).not.toHaveProperty('startAt');
-    expect(patchBody).not.toHaveProperty('endAt');
-    expect(patchBody).not.toHaveProperty('rrule');
+    // Nothing else is sent, so a colleague's other changes are left alone.
+    expect(patchBody).toEqual({
+      title: 'Updated yarning circle',
+      expected: { title: 'Weekly yarning circle' },
+    });
   });
 
   it('reports mutation success even when detail refresh fails, and retires local overrides on server refresh', async () => {
@@ -553,5 +562,193 @@ describe('MeetingCalendar UI', () => {
         'Imported 3 meetings. 1 meeting repeats: only the first date was added. Left out 4 already in BlakPath. Left out 1 cancelled. Left out 2 because the time could not be read. Add them by hand.',
       ),
     ).toBeTruthy();
+  });
+
+  describe('when someone else has changed the event', () => {
+    const event = {
+      id: 'cal-1',
+      title: 'Clinic',
+      description: null,
+      location: 'Hall',
+      resource: null,
+      startAt: todayIsoAt(10, 0),
+      endAt: null,
+      allDay: false,
+      rrule: null,
+      exdate: null,
+      timezone: 'Australia/Sydney',
+      status: 'scheduled',
+    };
+    const reply = (body: unknown, status = 200) =>
+      vi.mocked(fetch).mockResolvedValueOnce(Response.json(body, { status }));
+    const details = (change: Partial<Record<keyof typeof event, unknown>> = {}) =>
+      reply({ event: { ...event, ...change }, attendees: [], reminders: [] });
+    const refuse = () => reply({ code: 'CONCURRENCY_CONFLICT', error: 'Changed.' }, 409);
+    const sent = (call: number) =>
+      JSON.parse(String(vi.mocked(fetch).mock.calls[call]?.[1]?.body)) as unknown;
+    const press = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
+    const titleInput = () => screen.getByLabelText<HTMLInputElement>('Title');
+
+    const page = (change: { startAt?: string } = {}) => (
+      <MeetingCalendar
+        events={[]}
+        calendarEvents={[
+          {
+            id: 'cal-1',
+            title: 'Clinic',
+            start: change.startAt ?? event.startAt,
+            end: null,
+            status: 'scheduled',
+            allDay: false,
+            rrule: null,
+          },
+        ]}
+        canUpdateEvent
+      />
+    );
+
+    async function openEditForm(change: Parameters<typeof details>[0] = {}) {
+      details(change);
+      const view = render(page());
+      fireEvent.click(await screen.findByRole('button', { name: 'Week' }));
+      fireEvent.click(screen.getAllByRole('button', { name: /Clinic/ })[0]!);
+      fireEvent.click(await screen.findByRole('button', { name: 'Edit event' }));
+      return view;
+    }
+
+    it('keeps the edits, shows what is saved, and replaces it only when asked', async () => {
+      const { container } = await openEditForm();
+      fireEvent.change(titleInput(), { target: { value: 'My title' } });
+      // The form for adding an event has a box with the same label.
+      const form = within(screen.getByRole('form', { name: 'Edit calendar event' }));
+      fireEvent.change(form.getByLabelText('End (optional)'), {
+        target: { value: `${event.startAt.slice(0, 4)}-12-31T23:00` },
+      });
+      refuse();
+      details({ title: 'Their title', status: 'cancelled', location: 'Office' });
+      press('Save changes');
+      const saved = await screen.findByRole('region', { name: 'Saved event' });
+      // A change to the end is checked against everything that says when it is.
+      expect(sent(1)).toMatchObject({
+        title: 'My title',
+        expected: {
+          title: 'Clinic',
+          startAt: event.startAt,
+          endAt: null,
+          allDay: false,
+          rrule: null,
+        },
+      });
+      expect(titleInput().value).toBe('My title');
+      expect(saved.textContent).toContain('Title: Their title');
+      expect(saved.textContent).toContain('When: ');
+      // Not something this person is changing, so there is nothing to choose.
+      expect(saved.textContent).not.toContain('Location');
+      const results = await axe.run(container, {
+        runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa'] },
+      });
+      expect(results.violations).toEqual([]);
+
+      reply({ event: { ...event, title: 'My title', status: 'cancelled' } });
+      press('Replace these with my changes');
+      expect(await screen.findByText('Event updated.')).toBeTruthy();
+      expect(sent(3)).toMatchObject({ expected: { title: 'Their title' } });
+      expect(sent(3)).not.toHaveProperty('status');
+      expect(sent(3)).not.toHaveProperty('location');
+    });
+
+    it('can take the saved event, and says when it cannot be loaded', async () => {
+      await openEditForm();
+      fireEvent.change(titleInput(), { target: { value: 'My title' } });
+      refuse();
+      reply({}, 503);
+      press('Save changes');
+      expect(await screen.findByText(/newer event could not be loaded/)).toBeTruthy();
+      expect(titleInput().value).toBe('My title');
+      refuse();
+      details({ title: 'Their title' });
+      press('Save changes');
+      fireEvent.click(
+        await screen.findByRole('button', { name: 'Discard mine and use this one' }),
+      );
+      expect(titleInput().value).toBe('Their title');
+      expect(screen.queryByRole('region', { name: 'Saved event' })).toBeNull();
+      // Nothing is left to save, so nothing is sent.
+      const calls = vi.mocked(fetch).mock.calls.length;
+      press('Save changes');
+      expect(await screen.findByText('Nothing was changed.')).toBeTruthy();
+      expect(vi.mocked(fetch).mock.calls).toHaveLength(calls);
+    });
+
+    it('still replaces a field after its first value is put back', async () => {
+      await openEditForm();
+      fireEvent.change(titleInput(), { target: { value: 'My title' } });
+      refuse();
+      details({ title: 'Their title' });
+      press('Save changes');
+      await screen.findByRole('region', { name: 'Saved event' });
+      fireEvent.change(titleInput(), { target: { value: 'Clinic' } });
+      reply({ event });
+      press('Replace these with my changes');
+      expect(await screen.findByText('Event updated.')).toBeTruthy();
+      expect(sent(3)).toEqual({ title: 'Clinic', expected: { title: 'Their title' } });
+    });
+
+    it('keeps the comparison open while the start time is being retyped', async () => {
+      await openEditForm();
+      const form = within(screen.getByRole('form', { name: 'Edit calendar event' }));
+      const start = form.getByLabelText<HTMLInputElement>('Start');
+      const typed = start.value;
+      fireEvent.change(start, { target: { value: '2027-02-01T09:00' } });
+      refuse();
+      details({ startAt: todayIsoAt(15, 0) });
+      press('Save changes');
+      await screen.findByRole('region', { name: 'Saved event' });
+      fireEvent.change(start, { target: { value: '' } });
+      expect(screen.getByRole('region', { name: 'Saved event' })).toBeTruthy();
+      fireEvent.change(start, { target: { value: typed } });
+      reply({ event });
+      press('Replace these with my changes');
+      expect(await screen.findByText('Event updated.')).toBeTruthy();
+      expect(sent(3)).toMatchObject({
+        startAt: event.startAt,
+        expected: { startAt: todayIsoAt(15, 0) },
+      });
+    });
+
+    it('sends nothing for blank text or repeats put back as they were', async () => {
+      await openEditForm({ location: '', description: ' ' });
+      const repeats = within(
+        screen.getByRole('form', { name: 'Edit calendar event' }),
+      ).getByLabelText('Repeats');
+      fireEvent.change(repeats, { target: { value: 'DAILY' } });
+      fireEvent.change(repeats, { target: { value: 'none' } });
+      press('Save changes');
+      expect(await screen.findByText('Nothing was changed.')).toBeTruthy();
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('refuses a drag of an event someone else has changed, and keeps an open edit', async () => {
+      const { rerender } = await openEditForm();
+      fireEvent.change(titleInput(), { target: { value: 'My title' } });
+      fireEvent.change(screen.getByLabelText(/^Event$/), { target: { value: 'cal-1' } });
+      fireEvent.change(screen.getByLabelText(/new date/i), {
+        target: { value: '2027-02-01' },
+      });
+      refuse();
+      press('Move event');
+      expect(await screen.findByText(/already changed this event/)).toBeTruthy();
+      expect(sent(1)).toMatchObject({
+        expected: { startAt: event.startAt, allDay: false, rrule: null },
+      });
+
+      // The refreshed calendar has the new time, and the panel reads it again.
+      const moved = { startAt: todayIsoAt(15, 0) };
+      details(moved);
+      rerender(page(moved));
+      await waitFor(() => expect(fetch).toHaveBeenCalledTimes(3));
+      await screen.findByText(new Date(moved.startAt).toLocaleString('en-AU'));
+      expect(titleInput().value).toBe('My title');
+    });
   });
 });
