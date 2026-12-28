@@ -68,17 +68,37 @@ Resources:
               - Sid: QuarantinePresign
                 Effect: Allow
                 Action: s3:PutObject
-                Resource: !Sub '${QuarantineBucketArn}/*/applications/*/evidence/*'
+                Resource:
+                  - !Sub '${QuarantineBucketArn}/*/applications/*/evidence/*'
+                  - !Sub '${QuarantineBucketArn}/*/forms/*/evidence/*'
+              # HeadObject only: web checks that an upload arrived and its size.
+              # S3 has no separate permission for that, so this also allows a
+              # read. The code never reads unscanned bytes on web.
+              - Sid: QuarantineUploadCheck
+                Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  - !Sub '${QuarantineBucketArn}/*/applications/*/evidence/*'
+                  - !Sub '${QuarantineBucketArn}/*/forms/*/evidence/*'
               - Sid: CertificatePdfWrite
                 Effect: Allow
                 Action: s3:PutObject
-                Resource: !Sub '${EvidenceBucketArn}/*/certificates/*'
+                Resource:
+                  - !Sub '${EvidenceBucketArn}/*/certificates/*'
+                  - !Sub '${EvidenceBucketArn}/*/certificate-logos/*'
+              - Sid: LetterPdfWrite
+                Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub '${EvidenceBucketArn}/*/correspondence/*'
               - Sid: EvidenceRead
                 Effect: Allow
                 Action: s3:GetObject
                 Resource:
                   - !Sub '${EvidenceBucketArn}/*/applications/*/evidence/*'
+                  - !Sub '${EvidenceBucketArn}/*/forms/*/evidence/*'
                   - !Sub '${EvidenceBucketArn}/*/certificates/*'
+                  - !Sub '${EvidenceBucketArn}/*/certificate-logos/*'
+                  - !Sub '${EvidenceBucketArn}/*/correspondence/*'
                   - !Sub '${EvidenceBucketArn}/*/exports/*'
               - Sid: EvidenceKmsViaS3
                 Effect: Allow
@@ -172,12 +192,15 @@ Resources:
                   - s3:GetObject
                   - s3:DeleteObject
                   - s3:DeleteObjectVersion
-                Resource: !Sub '${QuarantineBucketArn}/*/applications/*/evidence/*'
+                Resource:
+                  - !Sub '${QuarantineBucketArn}/*/applications/*/evidence/*'
+                  - !Sub '${QuarantineBucketArn}/*/forms/*/evidence/*'
               - Sid: EvidencePromoteAndExport
                 Effect: Allow
                 Action: s3:PutObject
                 Resource:
                   - !Sub '${EvidenceBucketArn}/*/applications/*/evidence/*'
+                  - !Sub '${EvidenceBucketArn}/*/forms/*/evidence/*'
                   - !Sub '${EvidenceBucketArn}/*/exports/*'
               # Exports are streamed (multipart), tagged at creation for the
               # bucket lifecycle rule, and every version is purged on expiry
@@ -195,7 +218,9 @@ Resources:
               - Sid: EvidenceRewrapRead
                 Effect: Allow
                 Action: s3:GetObject
-                Resource: !Sub '${EvidenceBucketArn}/*/applications/*/evidence/*'
+                Resource:
+                  - !Sub '${EvidenceBucketArn}/*/applications/*/evidence/*'
+                  - !Sub '${EvidenceBucketArn}/*/forms/*/evidence/*'
               # Retention removes every version of a purged key. On a versioned
               # bucket s3:DeleteObject alone only writes a delete marker.
               - Sid: EvidenceRetentionDelete
@@ -203,7 +228,19 @@ Resources:
                 Action:
                   - s3:DeleteObject
                   - s3:DeleteObjectVersion
-                Resource: !Sub '${EvidenceBucketArn}/*/applications/*/evidence/*'
+                Resource:
+                  - !Sub '${EvidenceBucketArn}/*/applications/*/evidence/*'
+                  - !Sub '${EvidenceBucketArn}/*/forms/*/evidence/*'
+              # Disposing of a case removes its certificate and letter PDFs too.
+              # Delete only: the worker cannot read or write either.
+              - Sid: CasePdfRetentionDelete
+                Effect: Allow
+                Action:
+                  - s3:DeleteObject
+                  - s3:DeleteObjectVersion
+                Resource:
+                  - !Sub '${EvidenceBucketArn}/*/certificates/*'
+                  - !Sub '${EvidenceBucketArn}/*/correspondence/*'
               - Sid: RetentionVersionList
                 Effect: Allow
                 Action: s3:ListBucketVersions
