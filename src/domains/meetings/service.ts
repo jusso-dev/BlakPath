@@ -28,6 +28,7 @@ import {
 import { currentScope } from '@/db/tenant-db';
 import { expectRow } from '@/db/expect-row';
 import { recordAudit } from '@/domains/audit/service';
+import { isActiveStaff } from '@/domains/memberships/staff';
 import { requireTenantContext } from '@/lib/tenancy/context';
 import {
   hasAny,
@@ -1344,21 +1345,39 @@ export async function listMeetingConflicts(meetingId: string): Promise<ConflictR
   return openConflictRows(scope.organisationId, rows);
 }
 
-/** Active members, so a person can record who was in the room. */
-export async function listMeetingRoster(): Promise<
-  Array<{ userId: string; name: string }>
-> {
+/**
+ * Staff who may have been in the room, and anyone already recorded for this
+ * meeting even if they have since left. Applicants are never listed.
+ */
+export async function listMeetingRoster(
+  meetingId: string,
+): Promise<Array<{ userId: string; name: string }>> {
   const ctx = requireTenantContext();
   requireAny(subjectFromContext(ctx), MEETING_READ);
+  if (!(await loadMeeting(meetingId))) throw new AuthorizationError('POLICY_DENIED');
   const scope = currentScope();
   return scope.db
     .select({ userId: users.id, name: users.name })
     .from(memberships)
     .innerJoin(users, eq(users.id, memberships.userId))
     .where(
-      and(
-        eq(memberships.organisationId, scope.organisationId),
-        eq(memberships.status, 'active'),
+      scope.where(
+        memberships.organisationId,
+        or(
+          isActiveStaff(),
+          inArray(
+            memberships.userId,
+            scope.db
+              .select({ userId: meetingAttendance.userId })
+              .from(meetingAttendance)
+              .where(
+                scope.where(
+                  meetingAttendance.organisationId,
+                  eq(meetingAttendance.meetingId, meetingId),
+                ),
+              ),
+          ),
+        ),
       ),
     )
     .orderBy(asc(users.name));

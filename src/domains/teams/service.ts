@@ -13,6 +13,7 @@ import {
 import { currentScope } from '@/db/tenant-db';
 import { expectRow } from '@/db/expect-row';
 import { recordAudit } from '@/domains/audit/service';
+import { isActiveStaff } from '@/domains/memberships/staff';
 import { requireTenantContext } from '@/lib/tenancy/context';
 import {
   hasPermission,
@@ -276,7 +277,7 @@ export async function listTeamOptions(): Promise<Array<Pick<TeamRow, 'id' | 'nam
     .orderBy(asc(teams.name));
 }
 
-/** Active organisation members who can be placed on a team or a case. */
+/** Active staff who can be placed on a team or a case. Never lists applicants. */
 export async function listActiveStaff(): Promise<StaffOption[]> {
   const ctx = requireTenantContext();
   requireAny(subjectFromContext(ctx), STAFF_DIRECTORY);
@@ -285,7 +286,7 @@ export async function listActiveStaff(): Promise<StaffOption[]> {
     .select({ userId: users.id, name: users.name, email: users.email })
     .from(memberships)
     .innerJoin(users, eq(users.id, memberships.userId))
-    .where(scope.where(memberships.organisationId, eq(memberships.status, 'active')))
+    .where(scope.where(memberships.organisationId, isActiveStaff()))
     .orderBy(asc(users.name));
 }
 
