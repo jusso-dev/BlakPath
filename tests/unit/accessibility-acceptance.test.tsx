@@ -191,7 +191,7 @@ describe('WCAG 2.2 AA acceptance & keyboard interaction coverage (#19)', () => {
             rationale: 'Supported by Elder confirmation letter.',
             meetingId: 'meet-1',
             currentUserVote: null,
-            tally: { for: 2, against: 0, abstain: 0, total: 2 },
+            tally: { for: 2, against: 0, abstain: 0, total: 2, notCounted: 1 },
           },
         ]}
         agendaMeetings={[{ id: 'meet-1', title: 'November Committee Sitting' }]}

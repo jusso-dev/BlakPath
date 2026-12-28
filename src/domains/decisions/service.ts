@@ -42,6 +42,7 @@ import {
   canFinalise,
   canProposeOnCase,
   canVote,
+  conflictApplies,
   tallyVotes,
   type DecisionStatus,
   type VoteChoice,
@@ -474,7 +475,38 @@ export async function listDecisions(applicationId: string): Promise<DecisionRow[
   return openDecisionRows(scope.organisationId, rows);
 }
 
-/** Load a decision with its votes and a tally (readable to application readers). */
+/**
+ * Everyone whose vote on this decision does not count. While it is open, that is
+ * anyone with a conflict now. Once finalised, it is whoever had one at the time,
+ * so declaring or clearing a conflict later does not change the record.
+ */
+async function votersLeftOut(decision: DecisionRow): Promise<Set<string>> {
+  const scope = currentScope();
+  const rows = await scope.db
+    .select({
+      userId: conflictDeclarations.declaredByUserId,
+      status: conflictDeclarations.status,
+      createdAt: conflictDeclarations.createdAt,
+      clearedAt: conflictDeclarations.clearedAt,
+    })
+    .from(conflictDeclarations)
+    .where(
+      scope.where(
+        conflictDeclarations.organisationId,
+        eq(conflictDeclarations.applicationId, decision.applicationId),
+      ),
+    );
+  return new Set(
+    rows
+      .filter((row) => conflictApplies(row, decision.finalisedAt))
+      .map((row) => row.userId),
+  );
+}
+
+/**
+ * Load a decision with its votes and a tally (readable to application readers).
+ * Every vote is returned. The tally leaves out anyone with a conflict of interest.
+ */
 export async function getDecisionWithVotes(
   decisionId: string,
 ): Promise<{ decision: DecisionRow; votes: DecisionVoteRow[]; tally: VoteTally }> {
@@ -497,6 +529,9 @@ export async function getDecisionWithVotes(
   return {
     decision,
     votes,
-    tally: tallyVotes(votes.map((v) => ({ choice: v.choice as VoteChoice }))),
+    tally: tallyVotes(
+      votes.map((v) => ({ choice: v.choice as VoteChoice, voterUserId: v.voterUserId })),
+      await votersLeftOut(decision),
+    ),
   };
 }

@@ -42,16 +42,42 @@ export interface VoteTally {
   for: number;
   against: number;
   abstain: number;
+  /** Votes counted above. */
   total: number;
+  /** Votes kept on record but left out, because the voter has a conflict. */
+  notCounted: number;
 }
 
-/** Count votes by choice. Pure. */
-export function tallyVotes(votes: ReadonlyArray<{ choice: VoteChoice }>): VoteTally {
-  const tally: VoteTally = { for: 0, against: 0, abstain: 0, total: votes.length };
+/** Count votes by choice, leaving out those of anyone in `conflicted`. Pure. */
+export function tallyVotes(
+  votes: ReadonlyArray<{ choice: VoteChoice; voterUserId?: string }>,
+  conflicted: ReadonlySet<string> = new Set(),
+): VoteTally {
+  const tally: VoteTally = { for: 0, against: 0, abstain: 0, total: 0, notCounted: 0 };
   for (const vote of votes) {
+    if (vote.voterUserId !== undefined && conflicted.has(vote.voterUserId)) {
+      tally.notCounted += 1;
+      continue;
+    }
     tally[vote.choice] += 1;
+    tally.total += 1;
   }
   return tally;
+}
+
+/**
+ * Does a conflict keep the voter's vote out of the count? While the decision is
+ * open (`finalisedAt` null), any conflict not cleared does. Once finalised, only
+ * one that was in force at that moment. Pure.
+ */
+export function conflictApplies(
+  conflict: { status: string; createdAt: Date; clearedAt: Date | null },
+  finalisedAt: Date | null,
+): boolean {
+  const cleared = conflict.status === 'cleared';
+  if (!finalisedAt) return !cleared;
+  if (conflict.createdAt > finalisedAt) return false;
+  return !cleared || (conflict.clearedAt ?? finalisedAt) > finalisedAt;
 }
 
 /**

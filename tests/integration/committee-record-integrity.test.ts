@@ -221,4 +221,52 @@ integration('committee record integrity', () => {
       .where(eq(reviewComments.reviewId, reviewId));
     expect(comments).toEqual([]);
   });
+
+  it('does not count a vote from someone with a conflict, and settles it at the end', async () => {
+    const { conflictDeclarations } = runtime.schema;
+    const meetings = await import('@/domains/meetings');
+    const loaded = () =>
+      asStaff(() => runtime.decisions.getDecisionWithVotes(decisionId));
+    const counted = async () => {
+      const { tally, votes: cast } = await loaded();
+      expect(cast).toHaveLength(1);
+      return [tally.for, tally.notCounted];
+    };
+    const { decision } = await loaded();
+    context = {
+      ...context,
+      permissions: new Set([
+        ...context.permissions,
+        'conflict:declare' as const,
+        'meeting:agenda-manage' as const,
+      ]),
+    };
+    await asStaff(() => runtime.decisions.castVote(decisionId, { choice: 'for' }));
+    expect(await counted()).toEqual([1, 0]);
+
+    const declare = () =>
+      asStaff(() => meetings.declareConflict({ applicationId: decision.applicationId }));
+    /** Moves a declaration, so the test does not rest on two clocks agreeing. */
+    const declaredAt = (id: string, fromNowMs: number) =>
+      runtime.db
+        .update(conflictDeclarations)
+        .set({ createdAt: new Date(Date.now() + fromNowMs) })
+        .where(eq(conflictDeclarations.id, id));
+    const conflict = await declare();
+    expect(await counted()).toEqual([0, 1]);
+    await asStaff(() => meetings.clearConflict(conflict.id));
+    expect(await counted()).toEqual([1, 0]);
+
+    // Declared again, and still in force when the outcome is recorded.
+    const later = await declare();
+    await declaredAt(later.id, -60_000);
+    await runtime.db.transaction(finaliseDecisionRow);
+    expect(await counted()).toEqual([0, 1]);
+    await asStaff(() => meetings.clearConflict(later.id));
+    expect(await counted()).toEqual([0, 1]);
+
+    // One declared only after the outcome does not change the record.
+    await declaredAt(later.id, 60_000);
+    expect(await counted()).toEqual([1, 0]);
+  });
 });

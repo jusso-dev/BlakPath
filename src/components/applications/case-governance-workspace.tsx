@@ -33,7 +33,13 @@ interface GovernanceDecision {
   rationale: string | null;
   meetingId: string | null;
   currentUserVote: string | null;
-  tally: { for: number; against: number; abstain: number; total: number };
+  tally: {
+    for: number;
+    against: number;
+    abstain: number;
+    total: number;
+    notCounted: number;
+  };
 }
 
 interface AgendaMeetingOption {
@@ -424,8 +430,11 @@ export function CaseGovernanceWorkspace({
                   ) : null}
                   <p className="text-muted-foreground mt-3 text-xs">
                     Recorded votes: {decision.tally.for} for, {decision.tally.against}{' '}
-                    against, {decision.tally.abstain} abstained. This tally does not
-                    decide the outcome.
+                    against, {decision.tally.abstain} abstained.
+                    {decision.tally.notCounted > 0
+                      ? ` ${decision.tally.notCounted} more not counted, because the voter has a conflict of interest.`
+                      : ''}{' '}
+                    This tally does not decide the outcome.
                     {decision.meetingId ? ' Recorded against a committee meeting.' : ''}
                   </p>
 
