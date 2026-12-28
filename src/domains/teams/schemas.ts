@@ -59,6 +59,13 @@ export const createClientSchema = z.object({
 });
 export type CreateClientInput = z.input<typeof createClientSchema>;
 
+/** Filters for the people register. A page past the end shows the last one. */
+export const listClientsSchema = z.object({
+  q: z.string().trim().max(200).default(''),
+  page: z.coerce.number().int().min(1).max(100_000).catch(1).default(1),
+});
+export type ListClientsInput = z.input<typeof listClientsSchema>;
+
 export const assignClientSchema = z.object({
   assignedTeamId: z.uuid(),
 });

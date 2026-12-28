@@ -58,7 +58,7 @@ import {
 import { listResponsesForApplication } from '@/domains/forms';
 import { listReviewComments, listReviewsForApplication } from '@/domains/reviews';
 import { readEvidenceRequirements } from '@/domains/organisation-settings';
-import { listActiveStaff, listClients } from '@/domains/teams';
+import { listActiveStaff, listClientOptions } from '@/domains/teams';
 import { handlePageError, isRecordId } from '@/lib/http/page-errors';
 import { withRequestTenant } from '@/lib/http/tenant-route';
 import { hasAny, hasPermission, subjectFromContext } from '@/lib/permissions/check';
@@ -143,7 +143,7 @@ export default async function ApplicationDetailPage({
         loadDeceasedNameWarning(),
         readEvidenceRequirements(),
         mayAssign ? listActiveStaff() : Promise.resolve([]),
-        mayLinkClient ? listClients() : Promise.resolve([]),
+        mayLinkClient ? listClientOptions() : Promise.resolve([]),
       ]);
       const allowedKinds = CORRESPONDENCE_KINDS.filter((kind) =>
         maySendKind(kind, subject.permissions),

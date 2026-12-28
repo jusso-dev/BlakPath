@@ -101,7 +101,6 @@ import {
 type RightsRequestRow = typeof rightsRequests.$inferSelect;
 
 const PAGE_SIZE = 200;
-const CLIENT_OPTION_LIMIT = 500;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function requireRegisterAccess(): Subject {
@@ -699,6 +698,5 @@ export async function listRightsRequestClients(): Promise<RightsRequestClientOpt
     .select({ id: clients.id, displayName: clients.displayName })
     .from(clients)
     .where(scope.where(clients.organisationId, readable))
-    .orderBy(asc(clients.displayName))
-    .limit(CLIENT_OPTION_LIMIT);
+    .orderBy(asc(clients.displayName), asc(clients.id));
 }

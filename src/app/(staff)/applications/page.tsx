@@ -18,7 +18,7 @@ import {
 import { listApplicationsSchema } from '@/domains/applications/schemas';
 import { listMeetings } from '@/domains/meetings';
 import { listExports, readStoredExportFilters } from '@/domains/reporting';
-import { listActiveStaff, listClients } from '@/domains/teams';
+import { listActiveStaff, listClientOptions } from '@/domains/teams';
 import {
   isTenantKeyUnavailable,
   TENANT_KEY_UNAVAILABLE_MESSAGE,
@@ -94,7 +94,7 @@ export default async function ApplicationsPage({
               )
             : Promise.resolve([]),
         mayExport ? listExports() : Promise.resolve([]),
-        mayCreate && mayListClients ? listClients() : Promise.resolve([]),
+        mayCreate && mayListClients ? listClientOptions() : Promise.resolve([]),
         mayManageAgenda ? listMeetings() : Promise.resolve([]),
       ]);
       return {

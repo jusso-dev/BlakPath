@@ -2426,6 +2426,10 @@ const TENANT_WIDE_READS: ReadonlyArray<{
   },
   { fn: 'teams/service.listClients', run: () => domain('teams/service').listClients() },
   {
+    fn: 'teams/service.listClientOptions',
+    run: () => domain('teams/service').listClientOptions(),
+  },
+  {
     fn: 'teams/service.listGroupMembers',
     run: () => domain('teams/service').listGroupMembers(),
   },
@@ -2523,7 +2527,7 @@ const TENANT_WIDE_WRITES: ReadonlyArray<{
 ];
 
 /** Raise these with new cases. A lower number means coverage was lost. */
-const EXPECTED_COVERAGE = { withForeignIds: 148, reads: 41, writes: 9, total: 196 };
+const EXPECTED_COVERAGE = { withForeignIds: 148, reads: 42, writes: 9, total: 197 };
 
 /* ---------------------------------------------------------------------------
  * Harness
