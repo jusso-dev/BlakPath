@@ -236,7 +236,9 @@ export async function createMeeting(rawInput: CreateMeetingInput): Promise<Meeti
  * waiting for a sitting. A meeting that has been held cannot be cancelled.
  * Cancelling again changes nothing, but finishes returning any cases left behind.
  */
-export async function cancelMeeting(meetingId: string): Promise<MeetingRow> {
+export async function cancelMeeting(
+  meetingId: string,
+): Promise<{ meeting: MeetingRow; casesNotReturned: number }> {
   const ctx = requireTenantContext();
   requirePermission(subjectFromContext(ctx), 'meeting:create');
   if (!isUuid(meetingId)) throw new AuthorizationError('POLICY_DENIED');
@@ -303,8 +305,9 @@ export async function cancelMeeting(meetingId: string): Promise<MeetingRow> {
 
     return { cancelled: row, applicationIds };
   });
-  await returnCasesWithoutASitting(applicationIds);
-  return openMeeting(scope.organisationId, cancelled);
+  const casesNotReturned = await returnCasesWithoutASitting(applicationIds);
+  const meeting = await openMeeting(scope.organisationId, cancelled);
+  return { meeting, casesNotReturned };
 }
 
 /** A sitting that began longer ago than this will not hear a case now. */
@@ -383,19 +386,23 @@ async function scheduleForSitting(
  * left to be heard at, it goes back to being ready for the committee, so it is
  * seen and rescheduled. One with a vote open stays where it is.
  *
- * Runs after the change it follows. A failure is logged, not thrown: the meeting
- * or agenda has already changed, and the case can still go on another agenda.
+ * Runs after the change it follows. A failure is logged and counted, not thrown:
+ * the meeting or agenda has already changed, and the case can still go on another
+ * agenda. Returns how many failed.
  */
 async function returnCasesWithoutASitting(
   applicationIds: readonly string[],
-): Promise<void> {
+): Promise<number> {
+  let failed = 0;
   for (const applicationId of applicationIds) {
     try {
       await returnCaseWithoutASitting(applicationId);
     } catch (error) {
+      failed += 1;
       logger.error({ applicationId, err: error }, 'case not returned from committee');
     }
   }
+  return failed;
 }
 
 async function returnCaseWithoutASitting(applicationId: string): Promise<void> {
@@ -745,13 +752,25 @@ export async function bulkAddAgendaItems(
  * Remove an application from a meeting's agenda. If it has no other sitting, it
  * goes back to being ready for the committee.
  */
-export async function removeAgendaItem(itemId: string): Promise<void> {
+export async function removeAgendaItem(
+  itemId: string,
+): Promise<{ casesNotReturned: number }> {
   const ctx = requireTenantContext();
   requirePermission(subjectFromContext(ctx), 'meeting:agenda-manage');
   if (!isUuid(itemId)) throw new AuthorizationError('POLICY_DENIED');
 
   const scope = currentScope();
   const applicationId = await scope.db.transaction(async (tx) => {
+    const [item] = await tx
+      .select({ meetingId: meetingAgendaItems.meetingId })
+      .from(meetingAgendaItems)
+      .where(
+        scope.where(meetingAgendaItems.organisationId, eq(meetingAgendaItems.id, itemId)),
+      );
+    // The agenda of a cancelled meeting is kept as a record.
+    if (!item || !(await holdOpenMeeting(tx, item.meetingId))) {
+      throw new AuthorizationError('POLICY_DENIED');
+    }
     const deleted = await tx
       .delete(meetingAgendaItems)
       .where(
@@ -772,7 +791,7 @@ export async function removeAgendaItem(itemId: string): Promise<void> {
     );
     return removed.applicationId;
   });
-  await returnCasesWithoutASitting([applicationId]);
+  return { casesNotReturned: await returnCasesWithoutASitting([applicationId]) };
 }
 
 /**
@@ -1370,7 +1389,10 @@ export async function attestQuorum(
   requireAny(subjectFromContext(ctx), MEETING_RUN);
   const input = attestQuorumSchema.parse(rawInput);
   const meeting = await loadMeeting(meetingId);
-  if (!meeting) throw new AuthorizationError('POLICY_DENIED');
+  // Nothing was held, so there is nothing to record.
+  if (!meeting || meeting.status === 'cancelled') {
+    throw new AuthorizationError('POLICY_DENIED');
+  }
 
   const scope = currentScope();
   const quorumNote = await sealMeetingText(
@@ -1394,6 +1416,7 @@ export async function attestQuorum(
           meetings.organisationId,
           eq(meetings.id, meetingId),
           isNull(meetings.deletedAt),
+          ne(meetings.status, 'cancelled'),
           stillAsSeen(meetings.quorumAttestedAt, input.seenRecordedAt),
         ),
       )
@@ -1429,7 +1452,10 @@ export async function recordMinutes(
   requireAny(subjectFromContext(ctx), MEETING_RUN);
   const input = recordMinutesSchema.parse(rawInput);
   const meeting = await loadMeeting(meetingId);
-  if (!meeting) throw new AuthorizationError('POLICY_DENIED');
+  // Nothing was held, so there is nothing to record.
+  if (!meeting || meeting.status === 'cancelled') {
+    throw new AuthorizationError('POLICY_DENIED');
+  }
 
   const scope = currentScope();
   const minutes = await sealMeetingText(
@@ -1452,6 +1478,7 @@ export async function recordMinutes(
           meetings.organisationId,
           eq(meetings.id, meetingId),
           isNull(meetings.deletedAt),
+          ne(meetings.status, 'cancelled'),
           stillAsSeen(meetings.minutesRecordedAt, input.seenRecordedAt),
         ),
       )

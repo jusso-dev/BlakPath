@@ -9,6 +9,6 @@ export const DELETE = tenantHandler(async function DELETE(
   { params }: { params: Promise<{ id: string; itemId: string }> },
 ): Promise<Response> {
   const { itemId } = await params;
-  await withRequestTenant(() => removeAgendaItem(itemId));
-  return NextResponse.json({ ok: true });
+  const result = await withRequestTenant(() => removeAgendaItem(itemId));
+  return NextResponse.json({ ok: true, ...result });
 });

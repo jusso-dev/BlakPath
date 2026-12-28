@@ -190,6 +190,15 @@ export function MeetingWorkspace({
     }
   }
 
+  /** The change was saved, but a case it affects could not be moved. */
+  function warnIfCasesWereLeft(data: unknown) {
+    const left = (data as { casesNotReturned?: number } | null)?.casesNotReturned ?? 0;
+    if (left === 0) return;
+    setError(
+      `${left} ${left === 1 ? 'case is' : 'cases are'} still marked as in committee. Put ${left === 1 ? 'it' : 'them'} on another agenda so ${left === 1 ? 'it is' : 'they are'} not missed.`,
+    );
+  }
+
   function saveMinutes() {
     const basedOn = minutesDraft?.basedOn ?? null;
     const savedOver = meeting.minutesRecordedAt;
@@ -283,7 +292,10 @@ export function MeetingWorkspace({
                   null,
                   'Meeting cancelled.',
                   {
-                    saved: () => setConfirmCancel(false),
+                    saved: (data) => {
+                      setConfirmCancel(false);
+                      warnIfCasesWereLeft(data);
+                    },
                     conflict:
                       'This meeting has minutes or a recorded outcome, so it cannot be cancelled.',
                   },
@@ -508,7 +520,7 @@ export function MeetingWorkspace({
                     />
                   </div>
 
-                  {permissions.agenda ? (
+                  {permissions.agenda && !cancelled ? (
                     <Button
                       type="button"
                       variant="ghost"
@@ -521,6 +533,7 @@ export function MeetingWorkspace({
                           'DELETE',
                           null,
                           'Case removed from the agenda.',
+                          { saved: warnIfCasesWereLeft },
                         )
                       }
                     >
@@ -602,7 +615,7 @@ export function MeetingWorkspace({
         </ul>
       </section>
 
-      {permissions.recordRoll ? (
+      {permissions.recordRoll && !cancelled ? (
         <section aria-labelledby="quorum-heading" className="flex flex-col gap-3">
           <h2 id="quorum-heading" className="text-xl font-semibold">
             Quorum
@@ -695,7 +708,7 @@ export function MeetingWorkspace({
         <h2 id="minutes-heading" className="text-xl font-semibold">
           Minutes
         </h2>
-        {permissions.recordRoll ? (
+        {permissions.recordRoll && !cancelled ? (
           <>
             <form
               className="grid gap-3 print:hidden"

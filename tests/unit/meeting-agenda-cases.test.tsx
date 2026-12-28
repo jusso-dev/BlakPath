@@ -141,6 +141,16 @@ describe('cancelling a meeting', () => {
     expect(screen.getByText('This meeting is cancelled')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Cancel meeting' })).toBeNull();
     expect(screen.queryByLabelText('Add a case')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Remove from agenda' })).toBeNull();
+  });
+
+  it('says when a case could not be moved back', async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ casesNotReturned: 1 }));
+    render(page(['ready-1']));
+    press('Remove from agenda');
+    expect(
+      await screen.findByText(/1 case is still marked as in committee/),
+    ).toBeTruthy();
   });
 
   it('says why a meeting that was held cannot be cancelled', async () => {

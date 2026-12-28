@@ -119,7 +119,7 @@ integration('cancelling a meeting', () => {
     expect(await statusOf(only)).toBe('in_committee');
 
     // Someone who may schedule meetings but not manage agendas can still cancel.
-    expect((await cancel(first, ['meeting:create'])).status).toBe('cancelled');
+    expect((await cancel(first, ['meeting:create'])).meeting.status).toBe('cancelled');
     expect(await statusOf(only)).toBe('ready_for_committee');
     expect(await statusOf(alsoLater)).toBe('in_committee');
     // A sitting a week ago will not hear it now.
@@ -131,7 +131,7 @@ integration('cancelling a meeting', () => {
     await add(second, only);
     expect(await statusOf(only)).toBe('in_committee');
     // Cancelling again is harmless.
-    expect((await cancel(first)).status).toBe('cancelled');
+    expect((await cancel(first)).meeting.status).toBe('cancelled');
     expect(await statusOf(only)).toBe('in_committee');
   }, 30_000);
 
@@ -164,10 +164,11 @@ integration('cancelling a meeting', () => {
     const id = await meeting();
     const applicationId = await readyCase();
     const item = await add(id, applicationId);
-    await run(
+    const removed = await run(
       () => runtime.meetings.removeAgendaItem(item.id),
       ['meeting:agenda-manage'],
     );
+    expect(removed).toEqual({ casesNotReturned: 0 });
     expect(await statusOf(applicationId)).toBe('ready_for_committee');
   });
 
@@ -182,5 +183,23 @@ integration('cancelling a meeting', () => {
     await expect(cancel(await meeting(), ['meeting:pack-access'])).rejects.toMatchObject({
       name: 'AuthorizationError',
     });
+  });
+
+  it('keeps the agenda as a record and takes no minutes once cancelled', async () => {
+    const id = await meeting();
+    const item = await add(id, await readyCase());
+    expect(await cancel(id)).toMatchObject({ casesNotReturned: 0 });
+    const refused = { name: 'AuthorizationError', code: 'POLICY_DENIED' };
+    const { meetings } = runtime;
+    await expect(run(() => meetings.removeAgendaItem(item.id))).rejects.toMatchObject(
+      refused,
+    );
+    await expect(
+      run(() => meetings.recordMinutes(id, { minutes: 'Not held.' })),
+    ).rejects.toMatchObject(refused);
+    await expect(
+      run(() => meetings.attestQuorum(id, { present: true })),
+    ).rejects.toMatchObject(refused);
+    expect(await run(() => meetings.listAgenda(id))).toHaveLength(1);
   });
 });
