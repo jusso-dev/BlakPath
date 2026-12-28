@@ -106,7 +106,12 @@ export function EvidenceUpload({
   return (
     <form onSubmit={onSubmit} className="mt-3">
       {error ? (
-        <Alert tone="destructive" role="alert" title="The file was not sent">
+        <Alert
+          tone="destructive"
+          role="alert"
+          title="The file was not sent"
+          className="mb-3"
+        >
           {error}
         </Alert>
       ) : null}
@@ -115,6 +120,7 @@ export function EvidenceUpload({
           tone="success"
           role="status"
           title={applicationSent ? 'File sent' : 'File added'}
+          className="mb-3"
         >
           {message}
         </Alert>
