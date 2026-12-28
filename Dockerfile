@@ -111,9 +111,6 @@ ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
 ENV PORT=3000
 ENV HOSTNAME=0.0.0.0
-# Pages drawn on the server show local times, and the dashboard counts by week.
-# Containers default to UTC, which is up to 11 hours behind the people reading.
-ENV TZ=Australia/Sydney
 WORKDIR /app
 
 # Non-root runtime user.
@@ -171,8 +168,6 @@ RUN --mount=type=cache,id=pnpm,target=/pnpm/store \
 ENV NODE_ENV=production
 # Selects DATABASE_WORKER_POOL_MAX. The web image leaves this unset (web pool).
 ENV BLAKPATH_PROCESS=worker
-# The same clock as the web image.
-ENV TZ=Australia/Sydney
 
 # Only the sources the worker needs: the worker entrypoint, the shared library
 # contracts it imports, the DB layer, operational scripts, and tsconfig for

@@ -9,6 +9,7 @@
  */
 export { deriveAttention, type AttentionItem, type PipelineCounts } from './attention';
 
-export { getOrganisationStats, type ApplicationActivityPoint } from './stats';
+export { getOrganisationStats } from './stats';
+export { type ApplicationActivityPoint } from './weeks';
 
 export { getDashboardLayout, saveDashboardLayout } from './layout';
