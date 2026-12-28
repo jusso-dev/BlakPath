@@ -73,7 +73,7 @@ export default async function MeetingsPage() {
         cal: cal.map((e) => ({
           id: e.id,
           title: e.title,
-          description: e.description,
+          // The description is read when someone opens the event.
           start: e.startAt.toISOString(),
           end: e.endAt ? e.endAt.toISOString() : null,
           allDay: e.allDay,
