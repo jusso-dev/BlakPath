@@ -46,7 +46,7 @@ const productionReview: Record<string, Review> = {
   'lucide-react': { latestMajor: 1 },
   nanoid: { latestMajor: 6 },
   next: { latestMajor: 16 },
-  nodemailer: { latestMajor: 10 },
+  nodemailer: { latestMajor: 11 },
   'pdf-lib': { latestMajor: 1 },
   pino: { latestMajor: 10 },
   postgres: { latestMajor: 4 },
