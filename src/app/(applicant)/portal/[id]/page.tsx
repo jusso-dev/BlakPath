@@ -1,9 +1,16 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
 import { EvidenceUpload } from '@/components/portal/evidence-upload';
+import { SendApplication } from '@/components/portal/send-application';
 import { WithdrawApplication } from '@/components/portal/withdraw-application';
-import { getApplicantPortal, type ApplicantPortalView } from '@/domains/portal';
+import { DEFAULT_EVENT_TIMEZONE } from '@/domains/calendar/format';
+import {
+  getApplicantPortal,
+  type ApplicantPortalView,
+  type ApplicantSentFile,
+} from '@/domains/portal';
 import { withRequestTenant } from '@/lib/http/tenant-route';
+import { cn } from '@/lib/utils';
 
 export const metadata: Metadata = {
   title: 'Your application',
@@ -13,7 +20,32 @@ function displayDate(value: string): string {
   return new Intl.DateTimeFormat('en-AU', {
     dateStyle: 'medium',
     timeStyle: 'short',
+    // This page is drawn on the server, whose own clock may be set to UTC.
+    timeZone: DEFAULT_EVENT_TIMEZONE,
   }).format(new Date(value));
+}
+
+function SentFiles({ files }: { files: readonly ApplicantSentFile[] }) {
+  return (
+    <ul className="mt-3 flex flex-col gap-3">
+      {files.map((file) => (
+        <li key={file.id} className="border-border rounded-lg border p-3">
+          <p className="break-words">{file.fileName}</p>
+          <p className="text-muted-foreground mt-1 text-sm">
+            Sent {displayDate(file.sentAt)}
+          </p>
+          <p
+            className={cn(
+              'mt-1 text-sm font-medium',
+              file.state === 'refused' && 'text-destructive',
+            )}
+          >
+            {file.stateLabel}
+          </p>
+        </li>
+      ))}
+    </ul>
+  );
 }
 
 export default async function ApplicantApplicationPage({
@@ -45,6 +77,12 @@ export default async function ApplicantApplicationPage({
     );
   }
 
+  // A file sent for an open request is shown with that request.
+  const openRequestIds = new Set(view.openRequests.map((request) => request.id));
+  const otherFiles = view.sentFiles.filter(
+    (file) => !file.requestId || !openRequestIds.has(file.requestId),
+  );
+
   return (
     <>
       <p className="text-sm">
@@ -55,14 +93,16 @@ export default async function ApplicantApplicationPage({
       <h1 className="mt-3 text-2xl font-semibold tracking-tight">{view.reference}</h1>
       <p className="mt-1">{view.applicantName}</p>
 
+      <SendApplication applicationId={view.id} canSend={view.canSend} />
+
       <section className="mt-8" aria-labelledby="recorded-status">
         <h2 id="recorded-status" className="text-lg font-semibold">
           Recorded status
         </h2>
         <p className="mt-2">{view.statusLabel}</p>
         <p className="text-muted-foreground mt-2 text-sm">
-          This is the status a person at the organisation recorded. BlakPath does not
-          estimate how long it will take, and it does not predict an outcome.
+          This is the latest step recorded. BlakPath does not estimate how long it will
+          take, and it does not predict an outcome.
         </p>
       </section>
 
@@ -98,21 +138,40 @@ export default async function ApplicantApplicationPage({
           <p className="mt-3">Nothing has been asked of you right now.</p>
         ) : (
           <ul className="mt-3 flex flex-col gap-4">
-            {view.openRequests.map((request) => (
-              <li key={request.id} className="border-border rounded-lg border p-4">
-                <p>{request.description}</p>
-                <p className="text-muted-foreground mt-1 text-sm">
-                  Asked {displayDate(request.askedAt)}
-                  {request.dueAt ? `. Due ${displayDate(request.dueAt)}` : ''}
-                </p>
-                <EvidenceUpload
-                  applicationId={view.id}
-                  fulfilsRequestId={request.id}
-                  inputId={`request-file-${request.id}`}
-                  label="File for this request"
-                />
-              </li>
-            ))}
+            {view.openRequests.map((request) => {
+              const files = view.sentFiles.filter(
+                (file) => file.requestId === request.id,
+              );
+              return (
+                <li key={request.id} className="border-border rounded-lg border p-4">
+                  <p>{request.description}</p>
+                  <p className="text-muted-foreground mt-1 text-sm">
+                    Asked {displayDate(request.askedAt)}
+                    {request.dueAt ? `. Due ${displayDate(request.dueAt)}` : ''}
+                  </p>
+                  {files.length > 0 ? (
+                    <>
+                      {files.some((file) => file.state !== 'refused') ? (
+                        <p className="mt-3 text-sm font-medium">
+                          You have sent this. The request stays here until the
+                          organisation closes it.
+                        </p>
+                      ) : null}
+                      <SentFiles files={files} />
+                    </>
+                  ) : null}
+                  <EvidenceUpload
+                    applicationId={view.id}
+                    fulfilsRequestId={request.id}
+                    inputId={`request-file-${request.id}`}
+                    applicationSent={!view.canSend}
+                    label={
+                      files.length > 0 ? 'Send another file' : 'File for this request'
+                    }
+                  />
+                </li>
+              );
+            })}
           </ul>
         )}
       </section>
@@ -128,9 +187,27 @@ export default async function ApplicantApplicationPage({
         <EvidenceUpload
           applicationId={view.id}
           inputId="evidence-file"
+          applicationSent={!view.canSend}
           label="Upload supporting evidence"
         />
       </section>
+
+      {view.sentFiles.length === 0 || otherFiles.length > 0 ? (
+        <section className="mt-8" aria-labelledby="sent-files">
+          <h2 id="sent-files" className="text-lg font-semibold">
+            {otherFiles.length < view.sentFiles.length
+              ? 'Other documents you have sent'
+              : 'Documents you have sent'}
+          </h2>
+          {otherFiles.length === 0 ? (
+            <p className="text-muted-foreground mt-2">
+              You have not sent any documents from this account.
+            </p>
+          ) : (
+            <SentFiles files={otherFiles} />
+          )}
+        </section>
+      ) : null}
 
       <section className="mt-8" aria-labelledby="shared-notes">
         <h2 id="shared-notes" className="text-lg font-semibold">

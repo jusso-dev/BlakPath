@@ -1059,13 +1059,16 @@ export async function transitionApplication(
     });
     throw error;
   }
-  if (applied.to === 'in_review') {
-    const ctx = requireTenantContext();
+  const ctx = requireTenantContext();
+  // Staff who send one in for somebody are already working on it.
+  const arrived =
+    applied.to === 'submitted' && applied.row.applicantUserId === ctx.userId;
+  if (applied.to === 'in_review' || arrived) {
     await notifyWorkflowEvent({
       organisationId: ctx.organisationId,
       correlationId: ctx.correlationId,
       event: {
-        kind: 'review_needed',
+        kind: arrived ? 'submitted' : 'review_needed',
         applicationId: id,
         actorUserId: ctx.userId,
       },

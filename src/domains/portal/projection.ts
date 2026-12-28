@@ -44,6 +44,25 @@ const OUTCOME_LABELS = {
   deferred: 'The organisation recorded that this application is deferred.',
 } as const;
 
+/** Before the application is sent, the organisation has not been told of it. */
+const ADDED_LABEL = 'Added to your application';
+
+const SENT_FILE_LABELS = {
+  checking: 'Being checked for safety',
+  received: 'Received by the organisation',
+  refused: 'Could not be accepted. Please send a different copy.',
+} as const;
+
+export type SentFileState = keyof typeof SENT_FILE_LABELS;
+
+/** An upload that never finished has no state, because it was not sent. */
+const SENT_FILE_STATES: Record<string, SentFileState | undefined> = {
+  quarantined: 'checking',
+  clean: 'received',
+  infected: 'refused',
+  rejected: 'refused',
+};
+
 export type RecordedOutcome = keyof typeof OUTCOME_LABELS;
 
 export interface PortalApplicationSource {
@@ -51,6 +70,7 @@ export interface PortalApplicationSource {
   readonly reference: string;
   readonly applicantName: string;
   readonly applicantUserId: string | null;
+  readonly createdByUserId: string | null;
   readonly status: string;
 }
 
@@ -75,6 +95,15 @@ export interface PortalRequestSource {
   readonly description: string;
   readonly status: string;
   readonly dueAt: Date | null;
+  readonly createdAt: Date;
+}
+
+/** A file this person sent from their own account. */
+export interface PortalFileSource {
+  readonly id: string;
+  readonly fileName: string;
+  readonly status: string;
+  readonly fulfilsRequestId: string | null;
   readonly createdAt: Date;
 }
 
@@ -106,6 +135,16 @@ export interface ApplicantOpenRequest {
   readonly askedAt: string;
 }
 
+export interface ApplicantSentFile {
+  readonly id: string;
+  readonly fileName: string;
+  readonly sentAt: string;
+  /** The request it was sent for, if it was sent for one. */
+  readonly requestId: string | null;
+  readonly state: SentFileState;
+  readonly stateLabel: string;
+}
+
 export interface ApplicantRecordedOutcome {
   readonly outcome: RecordedOutcome;
   readonly label: string;
@@ -122,7 +161,10 @@ export interface ApplicantPortalView {
   readonly timeline: readonly ApplicantTimelineEntry[];
   readonly sharedNotes: readonly ApplicantSharedNote[];
   readonly openRequests: readonly ApplicantOpenRequest[];
+  readonly sentFiles: readonly ApplicantSentFile[];
   readonly outcome: ApplicantRecordedOutcome | null;
+  /** They started it themselves and have not sent it. Staff send their own. */
+  readonly canSend: boolean;
   readonly canWithdraw: boolean;
 }
 
@@ -181,10 +223,13 @@ export function projectApplicantPortal(input: {
   readonly history: readonly PortalHistorySource[];
   readonly notes: readonly PortalNoteSource[];
   readonly requests: readonly PortalRequestSource[];
+  readonly files: readonly PortalFileSource[];
   readonly decisions: readonly PortalDecisionSource[];
 }): ApplicantPortalView | null {
   if (input.application.applicantUserId !== input.actorUserId) return null;
   const status = input.application.status;
+  const canSend =
+    status === 'draft' && input.application.createdByUserId === input.actorUserId;
   const timeline = [...input.history]
     .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
     .map((entry) => ({
@@ -218,7 +263,25 @@ export function projectApplicantPortal(input: {
         dueAt: request.dueAt ? request.dueAt.toISOString() : null,
         askedAt: request.createdAt.toISOString(),
       })),
+    sentFiles: [...input.files]
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+      .flatMap((file) => {
+        const state = SENT_FILE_STATES[file.status];
+        if (!state) return [];
+        return [
+          {
+            id: file.id,
+            fileName: file.fileName,
+            sentAt: file.createdAt.toISOString(),
+            requestId: file.fulfilsRequestId,
+            state,
+            stateLabel:
+              state === 'received' && canSend ? ADDED_LABEL : SENT_FILE_LABELS[state],
+          },
+        ];
+      }),
     outcome: latestOutcome(input.decisions),
+    canSend,
     canWithdraw: isApplicationStatus(status) && ACTIVE_STATUSES.has(status),
   };
 }

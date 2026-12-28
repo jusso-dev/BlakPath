@@ -71,6 +71,19 @@ function ids(event: WorkflowEvent, audience: CaseAudience = teamCase): string[] 
 }
 
 describe('workflow notification audience', () => {
+  it('tells intake staff who can open it that an application arrived', () => {
+    expect(
+      ids(
+        {
+          kind: 'submitted',
+          applicationId: APPLICATION_ID,
+          actorUserId: 'applicant-user',
+        },
+        { applicantUserId: 'applicant-user', assigneeUserIds: [], teamMemberUserIds: [] },
+      ),
+    ).toEqual(['intake']);
+  });
+
   it('tells the assignee about an assignment when they can read the case', () => {
     const planned = planWorkflowNotifications(
       {

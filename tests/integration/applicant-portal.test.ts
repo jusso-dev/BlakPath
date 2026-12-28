@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { AuthorizationError } from '@/lib/permissions/errors';
 
@@ -100,6 +100,75 @@ integration('applicant portal boundaries', () => {
     await runtime?.sqlClient.end({ timeout: 5 });
   });
 
+  /** The applicant sends their case, having uploaded a file that was refused. */
+  async function sendOwnApplication(ownId: string, otherId: string) {
+    const { applications, db, portal, schema, tenancy } = runtime;
+    const [membershipId, roleId] = [randomUUID(), randomUUID()];
+    await db
+      .insert(schema.memberships)
+      .values({
+        id: membershipId,
+        organisationId,
+        userId: staffUserId,
+        status: 'active',
+      });
+    await db
+      .insert(schema.roles)
+      .values({ id: roleId, organisationId, slug: 'intake', name: 'Intake' });
+    await db.insert(schema.rolePermissions).values(
+      ['application:read-any', 'application:update-intake'].map((permissionKey) => ({
+        roleId,
+        permissionKey,
+      })),
+    );
+    await db.insert(schema.membershipRoles).values({ membershipId, roleId });
+    const file = (fileName: string, userId: string, change: object = {}) => ({
+      organisationId,
+      applicationId: ownId,
+      uploadedByUserId: userId,
+      fileName,
+      declaredContentType: 'application/pdf',
+      sizeBytes: 10,
+      status: 'infected' as const,
+      ...change,
+    });
+    await db.insert(schema.evidence).values([
+      file('mine.pdf', applicantUserId),
+      file('from-staff.pdf', staffUserId),
+      file('received.pdf', applicantUserId, {
+        receiptChannel: 'email',
+        receivedOn: '2026-09-01',
+      }),
+      file('another-case.pdf', applicantUserId, { applicationId: otherId }),
+      file('disposed.pdf', applicantUserId, { anonymisedAt: new Date() }),
+    ]);
+
+    const asApplicant = <T>(work: () => Promise<T>) =>
+      tenancy.runWithTenantContext(applicantContext, work);
+    const before = await asApplicant(() => portal.getApplicantPortal(ownId));
+    await expect(
+      asApplicant(() => applications.transitionApplication(otherId, 'submit')),
+    ).rejects.toBeInstanceOf(AuthorizationError);
+    await asApplicant(() => applications.transitionApplication(ownId, 'submit'));
+    const after = await asApplicant(() => portal.getApplicantPortal(ownId));
+    const told = await db
+      .select({ type: schema.notifications.type })
+      .from(schema.notifications)
+      .where(
+        and(
+          eq(schema.notifications.organisationId, organisationId),
+          eq(schema.notifications.userId, staffUserId),
+        ),
+      );
+    return {
+      before: before.canSend,
+      after: after.canSend,
+      status: after.status,
+      files: after.sentFiles.map(({ fileName, state }) => [fileName, state]),
+      told: told.map(({ type }) => type),
+    };
+  }
+
   it('blocks an applicant until public applications are open, then keeps them on their own case', async () => {
     const staffWhileClosed = await runtime.tenancy.runWithTenantContext(
       staffContext,
@@ -179,6 +248,15 @@ integration('applicant portal boundaries', () => {
         runtime.applications.transitionApplication(staffWhileClosed.id, 'withdraw'),
       ),
     ).rejects.toBeInstanceOf(AuthorizationError);
+
+    const seen = await sendOwnApplication(own.id, staffWhileClosed.id);
+    expect(seen).toEqual({
+      before: true,
+      after: false,
+      status: 'submitted',
+      files: [['mine.pdf', 'refused']],
+      told: ['workflow.submitted'],
+    });
 
     const withdrawn = await runtime.tenancy.runWithTenantContext(applicantContext, () =>
       runtime.applications.transitionApplication(own.id, 'withdraw'),

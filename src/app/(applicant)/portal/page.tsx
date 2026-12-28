@@ -20,7 +20,7 @@ export default async function ApplicantPortalPage() {
       <h1 className="text-2xl font-semibold tracking-tight">Your applications</h1>
       <p className="text-muted-foreground mt-2 max-w-2xl">
         These are applications linked to your account with this organisation. The status
-        is what a person there recorded. BlakPath does not estimate timing or predict an
+        is the latest step recorded. BlakPath does not estimate timing or predict an
         outcome.
       </p>
 

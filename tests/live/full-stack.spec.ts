@@ -76,7 +76,7 @@ async function uploadEvidence(
       mimeType: 'image/png',
       buffer: png,
     });
-    await applicantPage.getByRole('button', { name: 'Upload evidence' }).click();
+    await applicantPage.getByRole('button', { name: 'Send document' }).click();
     await expect(
       applicantPage.getByText(
         'Your file has been sent. It is checked for safety before the organisation can open it.',

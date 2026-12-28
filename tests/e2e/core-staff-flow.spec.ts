@@ -257,7 +257,7 @@ test('a linked applicant uploads evidence into quarantine without download acces
         response.request().method() === 'POST' &&
         /\/api\/evidence\/[0-9a-f-]+\/complete$/.test(response.url()),
     );
-    await applicantPage.getByRole('button', { name: 'Upload evidence' }).click();
+    await applicantPage.getByRole('button', { name: 'Send document' }).click();
     const completed = await completedResponse;
     expect(completed.status()).toBe(200);
     const payload = (await completed.json()) as { evidence: { id: string } };
