@@ -864,9 +864,9 @@ export async function respondAttendee(
  * [now − 2h, now + 7d] (matching the 10,080-minute max lead) and the notify
  * time (start − minutesBefore) has passed. A repeating event is due for each of
  * its dates in turn.
- * Each due reminder notifies every attendee holding a user account via
- * the notification system (which also queues the email copy), then marks the
- * reminder sent so it fires once for that date.
+ * Each due reminder notifies every attendee holding a user account who has not
+ * declined, via the notification system (which also queues the email copy), then
+ * marks the reminder sent so it fires once for that date.
  *
  * Idempotent per (reminder, user, date): each notification carries the dedupe
  * key from `reminderKey`, so a sweep that crashes after
@@ -952,6 +952,7 @@ export async function processReminderSweep(input: {
         and(
           eq(calendarEventAttendees.organisationId, organisationId),
           eq(calendarEventAttendees.eventId, item.eventId),
+          ne(calendarEventAttendees.responseStatus, 'declined'),
         ),
       )
       .limit(100);

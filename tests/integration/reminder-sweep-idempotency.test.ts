@@ -203,6 +203,23 @@ integration('reminder sweep idempotency', () => {
       '15 February',
     ]);
 
+    // Someone who declines hears nothing more, unless they change their mind.
+    const declined = await add(
+      'Workshop',
+      '2027-02-24T00:00:00.000Z',
+      'FREQ=DAILY;COUNT=3',
+    );
+    const answer = (responseStatus: string) =>
+      db
+        .update(schema.calendarEventAttendees)
+        .set({ responseStatus })
+        .where(eq(schema.calendarEventAttendees.eventId, declined));
+    expect(await sweep('2027-02-23T23:05:00.000Z')).toBe(1);
+    await answer('declined');
+    expect(await sweep('2027-02-24T23:05:00.000Z')).toBe(0);
+    await answer('tentative');
+    expect(await sweep('2027-02-25T23:05:00.000Z')).toBe(1);
+
     // Reminded of 11 am, then it moves to 11.30 am.
     const moved = await add('Sitting', '2027-03-01T00:00:00.000Z');
     expect(await sweep('2027-02-28T23:05:00.000Z')).toBe(1);
