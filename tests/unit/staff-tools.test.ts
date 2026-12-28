@@ -2,7 +2,12 @@ import { describe, expect, it } from 'vitest';
 import { CONSENT_READ_PERMISSIONS } from '@/domains/consent/permissions';
 import { parseApplicationImportLines } from '@/domains/imports/parse-lines';
 import { REPRESENTATIVE_LIST_PERMISSIONS } from '@/domains/representatives/permissions';
-import { STAFF_TOOL_LINKS, visibleStaffTools } from '@/lib/navigation/staff-tools';
+import {
+  staffHome,
+  staffMenu,
+  STAFF_TOOL_LINKS,
+  visibleStaffTools,
+} from '@/lib/navigation/staff-tools';
 import { permissionsForRole } from '@/lib/permissions/roles';
 
 function labelsFor(slug: Parameters<typeof permissionsForRole>[0]): string[] {
@@ -37,6 +42,29 @@ describe('staff tool navigation', () => {
     expect(labelsFor('applicant')).not.toContain('Representatives');
     expect(labelsFor('platform-operator')).toEqual([]);
     expect(visibleStaffTools(new Set())).toEqual([]);
+  });
+
+  it('starts each role on a page they can open', () => {
+    const home = (slug: Parameters<typeof permissionsForRole>[0]) =>
+      staffHome(new Set(permissionsForRole(slug)));
+    expect(home('organisation-admin')).toBe('/dashboard');
+    expect(home('committee-member')).toBe('/dashboard');
+    for (const slug of [
+      'case-officer',
+      'genealogy-officer',
+      'elder-cultural-authority',
+    ] as const) {
+      expect(home(slug)).toBe('/applications');
+    }
+    // Nothing but their own account.
+    expect(staffHome(new Set())).toBe('/settings/security');
+    const elder = staffMenu(new Set(permissionsForRole('elder-cultural-authority')));
+    expect(elder.primary.map(({ label }) => label)).toEqual([
+      'Applications',
+      'Board',
+      'Meetings',
+      'Settings',
+    ]);
   });
 
   it('uses the same permission lists as the services', () => {
