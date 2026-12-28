@@ -202,4 +202,115 @@ integration('cancelling a meeting', () => {
     ).rejects.toMatchObject(refused);
     expect(await run(() => meetings.listAgenda(id))).toHaveLength(1);
   });
+
+  it('changes a meeting without undoing what a colleague changed', async () => {
+    const id = await meeting();
+    const { meetings } = runtime;
+    const update = (input: Parameters<typeof meetings.updateMeeting>[1]) =>
+      run(() => meetings.updateMeeting(id, input));
+    const opened = await run(() => meetings.getMeeting(id));
+    // As the page sends them: times as text.
+    const seen = {
+      scheduledStart: opened.scheduledStart.toISOString(),
+      scheduledEnd: null,
+    };
+    const later = inDays(9);
+    const moved = await update({
+      scheduledStart: later,
+      scheduledEnd: new Date(later.getTime() + 3_600_000),
+      expected: seen,
+    });
+    expect(moved.scheduledStart).toEqual(later);
+    await expect(
+      update({ scheduledStart: inDays(3), expected: seen }),
+    ).rejects.toMatchObject({ code: 'CONCURRENCY_CONFLICT', status: 409 });
+    // A different field is not a clash, and leaves the new time alone.
+    const renamed = await update({
+      title: 'Special sitting',
+      location: 'Hall',
+      expected: { title: 'Sitting', location: null },
+    });
+    expect(renamed).toMatchObject({
+      title: 'Special sitting',
+      location: 'Hall',
+      scheduledStart: later,
+    });
+    // The end is checked against the new start, wherever each came from.
+    await expect(update({ scheduledStart: inDays(20) })).rejects.toMatchObject({
+      name: 'ZodError',
+    });
+    await expect(
+      update({ scheduledStart: null as unknown as string }),
+    ).rejects.toMatchObject({ name: 'ZodError' });
+    expect((await update({ scheduledEnd: null, location: '' })).location).toBeNull();
+
+    await run(() => meetings.recordMinutes(id, { minutes: 'Heard.' }));
+    await expect(update({ title: 'Too late' })).rejects.toMatchObject({
+      code: 'MEETING_HELD',
+    });
+    const off = await meeting();
+    await cancel(off);
+    await expect(
+      run(() => meetings.updateMeeting(off, { title: 'Back on' })),
+    ).rejects.toMatchObject({ code: 'POLICY_DENIED' });
+    await expect(
+      run(() => meetings.updateMeeting(id, { title: 'No' }), ['meeting:agenda-manage']),
+    ).rejects.toMatchObject({ name: 'AuthorizationError' });
+  });
+
+  it('tells the committee when a coming meeting is moved or cancelled', async () => {
+    const { schema, db, meetings } = runtime;
+    const member = async (permissionKey: string, status: 'active' | 'suspended') => {
+      const [id, membershipId, roleId] = [randomUUID(), randomUUID(), randomUUID()];
+      await db.insert(schema.users).values({
+        id,
+        name: 'Member',
+        email: `committee-${id.slice(0, 8)}@example.test`,
+        emailVerified: true,
+      });
+      await db
+        .insert(schema.memberships)
+        .values({ id: membershipId, organisationId, userId: id, status });
+      await db.insert(schema.roles).values({
+        id: roleId,
+        organisationId,
+        slug: `role-${roleId.slice(0, 8)}`,
+        name: 'Role',
+        isSystem: false,
+      });
+      await db.insert(schema.rolePermissions).values({ roleId, permissionKey });
+      await db.insert(schema.membershipRoles).values({ membershipId, roleId });
+      return id;
+    };
+    const voter = await member('decision:vote', 'active');
+    await member('decision:vote', 'suspended');
+    await member('application:read-own', 'active');
+    const told = async () =>
+      (
+        await db
+          .select({
+            userId: schema.notifications.userId,
+            type: schema.notifications.type,
+            body: schema.notifications.body,
+          })
+          .from(schema.notifications)
+          .where(eq(schema.notifications.organisationId, organisationId))
+          .orderBy(schema.notifications.createdAt)
+      ).map((row) => [row.userId, row.type, row.body?.includes('Hall')]);
+
+    const id = await meeting();
+    const update = (input: Parameters<typeof meetings.updateMeeting>[1]) =>
+      run(() => meetings.updateMeeting(id, input));
+    await update({ title: 'Renamed only' });
+    await update({ title: 'Renamed only' });
+    expect(await told()).toEqual([]);
+    await update({ location: 'Hall' });
+    await cancel(id);
+    await cancel(id);
+    await cancel(await meeting(-7));
+    expect(await told()).toEqual([
+      [voter, 'meeting.changed', true],
+      [voter, 'meeting.cancelled', false],
+    ]);
+  });
 });

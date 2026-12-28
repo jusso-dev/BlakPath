@@ -20,6 +20,7 @@ import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { parseRrule } from '@/domains/calendar/recurrence';
+import { toLocalDateTimeInput } from '@/lib/calendar/date-input';
 
 export interface CalendarDetailStaffOption {
   userId: string;
@@ -85,14 +86,6 @@ const REMINDER_PRESETS = [
   { minutes: 2880, label: '2 days before' },
   { minutes: 10080, label: '1 week before' },
 ] as const;
-
-function toLocalDateTimeInput(iso: string | null | undefined): string {
-  if (!iso) return '';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '';
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
 
 export function formatReminderLead(minutes: number): string {
   if (minutes === 0) return 'At event start';

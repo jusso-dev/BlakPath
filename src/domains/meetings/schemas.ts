@@ -17,6 +17,37 @@ export const createMeetingSchema = z
   });
 export type CreateMeetingInput = z.input<typeof createMeetingSchema>;
 
+/** Change a meeting's title, time or place. Whatever is left out stays as it is. */
+export const updateMeetingSchema = z
+  .object({
+    title: z.string().trim().min(1).max(200).optional(),
+    // Not a bare coerce: that reads null as 1 January 1970.
+    scheduledStart: z.union([z.string(), z.date()]).pipe(z.coerce.date()).optional(),
+    scheduledEnd: z.coerce.date().nullable().optional(),
+    location: z.string().trim().max(300).nullable().optional(),
+    /**
+     * What the person saw before editing. If any of these no longer holds, someone
+     * else changed it and the update is refused.
+     */
+    expected: z
+      .object({
+        title: z.string().optional(),
+        scheduledStart: z.coerce.date().optional(),
+        scheduledEnd: z.coerce.date().nullable().optional(),
+        location: z.string().nullable().optional(),
+      })
+      .optional(),
+  })
+  .refine(
+    (v) =>
+      v.title !== undefined ||
+      v.scheduledStart !== undefined ||
+      v.scheduledEnd !== undefined ||
+      v.location !== undefined,
+    { message: 'Provide at least one field to update.' },
+  );
+export type UpdateMeetingInput = z.input<typeof updateMeetingSchema>;
+
 /** Add an application to a meeting agenda. */
 export const addAgendaItemSchema = z.object({
   applicationId: z.uuid(),

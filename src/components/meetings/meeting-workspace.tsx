@@ -6,6 +6,7 @@ import {
   CaseGovernanceWorkspace,
   type CaseGovernanceWorkspaceProps,
 } from '@/components/applications/case-governance-workspace';
+import { MeetingDetailsForm } from '@/components/meetings/meeting-details-form';
 import { Alert } from '@/components/ui/alert';
 import { COMMITTEE_STATUSES } from '@/domains/applications/workflow';
 import { Button } from '@/components/ui/button';
@@ -61,6 +62,7 @@ export interface MeetingWorkspaceProps {
   attendance: Array<{ userId: string; present: boolean; note: string | null }>;
   currentUserId: string;
   permissions: {
+    /** Change its details, or cancel it. */
     cancel: boolean;
     agenda: boolean;
     declareConflict: boolean;
@@ -116,6 +118,7 @@ export function MeetingWorkspace({
   const [message, setMessage] = useState<string | null>(null);
   const [chosenCaseId, setChosenCaseId] = useState('');
   const [confirmCancel, setConfirmCancel] = useState(false);
+  const [changing, setChanging] = useState(false);
   const cancelled = meeting.status === 'cancelled';
   const [draft, setDraft] = useState<MinutesDraft | null>(null);
   const saved = draft?.savedOver !== undefined;
@@ -236,6 +239,19 @@ export function MeetingWorkspace({
             </h1>
           </div>
           <div className="flex flex-wrap gap-2 print:hidden">
+            {permissions.cancel && !cancelled && !changing ? (
+              <Button
+                type="button"
+                variant="outline"
+                disabled={!hydrated || busy !== null}
+                onClick={() => {
+                  setMessage(null);
+                  setChanging(true);
+                }}
+              >
+                Change details
+              </Button>
+            ) : null}
             {permissions.cancel && !cancelled && !confirmCancel ? (
               <Button
                 type="button"
@@ -266,6 +282,24 @@ export function MeetingWorkspace({
           Its cases need another meeting. The agenda below is kept as a record.
         </Alert>
       ) : null}
+      {changing && !cancelled ? (
+        <MeetingDetailsForm
+          meetingId={meeting.id}
+          saved={{
+            title: meeting.title,
+            scheduledStart: meeting.scheduledStart,
+            scheduledEnd: meeting.scheduledEnd,
+            location: meeting.location,
+          }}
+          onDone={(saved) => {
+            setChanging(false);
+            if (saved) {
+              setError(null);
+              setMessage(saved);
+            }
+          }}
+        />
+      ) : null}
       {confirmCancel && !cancelled ? (
         <section
           aria-labelledby="cancel-meeting-heading"
@@ -277,7 +311,7 @@ export function MeetingWorkspace({
           <p className="text-sm">
             It stays on the calendar, marked as cancelled, and this cannot be undone. Its
             cases go back to being ready for the committee, unless they are on another
-            meeting or have a vote open. Nobody is told automatically.
+            meeting or have a vote open. Committee members get a notice.
           </p>
           <div className="flex flex-wrap gap-2">
             <Button
