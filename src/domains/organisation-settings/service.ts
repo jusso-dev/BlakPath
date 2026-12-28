@@ -11,6 +11,7 @@ import {
 import { currentScope } from '@/db/tenant-db';
 import { recordAudit } from '@/domains/audit/service';
 import type { AuditAction } from '@/domains/audit/events';
+import { ConcurrencyConflictError } from '@/lib/concurrency/error';
 import { logger } from '@/lib/observability/logger';
 import { requirePermission, subjectFromContext } from '@/lib/permissions/check';
 import { AuthorizationError } from '@/lib/permissions/errors';
@@ -47,6 +48,8 @@ import {
  * PRODUCT INVARIANT: settings configure guidance and presentation. They never
  * score, rank, predict, approve or reject Aboriginality.
  */
+
+const CHANGED_ELSEWHERE = 'Someone else changed this setting after you opened it.';
 
 type SettingsRow = typeof organisationSettings.$inferSelect;
 type DomainRow = typeof organisationDomains.$inferSelect;
@@ -168,42 +171,42 @@ export async function updateOrganisationSetting(
   const input = updateSettingsSchema.parse(raw);
   const next = parseFieldValue(input.field, input.value);
   const scope = currentScope();
-  const existing = await loadSettingsRow();
-  const beforeRaw = existing ? storedRaw(existing, input.field) : null;
-  const beforeParsed = readStored(input.field, beforeRaw);
-  const beforeUnreadable = beforeRaw != null && beforeParsed === null;
-  if (
-    existing &&
-    !beforeUnreadable &&
-    canonicalJson(beforeParsed) === canonicalJson(next)
-  ) {
-    return toSettingsView(existing);
-  }
-  if (!existing && next === null) {
-    return toSettingsView(undefined);
-  }
 
   const written = await scope.db.transaction(async (tx) => {
-    const row = existing
-      ? must(
-          (
-            await tx
-              .update(organisationSettings)
-              .set(columnPatch(input.field, next))
-              .where(scope.where(organisationSettings.organisationId))
-              .returning()
-          )[0],
-          'organisation settings',
-        )
-      : must(
-          (
-            await tx
-              .insert(organisationSettings)
-              .values(scope.insertValues(columnPatch(input.field, next)))
-              .returning()
-          )[0],
-          'organisation settings',
-        );
+    // Locked, so the value compared here is still the value being replaced.
+    const [existing] = await tx
+      .select()
+      .from(organisationSettings)
+      .where(scope.where(organisationSettings.organisationId))
+      .limit(1)
+      .for('update');
+    const beforeRaw = existing ? storedRaw(existing, input.field) : null;
+    const beforeParsed = readStored(input.field, beforeRaw);
+    const beforeUnreadable = beforeRaw != null && beforeParsed === null;
+    if (!beforeUnreadable && canonicalJson(beforeParsed) === canonicalJson(next)) {
+      return existing;
+    }
+    if (
+      input.expected !== undefined &&
+      canonicalJson(input.expected) !== canonicalJson(beforeParsed)
+    ) {
+      throw new ConcurrencyConflictError(CHANGED_ELSEWHERE);
+    }
+
+    const patch = columnPatch(input.field, next);
+    const [row] = existing
+      ? await tx
+          .update(organisationSettings)
+          .set(patch)
+          .where(scope.where(organisationSettings.organisationId))
+          .returning()
+      : await tx
+          .insert(organisationSettings)
+          .values(scope.insertValues(patch))
+          .onConflictDoNothing({ target: organisationSettings.organisationId })
+          .returning();
+    // No row to lock yet, and someone else created it first.
+    if (!row) throw new ConcurrencyConflictError(CHANGED_ELSEWHERE);
 
     await recordAudit(
       {

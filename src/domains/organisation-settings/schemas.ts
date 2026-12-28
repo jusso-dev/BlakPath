@@ -172,6 +172,11 @@ export const updateSettingsSchema = z
   .object({
     field: z.enum(SETTINGS_FIELDS),
     value: z.unknown().nullable(),
+    /**
+     * The saved value the page started from; `null` if nothing was saved. If the
+     * field has changed since, the save is refused. Omit to replace it regardless.
+     */
+    expected: z.unknown().optional(),
   })
   .strict();
 

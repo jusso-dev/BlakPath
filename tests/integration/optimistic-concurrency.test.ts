@@ -361,6 +361,52 @@ integration('optimistic concurrency', () => {
     }
   });
 
+  it("does not let an old page replace a colleague's organisation settings", async () => {
+    const { rt, ctx } = await staffContext();
+    const settings = await import('@/domains/organisation-settings');
+    const admin = { ...ctx, permissions: new Set(['tenant:configure'] as const) };
+    const run = <T>(work: () => Promise<T>) =>
+      rt.tenancy.runWithTenantContext(admin, work);
+    const save = (body: string, expected?: unknown) =>
+      run(() =>
+        settings.updateOrganisationSetting({
+          field: 'consentWording',
+          value: { title: 'Consent', body },
+          ...(expected === undefined ? {} : { expected }),
+        }),
+      );
+    const conflict = { code: 'CONCURRENCY_CONFLICT', status: 409 };
+
+    // Nothing saved yet, and two people save the first wording at once.
+    const started = await Promise.allSettled([save('One', null), save('Two', null)]);
+    assertOneConflict(started);
+    const first = (await run(settings.getOrganisationSettings)).consentWording;
+
+    const agreed = await save('Agreed wording', first);
+    await expect(save('Old page', first)).rejects.toMatchObject(conflict);
+    const kept = (await run(settings.getOrganisationSettings)).consentWording;
+    expect(kept).toEqual({ title: 'Consent', body: 'Agreed wording' });
+    expect(agreed.consentWording).toEqual(kept);
+
+    // Another section is not a change to this one.
+    await run(() =>
+      settings.updateOrganisationSetting({
+        field: 'branding',
+        value: { primaryColor: '#1B4D3E' },
+        expected: null,
+      }),
+    );
+    // Key order is not a difference, and two saves at once let one through.
+    const seen = { body: 'Agreed wording', title: 'Consent' };
+    assertOneConflict(
+      await Promise.allSettled([save('Three', seen), save('Four', seen)]),
+    );
+    // Saving what is already there is fine, and so is a caller that does not check.
+    const latest = (await run(settings.getOrganisationSettings)).consentWording;
+    await save(latest?.body ?? '', first);
+    expect((await save('Unchecked')).consentWording?.body).toBe('Unchecked');
+  });
+
   it('lets one review finalise and one decision finalise win', async () => {
     const { rt, ctx } = await staffContext();
     const application = await rt.tenancy.runWithTenantContext(ctx, () =>

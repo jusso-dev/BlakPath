@@ -34,7 +34,7 @@ export function SavedElsewhere({
   onDiscard,
   children,
 }: {
-  what: 'form' | 'template';
+  what: 'form' | 'template' | 'section';
   overtaken: boolean;
   onDiscard: () => void;
   /** The newer saved copy. */
