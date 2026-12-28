@@ -10,6 +10,12 @@
  * the prefixed value.
  */
 
+/**
+ * Starts every CSV file a person downloads. Without it Excel on Windows reads
+ * UTF-8 as an older encoding, and a name such as "Yolŋu" opens as "YolÅ‹u".
+ */
+export const CSV_BOM = '\uFEFF';
+
 export type CsvCell = string | number | boolean | Date | null | undefined;
 
 /** Leading characters spreadsheets treat as the start of a formula. */

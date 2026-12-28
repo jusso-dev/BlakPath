@@ -2,7 +2,7 @@ import { and, count, desc, eq, gte, like, lte, or, sql, type SQL } from 'drizzle
 import { z } from 'zod';
 import { auditEvents, users } from '@/db/schema';
 import { currentScope } from '@/db/tenant-db';
-import { toCsv, type CsvCell } from '@/domains/reporting/csv';
+import { CSV_BOM, toCsv, type CsvCell } from '@/domains/reporting/csv';
 import { requireTenantContext } from '@/lib/tenancy/context';
 import { hasPermission, subjectFromContext } from '@/lib/permissions/check';
 import { AuthorizationError } from '@/lib/permissions/errors';
@@ -328,7 +328,7 @@ export function auditEventsToCsv(rows: readonly AuditLogRow[]): string {
     metaCell(row.beforeMeta),
     metaCell(row.afterMeta),
   ]);
-  return `\uFEFF${toCsv(AUDIT_CSV_HEADERS, body)}`;
+  return CSV_BOM + toCsv(AUDIT_CSV_HEADERS, body);
 }
 
 /**

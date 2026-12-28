@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import type * as QueuesModule from '@/lib/queues';
 import type * as S3Module from '@/lib/storage/s3';
@@ -218,7 +219,10 @@ integration('export lifecycle', () => {
     expect(upload?.lifecycle).toBe('export');
     // Bound to the tenant, so the object is sealed with the tenant CMK.
     expect(upload?.organisationId).toBe(orgId);
-    expect(upload?.csv.split('\r\n')[0]).toBe(
+    // Excel needs the mark at the very start to read names correctly.
+    expect(upload?.csv.startsWith('\uFEFF')).toBe(true);
+    expect(upload?.csv.lastIndexOf('\uFEFF')).toBe(0);
+    expect(upload?.csv.slice(1).split('\r\n')[0]).toBe(
       reporting.REPORT_COLUMNS.applications.join(','),
     );
     expect(upload?.csv).toContain('"Test, ""One"""');
@@ -278,5 +282,36 @@ integration('export lifecycle', () => {
       'export.failed',
       'export.generated',
     ]);
+  });
+
+  it('marks the destruction register download as UTF-8 for Excel', async () => {
+    const { db, sqlClient } = await import('@/db/client');
+    const { organisations } = await import('@/db/schema');
+    const { runWithTenantContext } = await import('@/lib/tenancy/context');
+    const { exportDestructionRegister } = await import('@/domains/retention');
+    const { DESTRUCTION_REGISTER_COLUMNS } = await import('@/domains/retention/register');
+    closeDatabase = () => sqlClient.end({ timeout: 5 });
+    // Left behind: its audit entry is append-only.
+    const id = randomUUID();
+    await db.insert(organisations).values({
+      id,
+      legalName: 'Destruction Register Organisation',
+      slug: `destruction-register-${id.slice(0, 8)}`,
+      status: 'active',
+    });
+    const csv = await runWithTenantContext(
+      {
+        organisationId: id,
+        userId: id,
+        membershipId: id,
+        permissions: new Set(['retention:manage']),
+        roles: ['integration-tester'],
+        sessionId: id,
+        correlationId: id,
+        requestId: id,
+      },
+      () => exportDestructionRegister(),
+    );
+    expect(csv).toBe(`\uFEFF${DESTRUCTION_REGISTER_COLUMNS.join(',')}\r\n`);
   });
 });

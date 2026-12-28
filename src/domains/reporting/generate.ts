@@ -26,7 +26,7 @@ import { logger } from '@/lib/observability/logger';
 import { openApplicationRows } from '@/lib/encryption/tenant-fields';
 import { EXPORT_TTL_DAYS } from '@/lib/storage/lifecycle';
 import { EVIDENCE_BUCKET, objectKey, uploadObjectStream } from '@/lib/storage/s3';
-import { toCsvLine, type CsvCell } from './csv';
+import { CSV_BOM, toCsvLine, type CsvCell } from './csv';
 import { REPORT_COLUMNS, isReportType, type ReportType } from './reports';
 import {
   exportRange,
@@ -212,13 +212,13 @@ function reportRows(
   );
 }
 
-/** Serialise a header + streamed rows as CSV, counting data rows as they pass. */
+/** Serialise a header + streamed rows as a CSV file, counting data rows as they pass. */
 export async function* csvStream(
   headers: readonly string[],
   rows: AsyncIterable<ReadonlyArray<CsvCell>>,
   counter: { rows: number },
 ): AsyncGenerator<string> {
-  yield toCsvLine(headers);
+  yield CSV_BOM + toCsvLine(headers);
   for await (const row of rows) {
     counter.rows += 1;
     yield toCsvLine(row);
