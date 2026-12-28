@@ -183,7 +183,12 @@ function CloudTrailSection({ overview }: { overview: KeyCustodyOverview }) {
         </p>
       )}
       <p className="text-muted-foreground mt-3 text-sm">From the AWS CLI:</p>
-      <pre className="bg-surface-muted mt-1 overflow-x-auto rounded-md p-3 text-xs">
+      <pre
+        tabIndex={0}
+        role="region"
+        aria-label="AWS CLI command"
+        className="bg-surface-muted mt-1 overflow-x-auto rounded-md p-3 text-xs"
+      >
         <code>{trail.cliCommand}</code>
       </pre>
     </div>
@@ -200,7 +205,12 @@ function HistorySection({ overview }: { overview: KeyCustodyOverview }) {
       {overview.history.length === 0 ? (
         <p className="mt-3 text-sm">No key events are recorded yet.</p>
       ) : (
-        <div className="mt-3 overflow-x-auto">
+        <div
+          tabIndex={0}
+          role="region"
+          aria-label="Key change history"
+          className="mt-3 overflow-x-auto"
+        >
           <table className="w-full text-left text-sm">
             <thead className="text-muted-foreground">
               <tr className="border-border border-b">

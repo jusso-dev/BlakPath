@@ -7,7 +7,7 @@ import { Button } from '@/components/ui/button';
  *
  * A single primary navigation landmark with an accessible label, plus a clear
  * sign-in call to action. No client JavaScript — links only — to stay
- * low-bandwidth and resilient.
+ * low-bandwidth and resilient. On phones only Sign in fits; the footer has the rest.
  */
 function SiteHeader() {
   return (
@@ -21,10 +21,10 @@ function SiteHeader() {
         </Link>
 
         <nav aria-label="Primary" className="flex items-center gap-1 sm:gap-2">
-          <Button asChild variant="ghost" size="sm">
+          <Button asChild variant="ghost" size="sm" className="hidden sm:inline-flex">
             <Link href="/organisations">Find an organisation</Link>
           </Button>
-          <Button asChild variant="ghost" size="sm">
+          <Button asChild variant="ghost" size="sm" className="hidden sm:inline-flex">
             <Link href="/verify">Verify a certificate</Link>
           </Button>
           <Button asChild variant="primary" size="sm">

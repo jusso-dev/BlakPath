@@ -1,11 +1,18 @@
-import { and, count, desc, eq, isNull } from 'drizzle-orm';
+import { and, count, desc, eq, inArray, isNull } from 'drizzle-orm';
 import { uuidv7 } from 'uuidv7';
-import { memberships, notifications } from '@/db/schema';
+import {
+  decisions,
+  evidence,
+  evidenceRequests,
+  memberships,
+  notifications,
+} from '@/db/schema';
 import { currentScope, scopeFor } from '@/db/tenant-db';
 import { expectRow } from '@/db/expect-row';
 import { AuthorizationError } from '@/lib/permissions/errors';
 import { requireTenantContext } from '@/lib/tenancy/context';
 import { addJob, QueueName } from '@/lib/queues';
+import { noticeHref } from './links';
 import { wantsNotificationEmail } from './workflow';
 export { renderNotificationEmail } from './templates';
 
@@ -27,15 +34,11 @@ export type NotificationRow = typeof notifications.$inferSelect;
 /** Safe, user-facing projection. Never exposes tenant or recipient identifiers. */
 export type NotificationListItem = Pick<
   NotificationRow,
-  | 'id'
-  | 'type'
-  | 'title'
-  | 'body'
-  | 'resourceType'
-  | 'resourceId'
-  | 'readAt'
-  | 'createdAt'
->;
+  'id' | 'type' | 'title' | 'body' | 'readAt' | 'createdAt'
+> & {
+  /** The page it is about, if there is one. */
+  href: string | null;
+};
 
 export interface CreateNotificationInput {
   organisationId: string;
@@ -202,6 +205,33 @@ export async function markEmailed(
     );
 }
 
+/** The case each piece of evidence, evidence request or decision belongs to. */
+async function casesBehind(
+  notices: ReadonlyArray<Pick<NotificationRow, 'resourceType' | 'resourceId'>>,
+): Promise<Map<string, string>> {
+  const scope = currentScope();
+  const found = new Map<string, string>();
+  const tables = {
+    evidence,
+    evidence_request: evidenceRequests,
+    decision: decisions,
+  };
+  for (const [kind, table] of Object.entries(tables)) {
+    const ids = notices.flatMap(({ resourceType, resourceId }) =>
+      resourceType === kind && resourceId ? [resourceId] : [],
+    );
+    if (ids.length === 0) continue;
+    const rows = await scope.db
+      .select({ id: table.id, applicationId: table.applicationId })
+      .from(table)
+      .where(scope.where(table.organisationId, inArray(table.id, ids)));
+    for (const { id, applicationId } of rows) {
+      if (applicationId) found.set(id, applicationId);
+    }
+  }
+  return found;
+}
+
 /**
  * List the current member's notifications in their active tenant. The user id
  * comes only from the verified tenant context, so a browser can never request
@@ -212,7 +242,7 @@ export async function listNotifications(limit = 50): Promise<NotificationListIte
   const scope = currentScope();
   const safeLimit = Math.min(Math.max(Math.floor(limit), 1), 100);
 
-  return scope.db
+  const rows = await scope.db
     .select({
       id: notifications.id,
       type: notifications.type,
@@ -229,6 +259,15 @@ export async function listNotifications(limit = 50): Promise<NotificationListIte
     )
     .orderBy(desc(notifications.createdAt))
     .limit(safeLimit);
+  const cases = await casesBehind(rows);
+  return rows.map(({ resourceType, resourceId, ...row }) => ({
+    ...row,
+    href: noticeHref({
+      resourceType,
+      resourceId,
+      applicationId: cases.get(resourceId ?? '') ?? null,
+    }),
+  }));
 }
 
 /** Count unread notifications for the current member and tenant. */
