@@ -472,10 +472,25 @@ export function MeetingCalendar({
         body: JSON.stringify({
           startAt: to.toISOString(),
           ...(end ? { endAt: end } : {}),
+          // Refused if someone else has moved it since this calendar was loaded.
+          expected: {
+            startAt: current.start,
+            ...(current.end !== undefined ? { endAt: current.end } : {}),
+          },
         }),
       });
       if (res.status === 409) {
-        const data = (await res.json()) as { conflicts?: { title: string }[] };
+        const data = (await res.json()) as {
+          code?: string;
+          conflicts?: { title: string }[];
+        };
+        if (data.code === 'CONCURRENCY_CONFLICT') {
+          setMoveMessage(
+            'Someone else has already changed this event, so it was not moved. Check its new time and move it again if needed.',
+          );
+          router.refresh();
+          return;
+        }
         const names = (data.conflicts ?? []).map((c) => c.title).join(', ');
         setMoveMessage(`Blocked: resource already booked${names ? ` (${names})` : ''}.`);
         return;

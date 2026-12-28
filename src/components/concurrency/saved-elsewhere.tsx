@@ -40,7 +40,7 @@ export function SavedElsewhere({
   onDiscard,
   children,
 }: {
-  what: 'form' | 'template' | 'section' | 'role';
+  what: 'form' | 'template' | 'section' | 'role' | 'event';
   overtaken: boolean;
   /** A save is under way, so it is not yet known which copy will be kept. */
   saving: boolean;

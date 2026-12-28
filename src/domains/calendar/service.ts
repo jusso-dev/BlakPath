@@ -26,6 +26,7 @@ import { currentScope, scopeFor } from '@/db/tenant-db';
 import { expectRow } from '@/db/expect-row';
 import { auditReason } from '@/domains/audit/hash';
 import { recordAudit } from '@/domains/audit/service';
+import { ConcurrencyConflictError } from '@/lib/concurrency/error';
 import { logger } from '@/lib/observability/logger';
 import { requireTenantContext } from '@/lib/tenancy/context';
 import {
@@ -363,6 +364,20 @@ export async function listOccurrences(range: {
   );
 }
 
+/** Whether the event still holds every value the person saw. */
+function stillAsSeen(
+  event: CalendarEventRow,
+  expected: z.output<typeof updateCalendarEventSchema>['expected'] = {},
+): boolean {
+  const comparable = (value: unknown) =>
+    value instanceof Date ? value.getTime() : value;
+  return (Object.keys(expected) as (keyof typeof expected)[]).every(
+    (field) =>
+      expected[field] === undefined ||
+      comparable(expected[field]) === comparable(event[field]),
+  );
+}
+
 function sameBooking(a: ResourceBooking, b: ResourceBooking): boolean {
   const key = (x: ResourceBooking) =>
     JSON.stringify([
@@ -401,6 +416,11 @@ export async function updateCalendarEvent(
       )
       .for('update');
     if (!existing) throw new AuthorizationError('POLICY_DENIED');
+    if (!stillAsSeen(existing, input.expected)) {
+      throw new ConcurrencyConflictError(
+        'Someone else changed this event after you opened it.',
+      );
+    }
     const booking = {
       resource: input.resource !== undefined ? input.resource : existing.resource,
       startAt: input.startAt ?? existing.startAt,
