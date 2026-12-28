@@ -220,6 +220,7 @@ describe('WCAG 2.2 AA acceptance & keyboard interaction coverage (#19)', () => {
           status: 'scheduled',
           notes: 'Standard agenda.',
           minutes: null,
+          minutesRecordedAt: null,
           quorumPresent: true,
           quorumNote: 'Five directors present in person.',
           quorumAttestedAt: '2026-11-15T00:05:00.000Z',

@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNull, ne } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNull, ne, type SQL } from 'drizzle-orm';
 import { z } from 'zod';
 import {
   applications,
@@ -1081,6 +1081,15 @@ export async function recordAttendance(
   return expectRow(opened, 'attendance');
 }
 
+/** Matches only while `column` still holds what the person saw. */
+function stillAsSeen(
+  column: typeof meetings.minutesRecordedAt | typeof meetings.quorumAttestedAt,
+  seen: Date | null | undefined,
+): SQL | undefined {
+  if (seen === undefined) return undefined;
+  return seen === null ? isNull(column) : eq(column, seen);
+}
+
 /** A person attests whether quorum was present. Not computed from attendance. */
 export async function attestQuorum(
   meetingId: string,
@@ -1114,10 +1123,15 @@ export async function attestQuorum(
           meetings.organisationId,
           eq(meetings.id, meetingId),
           isNull(meetings.deletedAt),
+          stillAsSeen(meetings.quorumAttestedAt, input.seenRecordedAt),
         ),
       )
       .returning();
-    const saved = expectRow(updated[0], 'meeting');
+    const saved = updated[0];
+    if (!saved)
+      throw new ConcurrencyConflictError(
+        'Someone else recorded quorum after you opened this meeting.',
+      );
 
     await recordAudit(
       {
@@ -1167,10 +1181,15 @@ export async function recordMinutes(
           meetings.organisationId,
           eq(meetings.id, meetingId),
           isNull(meetings.deletedAt),
+          stillAsSeen(meetings.minutesRecordedAt, input.seenRecordedAt),
         ),
       )
       .returning();
-    const saved = expectRow(updated[0], 'meeting');
+    const saved = updated[0];
+    if (!saved)
+      throw new ConcurrencyConflictError(
+        'Someone else saved minutes after you opened this meeting.',
+      );
 
     await recordAudit(
       {
