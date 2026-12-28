@@ -112,4 +112,68 @@ integration('application register keyset paging', () => {
     expect(seen).toEqual([...created].reverse());
     expect(seen).not.toContain(other.id);
   });
+
+  it('offers every open case for an agenda, the longest waiting first', async () => {
+    const { applications, clients } = runtime.schema;
+    const mine = await tenant('agenda');
+    const theirs = await tenant('agenda-other');
+    const chair = {
+      ...mine,
+      permissions: new Set(['application:read-any', 'meeting:agenda-manage']),
+    };
+    type Status = (typeof applications.$inferInsert)['status'];
+    // Plain rows are enough here: only the reference and status are read.
+    const row = (
+      organisationId: string,
+      reference: string,
+      status: Status,
+      day: number,
+      more: Partial<typeof applications.$inferInsert> = {},
+    ) => ({
+      organisationId,
+      reference: `${reference}-${organisationId.slice(0, 8)}`,
+      applicantName: 'sealed',
+      status,
+      createdAt: new Date(Date.UTC(2026, 0, 1 + day)),
+      ...more,
+    });
+    const own = mine.organisationId;
+    const clientId = randomUUID();
+    await runtime.db
+      .insert(clients)
+      .values({ id: clientId, organisationId: own, displayName: 'No team' });
+    await runtime.db
+      .insert(applications)
+      .values([
+        row(own, 'OLDEST', 'ready_for_committee', 0),
+        row(own, 'SITTING', 'in_committee', 1),
+        ...Array.from({ length: 150 }, (_, index) =>
+          row(own, `CASE${index}`, 'in_review', 10 + index),
+        ),
+        row(own, 'ASSIGNED', 'submitted', 200, { currentAssigneeUserId: mine.userId }),
+        row(own, 'DRAFT', 'draft', 300),
+        row(own, 'DECIDED', 'decided', 300),
+        row(own, 'CLOSED', 'closed', 300),
+        row(own, 'DELETED', 'in_review', 300, { deletedAt: new Date() }),
+        row(theirs.organisationId, 'FOREIGN', 'ready_for_committee', 0),
+      ]);
+    const offered = async (context: typeof chair) =>
+      (
+        await runtime.tenancy.runWithTenantContext(
+          context as Parameters<typeof runtime.tenancy.runWithTenantContext>[0],
+          () => runtime.applications.listAgendaCases(),
+        )
+      ).map((item) => item.reference.split('-')[0]);
+
+    const all = await offered(chair);
+    expect(all).toHaveLength(153);
+    expect(all.slice(0, 3)).toEqual(['OLDEST', 'SITTING', 'CASE0']);
+    expect(all.at(-1)).toBe('ASSIGNED');
+    // Someone who cannot read every case is offered only their own.
+    const limited = new Set(['application:read-assigned', 'meeting:agenda-manage']);
+    expect(await offered({ ...mine, permissions: limited })).toEqual(['ASSIGNED']);
+    await expect(offered({ ...mine, permissions: new Set() })).rejects.toMatchObject({
+      name: 'AuthorizationError',
+    });
+  });
 });

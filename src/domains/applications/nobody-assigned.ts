@@ -1,9 +1,6 @@
 import { and, inArray, sql, type SQL } from 'drizzle-orm';
 import { applications, clients, memberships, teamMemberships } from '@/db/schema';
-import { ACTIVE_STATUSES } from './workflow';
-
-/** Being worked on: past the applicant's own draft and not yet decided or ended. */
-const OPEN_STATUSES = [...ACTIVE_STATUSES].filter((status) => status !== 'draft');
+import { OPEN_STATUSES } from './workflow';
 
 /**
  * Open cases with nobody to look after them: no assignee, or one who has left or

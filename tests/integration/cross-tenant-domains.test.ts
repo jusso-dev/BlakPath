@@ -2306,6 +2306,10 @@ const TENANT_WIDE_READS: ReadonlyArray<{
     run: () => domain('applications/service').listRegisterAssignees(),
   },
   {
+    fn: 'applications/service.listAgendaCases',
+    run: () => domain('applications/service').listAgendaCases(),
+  },
+  {
     fn: 'applications/service.listApplications',
     run: () => domain('applications/service').listApplications({ limit: 100 }),
   },
@@ -2527,7 +2531,7 @@ const TENANT_WIDE_WRITES: ReadonlyArray<{
 ];
 
 /** Raise these with new cases. A lower number means coverage was lost. */
-const EXPECTED_COVERAGE = { withForeignIds: 148, reads: 42, writes: 9, total: 197 };
+const EXPECTED_COVERAGE = { withForeignIds: 148, reads: 43, writes: 9, total: 198 };
 
 /* ---------------------------------------------------------------------------
  * Harness

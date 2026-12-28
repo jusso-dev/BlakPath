@@ -3,7 +3,7 @@ import {
   MeetingWorkspace,
   type MeetingWorkspaceProps,
 } from '@/components/meetings/meeting-workspace';
-import { listApplications } from '@/domains/applications';
+import { listAgendaCases } from '@/domains/applications';
 import {
   actorConflictedOnApplication,
   getDecisionWithVotes,
@@ -46,18 +46,7 @@ export default async function MeetingDetailPage({
         listMeetingRoster(),
         listAttendance(id),
         hasPermission(subject, 'meeting:agenda-manage')
-          ? listApplications({ limit: 100 })
-              .then((result) =>
-                result.items.map((item) => ({
-                  id: item.id,
-                  reference: item.reference,
-                  status: item.status,
-                })),
-              )
-              .catch((error: unknown) => {
-                if (error instanceof AuthorizationError) return [];
-                throw error;
-              })
+          ? listAgendaCases()
           : Promise.resolve([]),
       ]);
 
