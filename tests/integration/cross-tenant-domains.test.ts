@@ -236,6 +236,7 @@ const RECORDS = [
   'finalisedReview',
   'reviewComment',
   'meeting',
+  'spareMeeting',
   'agendaItem',
   'sittingAgendaItem',
   'attendance',
@@ -651,6 +652,12 @@ async function seedTenant(label: 'a' | 'b'): Promise<Tenant> {
     title: `Meeting ${canary}`,
     scheduledStart: fromNow(48),
     minutes: `Minutes ${canary}`,
+  });
+  await db.insert(s.meetings).values({
+    ...own,
+    id: ids.spareMeeting,
+    title: `Spare meeting ${canary}`,
+    scheduledStart: fromNow(72),
   });
   await db.insert(s.meetingAgendaItems).values([
     {
@@ -1517,6 +1524,10 @@ const CASES: readonly TenantCase[] = [
     run: (t) => domain('meetings/service').attestQuorum(t.meeting, { present: true }),
   },
   {
+    fn: 'meetings/service.cancelMeeting',
+    run: (t) => domain('meetings/service').cancelMeeting(t.spareMeeting),
+  },
+  {
     fn: 'meetings/service.recordMinutes',
     run: (t) =>
       domain('meetings/service').recordMinutes(t.meeting, { minutes: 'Fixture minutes' }),
@@ -1525,10 +1536,6 @@ const CASES: readonly TenantCase[] = [
     fn: 'meetings/service.removeAgendaItem',
     run: (t) => domain('meetings/service').removeAgendaItem(t.agendaItem),
     control: 'writes',
-  },
-  {
-    fn: 'meetings/service.cancelMeeting',
-    run: (t) => domain('meetings/service').cancelMeeting(t.meeting),
   },
 
   // Certificates

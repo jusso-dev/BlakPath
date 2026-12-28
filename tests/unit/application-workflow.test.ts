@@ -78,6 +78,14 @@ describe('application workflow — transitions', () => {
     expect(isTerminal(status)).toBe(true);
   });
 
+  it('returns a case that lost its sitting, but never offers that as a choice', () => {
+    expect(nextStatus('unschedule_committee', 'in_committee')).toBe(
+      'ready_for_committee',
+    );
+    expect(canTransition('unschedule_committee', 'decided')).toBe(false);
+    expect(availableActions('in_committee')).toEqual(['record_decision', 'withdraw']);
+  });
+
   it('supports the request/provide evidence loop', () => {
     expect(nextStatus('request_evidence', 'in_review')).toBe('awaiting_evidence');
     expect(nextStatus('provide_evidence', 'awaiting_evidence')).toBe('in_review');

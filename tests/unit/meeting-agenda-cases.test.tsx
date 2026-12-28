@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import axe from 'axe-core';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -15,7 +16,7 @@ const cases = [
   { id: 'open-1', reference: 'APP-3', status: 'in_review' },
 ];
 
-function page(onAgenda: string[]) {
+function page(onAgenda: string[], status = 'scheduled') {
   const agenda: MeetingWorkspaceProps['agenda'] = onAgenda.map((applicationId) => ({
     id: `item-${applicationId}`,
     applicationId,
@@ -35,7 +36,7 @@ function page(onAgenda: string[]) {
         scheduledStart: '2027-02-01T09:00:00.000Z',
         scheduledEnd: null,
         location: null,
-        status: 'scheduled',
+        status,
         notes: null,
         minutes: null,
         minutesRecordedAt: null,
@@ -50,6 +51,7 @@ function page(onAgenda: string[]) {
       attendance={[]}
       currentUserId="user-1"
       permissions={{
+        cancel: true,
         agenda: true,
         declareConflict: false,
         recordRoll: false,
@@ -113,5 +115,51 @@ describe('adding cases to an agenda', () => {
     ]);
     rerender(page(['ready-1', 'ready-2', 'open-1']));
     expect(screen.queryByLabelText('Add a case')).toBeNull();
+  });
+});
+
+describe('cancelling a meeting', () => {
+  const press = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
+
+  it('asks first, then cancels, and stops offering cases', async () => {
+    const { container, rerender } = render(page(['ready-1']));
+    press('Cancel meeting');
+    press('Keep the meeting');
+    expect(fetch).not.toHaveBeenCalled();
+    press('Cancel meeting');
+    const { violations } = await axe.run(container, {
+      runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa'] },
+    });
+    expect(violations).toEqual([]);
+    press('Yes, cancel the meeting');
+    expect(await screen.findByText('Meeting cancelled.')).toBeTruthy();
+    expect(vi.mocked(fetch).mock.calls[0]).toMatchObject([
+      '/api/meetings/meet-1',
+      { method: 'DELETE', headers: { 'Content-Type': 'application/json' } },
+    ]);
+    rerender(page(['ready-1'], 'cancelled'));
+    expect(screen.getByText('This meeting is cancelled')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Cancel meeting' })).toBeNull();
+    expect(screen.queryByLabelText('Add a case')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Remove from agenda' })).toBeNull();
+  });
+
+  it('says when a case could not be moved back', async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ casesNotReturned: 1 }));
+    render(page(['ready-1']));
+    press('Remove from agenda');
+    expect(
+      await screen.findByText(/1 case is still marked as in committee/),
+    ).toBeTruthy();
+  });
+
+  it('says why a meeting that was held cannot be cancelled', async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(
+      Response.json({ code: 'MEETING_HELD' }, { status: 409 }),
+    );
+    render(page([]));
+    press('Cancel meeting');
+    press('Yes, cancel the meeting');
+    expect(await screen.findByText(/has minutes or a recorded outcome/)).toBeTruthy();
   });
 });
