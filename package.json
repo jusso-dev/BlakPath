@@ -73,6 +73,7 @@
     "certificates:backfill-signing-keys": "tsx scripts/backfill-coa-signing-keys.ts",
     "keys:check-usage": "tsx scripts/check-key-usage.ts",
     "encryption:backfill": "tsx scripts/encryption-backfill.ts",
+    "email:leftover-copies": "tsx scripts/leftover-email-copies.ts",
     "admin:invite": "tsx scripts/invite-first-admin.ts",
     "worker": "BLAKPATH_PROCESS=worker tsx worker/index.ts",
     "worker:dev": "BLAKPATH_PROCESS=worker tsx watch worker/index.ts"
