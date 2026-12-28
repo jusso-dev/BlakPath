@@ -72,11 +72,12 @@ export function TemplateEditor({ templates }: { templates: TemplateEditorItem[] 
     setBusy(key);
     setError(null);
     try {
-      const init: RequestInit = { method };
-      if (body !== undefined) {
-        init.headers = { 'Content-Type': 'application/json' };
-        init.body = JSON.stringify(body);
-      }
+      // The mutation guard needs the JSON content type even without a body.
+      const init: RequestInit = {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+      };
+      if (body !== undefined) init.body = JSON.stringify(body);
       const response = await fetch(url, init);
       const data: { error?: string; code?: string; revision?: string } = await response
         .json()

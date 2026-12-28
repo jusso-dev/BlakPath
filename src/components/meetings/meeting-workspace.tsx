@@ -160,12 +160,9 @@ export function MeetingWorkspace({
     try {
       const response = await fetch(url, {
         method,
-        ...(body
-          ? {
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(body),
-            }
-          : {}),
+        // The mutation guard needs the JSON content type even without a body.
+        headers: { 'Content-Type': 'application/json' },
+        ...(body ? { body: JSON.stringify(body) } : {}),
       });
       if (response.status === 409 && on.conflict) {
         setError(on.conflict);

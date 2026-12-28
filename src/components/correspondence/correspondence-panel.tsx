@@ -177,6 +177,7 @@ export function CorrespondencePanel({
         () =>
           fetch(`/api/applications/${applicationId}/correspondence/${id}/send`, {
             method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
           }),
         () => stepUp.request(),
       ),
