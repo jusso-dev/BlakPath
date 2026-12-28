@@ -395,7 +395,7 @@ export function MeetingWorkspace({
                                 ? { reason: conflictReason.trim() }
                                 : {}),
                             },
-                            'Conflict declared. You cannot vote or record the outcome.',
+                            'Conflict declared. You cannot vote or record the outcome, and any vote you already cast on an open decision is not counted.',
                           );
                         }}
                       >
