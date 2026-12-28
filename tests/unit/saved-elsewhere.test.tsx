@@ -153,6 +153,21 @@ describe('a letter template someone else has changed', () => {
     await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
   });
 
+  it('shows the saved wording when it reached the page before the save', async () => {
+    const { rerender } = render(page({}));
+    fireEvent.change(letter(), { target: { value: 'My wording' } });
+    // Saving another template refreshed the list.
+    rerender(page({ revision: 'r2', bodyTemplate: 'Their wording' }));
+    refuse();
+    press('Save changes');
+    expect(await screen.findByRole('region', { name: 'Saved template' })).toBeTruthy();
+    expect(sent(0)).toMatchObject({ seenRevision: 'r1' });
+    reply({ revision: 'r3' });
+    press('Replace the saved template with mine');
+    await refreshed(2);
+    expect(sent(1)).toMatchObject({ bodyTemplate: 'My wording', seenRevision: 'r2' });
+  });
+
   it('can take the saved wording instead', async () => {
     const { rerender } = render(page({}));
     fireEvent.change(letter(), { target: { value: 'My wording' } });

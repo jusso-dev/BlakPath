@@ -12,9 +12,13 @@ export const metadata: Metadata = {
 };
 
 export default async function OrganisationSettingsPage() {
-  let loaded: Awaited<ReturnType<typeof load>> | null = null;
+  let loaded: (Awaited<ReturnType<typeof load>> & { organisationId: string }) | null =
+    null;
   try {
-    loaded = await withRequestTenant(() => load());
+    loaded = await withRequestTenant(async (ctx) => ({
+      ...(await load()),
+      organisationId: ctx.organisationId,
+    }));
   } catch {
     loaded = null;
   }
@@ -28,6 +32,8 @@ export default async function OrganisationSettingsPage() {
   return (
     <div className="mx-auto w-full max-w-3xl px-4 py-8 sm:px-6">
       <OrganisationSettingsEditor
+        key={loaded.organisationId}
+        organisationId={loaded.organisationId}
         initialSettings={loaded.settings}
         initialDomains={loaded.domains}
         initialChecklist={loaded.checklist}

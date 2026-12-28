@@ -7,22 +7,27 @@ import { Button } from '@/components/ui/button';
 /**
  * Tracks which saved copy a person's edits started from.
  *
- * `saved` is the revision the page currently holds. After a save is refused the
- * caller refreshes the page; once the newer copy arrives, `overtaken` is true
- * and the next save replaces that copy, because the person can now see it.
+ * `saved` is the revision the page currently holds. When a save is refused the
+ * caller fetches the newer copy. `overtaken` is true once the page holds a copy
+ * other than the one that was refused, including when it arrived first. The next
+ * save then replaces that copy, because the person can see it.
  */
 export function useSavedRevision(saved: string) {
   const [startedFrom, setStartedFrom] = useState(saved);
-  const [refusedAt, setRefusedAt] = useState<string | null>(null);
-  const overtaken = refusedAt !== null && refusedAt !== saved;
+  const [refused, setRefused] = useState(false);
+  const overtaken = refused && startedFrom !== saved;
+  const seenRevision = overtaken ? saved : startedFrom;
   return {
-    refused: refusedAt !== null,
+    refused,
     overtaken,
-    seenRevision: overtaken ? saved : startedFrom,
-    refuse: () => setRefusedAt(saved),
+    seenRevision,
+    refuse: () => {
+      setStartedFrom(seenRevision);
+      setRefused(true);
+    },
     startFrom: (revision: string) => {
       setStartedFrom(revision);
-      setRefusedAt(null);
+      setRefused(false);
     },
   };
 }
@@ -31,11 +36,14 @@ export function useSavedRevision(saved: string) {
 export function SavedElsewhere({
   what,
   overtaken,
+  saving,
   onDiscard,
   children,
 }: {
-  what: 'form' | 'template';
+  what: 'form' | 'template' | 'section';
   overtaken: boolean;
+  /** A save is under way, so it is not yet known which copy will be kept. */
+  saving: boolean;
   onDiscard: () => void;
   /** The newer saved copy. */
   children: ReactNode;
@@ -54,7 +62,13 @@ export function SavedElsewhere({
           <p className="font-semibold">The {what} as it is saved now</p>
           {children}
           <div>
-            <Button type="button" size="sm" variant="outline" onClick={onDiscard}>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={saving}
+              onClick={onDiscard}
+            >
               Discard mine and use this one
             </Button>
           </div>

@@ -305,6 +305,7 @@ function TemplateForm({
         <SavedElsewhere
           what="template"
           overtaken={base.overtaken}
+          saving={busy}
           onDiscard={takeSavedTemplate}
         >
           <p>

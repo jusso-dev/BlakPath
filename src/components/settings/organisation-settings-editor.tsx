@@ -1,6 +1,10 @@
 'use client';
 
 import { useState } from 'react';
+import {
+  SavedElsewhere,
+  useSavedRevision,
+} from '@/components/concurrency/saved-elsewhere';
 import { OrganisationDomainsPanel } from '@/components/settings/organisation-domains-panel';
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
@@ -28,17 +32,99 @@ function newId(): string {
   return globalThis.crypto.randomUUID();
 }
 
-async function saveField(field: SettingsField, value: unknown): Promise<string | null> {
-  const response = await fetch('/api/organisation-settings', {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ field, value }),
-  });
-  if (response.ok) return null;
-  if (response.status === 403) return 'No permission for that action.';
-  if (response.status === 400 || response.status === 409) {
-    const body = (await response.json().catch(() => null)) as { error?: unknown } | null;
-    if (body?.error === 'Invalid request') return 'Check the fields and try again.';
+interface SettingsResponse {
+  code?: unknown;
+  error?: unknown;
+  organisationId?: unknown;
+  settings?: OrganisationSettingsView;
+}
+
+/** A section can be started again from the saved copy, dropping unsaved edits. */
+interface SectionProps<F extends SettingsField> {
+  /** The organisation these settings belong to. */
+  organisationId: string;
+  initial: OrganisationSettingsView[F];
+  onDiscard: (saved: OrganisationSettingsView[F]) => void;
+}
+
+/**
+ * Saving one section. Sends the value the page started from, so a save made
+ * from an out-of-date page is refused, not written over someone else's.
+ *
+ * After a refusal only the settings are read again. Reloading the page could
+ * fail for an unrelated reason and lose the unsaved edits in every section.
+ */
+function useSettingSave<F extends SettingsField>(
+  field: F,
+  { organisationId, initial, onDiscard }: SectionProps<F>,
+) {
+  const [saved, setSaved] = useState(initial);
+  const base = useSavedRevision(JSON.stringify(saved));
+  const [pending, setPending] = useState(false);
+  const [notice, setNotice] = useState<Notice>(null);
+
+  async function readSaved() {
+    const response = await fetch('/api/organisation-settings');
+    const body = (await response.json().catch(() => null)) as SettingsResponse | null;
+    // Another organisation's settings are not a newer copy of these.
+    if (!response.ok || !body?.settings || body.organisationId !== organisationId) return;
+    setSaved(body.settings[field]);
+  }
+
+  async function save(value: unknown) {
+    setPending(true);
+    setNotice(null);
+    try {
+      const response = await fetch('/api/organisation-settings', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          field,
+          value,
+          expected: JSON.parse(base.seenRevision) as unknown,
+          organisationId,
+        }),
+      });
+      const body = (await response.json().catch(() => null)) as SettingsResponse | null;
+      if (response.ok) {
+        if (body?.settings) {
+          setSaved(body.settings[field]);
+          base.startFrom(JSON.stringify(body.settings[field]));
+        }
+        setNotice({ tone: 'ok', text: 'Saved.' });
+        return;
+      }
+      if (body?.code === 'CONCURRENCY_CONFLICT') {
+        base.refuse();
+        await readSaved().catch(() => undefined);
+        return;
+      }
+      setNotice({ tone: 'err', text: saveError(response.status, body) });
+    } catch {
+      setNotice({ tone: 'err', text: 'Could not save. Try again.' });
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return {
+    base,
+    saved,
+    pending,
+    notice,
+    setNotice,
+    save,
+    discard: () => onDiscard(saved),
+  };
+}
+
+function saveError(status: number, body: SettingsResponse | null): string {
+  if (status === 403) return 'No permission for that action.';
+  if (status === 400 && body?.error === 'Invalid request') {
+    return 'Check the fields and try again.';
+  }
+  if (body?.code === 'ORGANISATION_CHANGED' && typeof body.error === 'string') {
+    return body.error;
   }
   return 'Could not save. Try again.';
 }
@@ -78,22 +164,49 @@ function Section({
 }
 
 function SaveBar({
-  pending,
-  notice,
+  saving,
+  saved,
   onSave,
 }: {
-  pending: boolean;
-  notice: Notice;
+  saving: Pick<
+    ReturnType<typeof useSettingSave>,
+    'base' | 'pending' | 'notice' | 'discard'
+  >;
+  /** The saved copy, one line each, for when someone else has changed it. */
+  saved: ReadonlyArray<string | undefined>;
   onSave: () => void;
 }) {
   const hydrated = useHydrated();
+  const { base, pending, notice, discard } = saving;
+  const lines = saved.filter((line) => line !== undefined);
   return (
-    <div className="flex flex-wrap items-center gap-3">
-      <Button type="button" size="sm" disabled={!hydrated || pending} onClick={onSave}>
-        {pending ? 'Saving…' : 'Save'}
-      </Button>
-      <NoticeLine notice={notice} />
-    </div>
+    <>
+      {base.refused ? (
+        <SavedElsewhere
+          what="section"
+          overtaken={base.overtaken}
+          saving={pending}
+          onDiscard={discard}
+        >
+          {lines.length === 0 ? <p>Nothing is saved here.</p> : null}
+          {lines.map((line, index) => (
+            <p key={index} className="whitespace-pre-wrap">
+              {line}
+            </p>
+          ))}
+        </SavedElsewhere>
+      ) : null}
+      <div className="flex flex-wrap items-center gap-3">
+        <Button type="button" size="sm" disabled={!hydrated || pending} onClick={onSave}>
+          {pending
+            ? 'Saving…'
+            : base.overtaken
+              ? 'Replace the saved section with mine'
+              : 'Save'}
+        </Button>
+        <NoticeLine notice={notice} />
+      </div>
+    </>
   );
 }
 
@@ -120,11 +233,8 @@ function AddRowButton({
 
 const DECEASED_WARNING_KEY = 'deceased_name_warning';
 
-function TerminologySection({
-  initial,
-}: {
-  initial: OrganisationSettingsView['terminology'];
-}) {
+function TerminologySection(props: SectionProps<'terminology'>) {
+  const { initial } = props;
   const [deceasedWarning, setDeceasedWarning] = useState(
     () => initial?.[DECEASED_WARNING_KEY] ?? '',
   );
@@ -135,8 +245,8 @@ function TerminologySection({
     if (entries.length === 0) return [{ id: newId(), key: '', label: '' }];
     return entries.map(([key, label]) => ({ id: newId(), key, label }));
   });
-  const [pending, setPending] = useState(false);
-  const [notice, setNotice] = useState<Notice>(null);
+  const saving = useSettingSave('terminology', props);
+  const { setNotice } = saving;
 
   async function onSave() {
     const record: Record<string, string> = {};
@@ -165,14 +275,7 @@ function TerminologySection({
       }
       record[key] = label;
     }
-    setPending(true);
-    setNotice(null);
-    const error = await saveField(
-      'terminology',
-      Object.keys(record).length > 0 ? record : null,
-    );
-    setPending(false);
-    setNotice(error ? { tone: 'err', text: error } : { tone: 'ok', text: 'Saved.' });
+    await saving.save(Object.keys(record).length > 0 ? record : null);
   }
 
   return (
@@ -242,16 +345,24 @@ function TerminologySection({
           Add term
         </AddRowButton>
       </div>
-      <SaveBar pending={pending} notice={notice} onSave={onSave} />
+      <SaveBar
+        saving={saving}
+        saved={Object.entries(saving.saved ?? {}).map(([key, label]) =>
+          key === DECEASED_WARNING_KEY
+            ? `Deceased-name warning: ${label}`
+            : `${key}: ${label}`,
+        )}
+        onSave={onSave}
+      />
     </Section>
   );
 }
 
-function BrandingSection({ initial }: { initial: OrganisationSettingsView['branding'] }) {
+function BrandingSection(props: SectionProps<'branding'>) {
+  const { initial } = props;
   const [primaryColor, setPrimaryColor] = useState(initial?.primaryColor ?? '');
   const [logoRef, setLogoRef] = useState(initial?.logoRef ?? '');
-  const [pending, setPending] = useState(false);
-  const [notice, setNotice] = useState<Notice>(null);
+  const saving = useSettingSave('branding', props);
 
   async function onSave() {
     const color = primaryColor.trim();
@@ -263,11 +374,7 @@ function BrandingSection({ initial }: { initial: OrganisationSettingsView['brand
             ...(color ? { primaryColor: color } : {}),
             ...(logo ? { logoRef: logo } : {}),
           };
-    setPending(true);
-    setNotice(null);
-    const error = await saveField('branding', value);
-    setPending(false);
-    setNotice(error ? { tone: 'err', text: error } : { tone: 'ok', text: 'Saved.' });
+    await saving.save(value);
   }
 
   return (
@@ -296,7 +403,14 @@ function BrandingSection({ initial }: { initial: OrganisationSettingsView['brand
           placeholder="Stored file reference, not a public URL"
         />
       </div>
-      <SaveBar pending={pending} notice={notice} onSave={onSave} />
+      <SaveBar
+        saving={saving}
+        saved={[
+          saving.saved?.primaryColor && `Primary colour: ${saving.saved.primaryColor}`,
+          saving.saved?.logoRef && `Logo reference: ${saving.saved.logoRef}`,
+        ]}
+        onSave={onSave}
+      />
     </Section>
   );
 }
@@ -305,17 +419,17 @@ function GuidanceSection({
   field,
   title,
   description,
-  initial,
-}: {
+  ...props
+}: SectionProps<'publicGuidance' | 'eligibilityGuidance'> & {
   field: 'publicGuidance' | 'eligibilityGuidance';
   title: string;
   description: string;
-  initial: OrganisationSettingsView['publicGuidance'];
 }) {
+  const { initial } = props;
   const [heading, setHeading] = useState(initial?.title ?? '');
   const [body, setBody] = useState(initial?.body ?? '');
-  const [pending, setPending] = useState(false);
-  const [notice, setNotice] = useState<Notice>(null);
+  const saving = useSettingSave(field, props);
+  const { setNotice } = saving;
 
   async function onSave() {
     const titleText = heading.trim();
@@ -327,11 +441,7 @@ function GuidanceSection({
     const value = bodyText
       ? { body: bodyText, ...(titleText ? { title: titleText } : {}) }
       : null;
-    setPending(true);
-    setNotice(null);
-    const error = await saveField(field, value);
-    setPending(false);
-    setNotice(error ? { tone: 'err', text: error } : { tone: 'ok', text: 'Saved.' });
+    await saving.save(value);
   }
 
   return (
@@ -352,16 +462,17 @@ function GuidanceSection({
           onChange={(event) => setBody(event.target.value)}
         />
       </div>
-      <SaveBar pending={pending} notice={notice} onSave={onSave} />
+      <SaveBar
+        saving={saving}
+        saved={[saving.saved?.title, saving.saved?.body]}
+        onSave={onSave}
+      />
     </Section>
   );
 }
 
-function EvidenceSection({
-  initial,
-}: {
-  initial: OrganisationSettingsView['evidenceRequirements'];
-}) {
+function EvidenceSection(props: SectionProps<'evidenceRequirements'>) {
+  const { initial } = props;
   const [intro, setIntro] = useState(initial?.intro ?? '');
   const [items, setItems] = useState(() =>
     (initial?.items ?? []).map((item) => ({
@@ -371,8 +482,8 @@ function EvidenceSection({
       required: item.required === true,
     })),
   );
-  const [pending, setPending] = useState(false);
-  const [notice, setNotice] = useState<Notice>(null);
+  const saving = useSettingSave('evidenceRequirements', props);
+  const { setNotice } = saving;
 
   async function onSave() {
     const cleaned: Array<{ label: string; detail?: string; required?: boolean }> = [];
@@ -395,11 +506,7 @@ function EvidenceSection({
       cleaned.length === 0 && !introText
         ? null
         : { items: cleaned, ...(introText ? { intro: introText } : {}) };
-    setPending(true);
-    setNotice(null);
-    const error = await saveField('evidenceRequirements', value);
-    setPending(false);
-    setNotice(error ? { tone: 'err', text: error } : { tone: 'ok', text: 'Saved.' });
+    await saving.save(value);
   }
 
   return (
@@ -480,21 +587,28 @@ function EvidenceSection({
           Add item
         </AddRowButton>
       </div>
-      <SaveBar pending={pending} notice={notice} onSave={onSave} />
+      <SaveBar
+        saving={saving}
+        saved={[
+          saving.saved?.intro,
+          ...(saving.saved?.items ?? []).map(
+            (item) =>
+              `${item.label}${item.detail ? `: ${item.detail}` : ''}${item.required ? ' (asked for)' : ''}`,
+          ),
+        ]}
+        onSave={onSave}
+      />
     </Section>
   );
 }
 
-function ConsentSection({
-  initial,
-}: {
-  initial: OrganisationSettingsView['consentWording'];
-}) {
+function ConsentSection(props: SectionProps<'consentWording'>) {
+  const { initial } = props;
   const [title, setTitle] = useState(initial?.title ?? '');
   const [version, setVersion] = useState(initial?.version ?? '');
   const [body, setBody] = useState(initial?.body ?? '');
-  const [pending, setPending] = useState(false);
-  const [notice, setNotice] = useState<Notice>(null);
+  const saving = useSettingSave('consentWording', props);
+  const { setNotice } = saving;
 
   async function onSave() {
     const titleText = title.trim();
@@ -511,11 +625,7 @@ function ConsentSection({
           ...(versionText ? { version: versionText } : {}),
         }
       : null;
-    setPending(true);
-    setNotice(null);
-    const error = await saveField('consentWording', value);
-    setPending(false);
-    setNotice(error ? { tone: 'err', text: error } : { tone: 'ok', text: 'Saved.' });
+    await saving.save(value);
   }
 
   return (
@@ -549,16 +659,21 @@ function ConsentSection({
           onChange={(event) => setBody(event.target.value)}
         />
       </div>
-      <SaveBar pending={pending} notice={notice} onSave={onSave} />
+      <SaveBar
+        saving={saving}
+        saved={[
+          saving.saved?.title,
+          saving.saved?.version && `Version ${saving.saved.version}`,
+          saving.saved?.body,
+        ]}
+        onSave={onSave}
+      />
     </Section>
   );
 }
 
-function RetentionSection({
-  initial,
-}: {
-  initial: OrganisationSettingsView['retentionDefaults'];
-}) {
+function RetentionSection(props: SectionProps<'retentionDefaults'>) {
+  const { initial } = props;
   const [applicationDays, setApplicationDays] = useState(
     initial?.applicationDays?.toString() ?? '',
   );
@@ -571,8 +686,8 @@ function RetentionSection({
   const [certificateDays, setCertificateDays] = useState(
     initial?.certificateDays?.toString() ?? '',
   );
-  const [pending, setPending] = useState(false);
-  const [notice, setNotice] = useState<Notice>(null);
+  const saving = useSettingSave('retentionDefaults', props);
+  const { setNotice } = saving;
 
   function days(raw: string): number | undefined | null {
     const trimmed = raw.trim();
@@ -605,14 +720,7 @@ function RetentionSection({
         ? { certificateDays: parsed.certificateDays }
         : {}),
     };
-    setPending(true);
-    setNotice(null);
-    const error = await saveField(
-      'retentionDefaults',
-      Object.keys(value).length > 0 ? value : null,
-    );
-    setPending(false);
-    setNotice(error ? { tone: 'err', text: error } : { tone: 'ok', text: 'Saved.' });
+    await saving.save(Object.keys(value).length > 0 ? value : null);
   }
 
   const fields = [
@@ -641,16 +749,24 @@ function RetentionSection({
           </div>
         ))}
       </div>
-      <SaveBar pending={pending} notice={notice} onSave={onSave} />
+      <SaveBar
+        saving={saving}
+        saved={[
+          saving.saved?.applicationDays &&
+            `Application days: ${saving.saved.applicationDays}`,
+          saving.saved?.evidenceDays && `Evidence days: ${saving.saved.evidenceDays}`,
+          saving.saved?.decisionDays && `Decision days: ${saving.saved.decisionDays}`,
+          saving.saved?.certificateDays &&
+            `Certificate days: ${saving.saved.certificateDays}`,
+        ].map((line) => line || undefined)}
+        onSave={onSave}
+      />
     </Section>
   );
 }
 
-function ContactsSection({
-  initial,
-}: {
-  initial: OrganisationSettingsView['escalationContacts'];
-}) {
+function ContactsSection(props: SectionProps<'escalationContacts'>) {
+  const { initial } = props;
   const [contacts, setContacts] = useState(() =>
     (initial?.contacts ?? []).map((contact) => ({
       id: newId(),
@@ -660,8 +776,8 @@ function ContactsSection({
       phone: contact.phone ?? '',
     })),
   );
-  const [pending, setPending] = useState(false);
-  const [notice, setNotice] = useState<Notice>(null);
+  const saving = useSettingSave('escalationContacts', props);
+  const { setNotice } = saving;
 
   async function onSave() {
     const cleaned: Array<{
@@ -690,14 +806,7 @@ function ContactsSection({
         ...(phone ? { phone } : {}),
       });
     }
-    setPending(true);
-    setNotice(null);
-    const error = await saveField(
-      'escalationContacts',
-      cleaned.length > 0 ? { contacts: cleaned } : null,
-    );
-    setPending(false);
-    setNotice(error ? { tone: 'err', text: error } : { tone: 'ok', text: 'Saved.' });
+    await saving.save(cleaned.length > 0 ? { contacts: cleaned } : null);
   }
 
   return (
@@ -746,7 +855,15 @@ function ContactsSection({
           Add contact
         </AddRowButton>
       </div>
-      <SaveBar pending={pending} notice={notice} onSave={onSave} />
+      <SaveBar
+        saving={saving}
+        saved={(saving.saved?.contacts ?? []).map((contact) =>
+          [contact.role, contact.name, contact.email, contact.phone]
+            .filter(Boolean)
+            .join(', '),
+        )}
+        onSave={onSave}
+      />
     </Section>
   );
 }
@@ -826,15 +943,33 @@ function ChecklistSection({ initial }: { initial: ReadinessChecklistView | null 
 
 /** Admin editor for organisation settings and domain verification. */
 export function OrganisationSettingsEditor({
+  organisationId,
   initialSettings,
   initialDomains,
   initialChecklist,
 }: {
+  /** Saves are refused if the person has since switched organisation. */
+  organisationId: string;
   initialSettings: OrganisationSettingsView;
   initialDomains: OrganisationDomainView[];
   /** From onboarding readiness; null when the stored checklist is unreadable. */
   initialChecklist: ReadinessChecklistView | null;
 }) {
+  const [settings, setSettings] = useState(initialSettings);
+  /** How many times each section has been started again from the saved copy. */
+  const [restarts, setRestarts] = useState<Partial<Record<SettingsField, number>>>({});
+  function section<F extends SettingsField>(field: F): SectionProps<F> {
+    return {
+      organisationId,
+      initial: settings[field],
+      onDiscard: (saved) => {
+        setSettings((current) => ({ ...current, [field]: saved }));
+        setRestarts((current) => ({ ...current, [field]: (current[field] ?? 0) + 1 }));
+      },
+    };
+  }
+  const restart = (field: SettingsField) => `${field}-${restarts[field] ?? 0}`;
+
   return (
     <div className="flex flex-col gap-8">
       <header>
@@ -848,24 +983,35 @@ export function OrganisationSettingsEditor({
         These settings never score, rank, predict, approve or reject Aboriginality.
         Outcomes stay human decisions.
       </Alert>
-      <TerminologySection initial={initialSettings.terminology} />
-      <BrandingSection initial={initialSettings.branding} />
+      <TerminologySection key={restart('terminology')} {...section('terminology')} />
+      <BrandingSection key={restart('branding')} {...section('branding')} />
       <GuidanceSection
         field="publicGuidance"
         title="Public guidance"
         description="Staff reference for how the organisation explains the process. It is not published on the public form."
-        initial={initialSettings.publicGuidance}
+        key={restart('publicGuidance')}
+        {...section('publicGuidance')}
       />
       <GuidanceSection
         field="eligibilityGuidance"
         title="Eligibility guidance"
         description="Informational wording for staff. It is not applied as a rule and never determines Aboriginality."
-        initial={initialSettings.eligibilityGuidance}
+        key={restart('eligibilityGuidance')}
+        {...section('eligibilityGuidance')}
       />
-      <EvidenceSection initial={initialSettings.evidenceRequirements} />
-      <ConsentSection initial={initialSettings.consentWording} />
-      <RetentionSection initial={initialSettings.retentionDefaults} />
-      <ContactsSection initial={initialSettings.escalationContacts} />
+      <EvidenceSection
+        key={restart('evidenceRequirements')}
+        {...section('evidenceRequirements')}
+      />
+      <ConsentSection key={restart('consentWording')} {...section('consentWording')} />
+      <RetentionSection
+        key={restart('retentionDefaults')}
+        {...section('retentionDefaults')}
+      />
+      <ContactsSection
+        key={restart('escalationContacts')}
+        {...section('escalationContacts')}
+      />
       <ChecklistSection initial={initialChecklist} />
       <OrganisationDomainsPanel initialDomains={initialDomains} />
     </div>
