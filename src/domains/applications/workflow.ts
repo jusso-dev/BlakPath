@@ -55,6 +55,16 @@ export const ACTIVE_STATUSES = Object.freeze(
   ]),
 );
 
+/** Being worked on: past the applicant's own draft and not yet decided or ended. */
+export const OPEN_STATUSES = Object.freeze(
+  [...ACTIVE_STATUSES].filter((status) => status !== 'draft'),
+);
+
+/** Waiting for, or in front of, the committee. */
+export const COMMITTEE_STATUSES = Object.freeze(
+  new Set<ApplicationStatus>(['ready_for_committee', 'in_committee']),
+);
+
 /** Every workflow action that can move an application between statuses. */
 export type ApplicationAction =
   | 'submit'

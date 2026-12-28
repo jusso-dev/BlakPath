@@ -86,6 +86,8 @@ import {
   type ApplicationAction,
   type ApplicationStatus,
   NOBODY_ASSIGNED,
+  COMMITTEE_STATUSES,
+  OPEN_STATUSES,
 } from './workflow';
 
 /**
@@ -1074,6 +1076,82 @@ export async function transitionApplication(
 }
 
 /**
+ * The cases the actor may read. Applicant-only accounts see their own matters and
+ * nothing else. Staff without read-any still see own, assigned, and team matters.
+ */
+function readableByActor(): SQL | undefined {
+  const ctx = requireTenantContext();
+  const subject = subjectFromContext(ctx);
+  const scope = currentScope();
+  if (isApplicantOnlyRoleSet(ctx.roles)) {
+    return eq(applications.applicantUserId, subject.userId);
+  }
+  if (readsAllApplications(subject)) return undefined;
+  return or(
+    eq(applications.applicantUserId, subject.userId),
+    eq(applications.currentAssigneeUserId, subject.userId),
+    exists(
+      scope.db
+        .select({ one: clients.id })
+        .from(clients)
+        .innerJoin(
+          teamMemberships,
+          and(
+            eq(teamMemberships.teamId, clients.assignedTeamId),
+            eq(teamMemberships.organisationId, clients.organisationId),
+          ),
+        )
+        .where(
+          and(
+            eq(clients.organisationId, applications.organisationId),
+            eq(clients.id, applications.clientId),
+            isNull(clients.deletedAt),
+            eq(teamMemberships.userId, subject.userId),
+          ),
+        ),
+    ),
+  );
+}
+
+export interface AgendaCase {
+  id: string;
+  reference: string;
+  status: ApplicationStatus;
+}
+
+/**
+ * Every open case the actor may put on a meeting's agenda: those ready for the
+ * committee first, then the longest waiting. Never cut short, because the case
+ * left out would be the one that has waited longest. Decided and ended cases can
+ * still be added from the register. Requires `meeting:agenda-manage`.
+ */
+export async function listAgendaCases(): Promise<AgendaCase[]> {
+  const ctx = requireTenantContext();
+  requirePermission(subjectFromContext(ctx), 'meeting:agenda-manage');
+  const scope = currentScope();
+  return scope.db
+    .select({
+      id: applications.id,
+      reference: applications.reference,
+      status: applications.status,
+    })
+    .from(applications)
+    .where(
+      scope.where(
+        applications.organisationId,
+        isNull(applications.deletedAt),
+        inArray(applications.status, OPEN_STATUSES),
+        readableByActor(),
+      ),
+    )
+    .orderBy(
+      desc(inArray(applications.status, [...COMMITTEE_STATUSES])),
+      asc(applications.createdAt),
+      asc(applications.id),
+    );
+}
+
+/**
  * List applications within the tenant. Actors with `application:read-any` see
  * every application; everyone else sees only applications they are the
  * applicant on or actively assigned to.
@@ -1086,8 +1164,7 @@ export async function transitionApplication(
 export async function listApplications(
   rawInput: ListApplicationsInput = {},
 ): Promise<ApplicationListResult> {
-  const ctx = requireTenantContext();
-  const subject = subjectFromContext(ctx);
+  requireTenantContext();
   const input = listApplicationsSchema.parse(rawInput);
   const scope = currentScope();
   const position = input.cursor ? decodeApplicationCursor(input.cursor) : null;
@@ -1125,38 +1202,7 @@ export async function listApplications(
     }
   }
 
-  // Applicant-only accounts see their own matters and nothing else. Staff
-  // without read-any still see own, assigned, and team matters.
-  if (isApplicantOnlyRoleSet(ctx.roles)) {
-    filters.push(eq(applications.applicantUserId, subject.userId));
-  } else if (!readsAllApplications(subject)) {
-    filters.push(
-      or(
-        eq(applications.applicantUserId, subject.userId),
-        eq(applications.currentAssigneeUserId, subject.userId),
-        exists(
-          scope.db
-            .select({ one: clients.id })
-            .from(clients)
-            .innerJoin(
-              teamMemberships,
-              and(
-                eq(teamMemberships.teamId, clients.assignedTeamId),
-                eq(teamMemberships.organisationId, clients.organisationId),
-              ),
-            )
-            .where(
-              and(
-                eq(clients.organisationId, applications.organisationId),
-                eq(clients.id, applications.clientId),
-                isNull(clients.deletedAt),
-                eq(teamMemberships.userId, subject.userId),
-              ),
-            ),
-        ),
-      ),
-    );
-  }
+  filters.push(readableByActor());
 
   const offset = position ? 0 : input.offset;
   const rows = await scope.db

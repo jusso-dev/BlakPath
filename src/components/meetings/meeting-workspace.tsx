@@ -7,6 +7,7 @@ import {
   type CaseGovernanceWorkspaceProps,
 } from '@/components/applications/case-governance-workspace';
 import { Alert } from '@/components/ui/alert';
+import { COMMITTEE_STATUSES } from '@/domains/applications/workflow';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
 import { PrintButton } from '@/components/ui/print-button';
@@ -93,6 +94,10 @@ function isNewer(time: string | null, than: string | null): boolean {
   return (time ?? '') > (than ?? '');
 }
 
+function isForCommittee(status: string): boolean {
+  return (COMMITTEE_STATUSES as ReadonlySet<string>).has(status);
+}
+
 export function MeetingWorkspace({
   meeting,
   packVisible,
@@ -108,7 +113,7 @@ export function MeetingWorkspace({
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
-  const [applicationId, setApplicationId] = useState(cases[0]?.id ?? '');
+  const [chosenCaseId, setChosenCaseId] = useState('');
   const [draft, setDraft] = useState<MinutesDraft | null>(null);
   const saved = draft?.savedOver !== undefined;
   const minutesDraft =
@@ -127,6 +132,19 @@ export function MeetingWorkspace({
 
   const onAgenda = new Set(agenda.map((item) => item.applicationId));
   const availableCases = cases.filter((item) => !onAgenda.has(item.id));
+  // The case chosen last may be on the agenda by now, so use the one on show.
+  const caseToAdd =
+    availableCases.find((item) => item.id === chosenCaseId) ?? availableCases[0];
+  const caseGroups = [
+    {
+      label: 'Ready for the committee',
+      cases: availableCases.filter((item) => isForCommittee(item.status)),
+    },
+    {
+      label: 'Other open cases',
+      cases: availableCases.filter((item) => !isForCommittee(item.status)),
+    },
+  ].filter((group) => group.cases.length > 0);
 
   async function send(
     key: string,
@@ -246,7 +264,7 @@ export function MeetingWorkspace({
                 'add-agenda',
                 `/api/meetings/${meeting.id}/agenda`,
                 'POST',
-                { applicationId },
+                { applicationId: caseToAdd?.id },
                 'Case added to the agenda.',
               );
             }}
@@ -255,19 +273,23 @@ export function MeetingWorkspace({
               <Label htmlFor="agenda-case">Add a case</Label>
               <select
                 id="agenda-case"
-                value={applicationId}
-                onChange={(event) => setApplicationId(event.target.value)}
+                value={caseToAdd?.id ?? ''}
+                onChange={(event) => setChosenCaseId(event.target.value)}
                 disabled={!hydrated}
                 className="border-input bg-surface mt-2 h-10 rounded-md border px-3 text-sm"
               >
-                {availableCases.map((item) => (
-                  <option key={item.id} value={item.id}>
-                    {item.reference} ({item.status.replaceAll('_', ' ')})
-                  </option>
+                {caseGroups.map((group) => (
+                  <optgroup key={group.label} label={group.label}>
+                    {group.cases.map((item) => (
+                      <option key={item.id} value={item.id}>
+                        {item.reference} ({item.status.replaceAll('_', ' ')})
+                      </option>
+                    ))}
+                  </optgroup>
                 ))}
               </select>
             </div>
-            <Button type="submit" disabled={!hydrated || busy !== null || !applicationId}>
+            <Button type="submit" disabled={!hydrated || busy !== null || !caseToAdd}>
               {busy === 'add-agenda' ? 'Adding…' : 'Add to agenda'}
             </Button>
           </form>

@@ -71,6 +71,7 @@ export {
   getApplication,
   getApplicationCaseRecord,
   listApplicationParticipants,
+  listAgendaCases,
   listApplications,
   listRegisterAssignees,
   pauseApplicationCommunications,
