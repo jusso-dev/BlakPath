@@ -102,6 +102,7 @@ describe('representative access', () => {
     script.results.push(
       [{ id: CONSENT }],
       [{ revokedAt: null, expiresAt: null }],
+      [{ id: REP }], // assertKnownAccount
       [{ id: AUTH_ID, status: 'pending' }],
     );
 
@@ -142,7 +143,7 @@ describe('representative access', () => {
       code: 'POLICY_DENIED',
     });
 
-    script.results.push([pending], []);
+    script.results.push([pending], [{ id: REP }], []);
     await expect(
       asIntake(() => activateRepresentativeAccess(AUTH_ID)),
     ).rejects.toMatchObject({
@@ -158,6 +159,7 @@ describe('representative access', () => {
 
     script.results.push(
       [pending],
+      [{ id: REP }],
       [{ id: CONSENT, status: 'granted', revokedAt: null, expiresAt: null }],
       [{ id: AUTH_ID, status: 'active' }],
     );

@@ -282,6 +282,52 @@ integration('settled records stay settled', () => {
     expect(await audited('representative.revoked')).toBe(1);
   });
 
+  it('refuses a representative this organisation does not know', async () => {
+    const { users, representativeAuthorisations } = runtime.schema;
+    const outsider = randomUUID();
+    await runtime.db.insert(users).values({
+      id: outsider,
+      name: 'Another organisation’s person',
+      email: `settled-${outsider.slice(0, 8)}@example.test`,
+      emailVerified: true,
+    });
+    const consent = await as(requester, () =>
+      runtime.consent.recordConsent({
+        subjectUserId: approver.userId,
+        purpose: 'representative-access',
+      }),
+    );
+    const request = (representativeUserId: string) =>
+      as(requester, () =>
+        runtime.representatives.requestRepresentativeAccess({
+          subjectUserId: approver.userId,
+          representativeUserId,
+          purpose: 'Acting as an advocate',
+          consentRecordId: consent.id,
+        }),
+      );
+    // The same answer either way, so it does not show which accounts exist.
+    const refused = { name: 'AuthorizationError', code: 'POLICY_DENIED' };
+    await expect(request(outsider)).rejects.toMatchObject(refused);
+    await expect(request(randomUUID())).rejects.toMatchObject(refused);
+    expect(await audited('representative.requested')).toBe(2);
+
+    // A request stored before this was checked cannot be activated.
+    const { id } = await request(requester.userId);
+    await runtime.db
+      .update(representativeAuthorisations)
+      .set({ representativeUserId: outsider })
+      .where(eq(representativeAuthorisations.id, id));
+    const activate = () =>
+      as(requester, () => runtime.representatives.activateRepresentativeAccess(id));
+    await expect(activate()).rejects.toMatchObject(refused);
+    await runtime.db
+      .update(representativeAuthorisations)
+      .set({ representativeUserId: requester.userId })
+      .where(eq(representativeAuthorisations.id, id));
+    expect(await activate()).toMatchObject({ status: 'active' });
+  });
+
   it('keeps who first cleared a conflict', async () => {
     const conflict = await as(requester, () =>
       runtime.meetings.declareConflict({ applicationId, reason: 'Related.' }),

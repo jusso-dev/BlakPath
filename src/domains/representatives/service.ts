@@ -4,6 +4,7 @@ import { consentRecords, representativeAuthorisations } from '@/db/schema';
 import { currentScope } from '@/db/tenant-db';
 import { expectRow } from '@/db/expect-row';
 import { recordAudit } from '@/domains/audit/service';
+import { assertKnownAccount } from '@/domains/consent/service';
 import { requireTenantContext } from '@/lib/tenancy/context';
 import { requireAny, subjectFromContext } from '@/lib/permissions/check';
 import { AuthorizationError } from '@/lib/permissions/errors';
@@ -72,6 +73,31 @@ async function liveConsent(
   return true;
 }
 
+/**
+ * The representative must be known to this organisation. An unknown id and
+ * another organisation's person get the same refusal, so neither is revealed.
+ */
+async function requireKnownRepresentative(
+  representativeUserId: string,
+  action: 'representative.requested' | 'representative.activated',
+  resourceId: string | null,
+): Promise<void> {
+  try {
+    await assertKnownAccount(representativeUserId);
+  } catch (error) {
+    if (error instanceof AuthorizationError) {
+      await recordAudit({
+        action,
+        resourceType: 'representative_authorisation',
+        resourceId,
+        result: 'denied',
+        reason: 'representative.unknown_account',
+      });
+    }
+    throw error;
+  }
+}
+
 export async function requestRepresentativeAccess(
   raw: z.input<typeof requestSchema>,
 ): Promise<RepresentativeRow> {
@@ -113,6 +139,11 @@ export async function requestRepresentativeAccess(
     });
     throw new AuthorizationError('POLICY_DENIED');
   }
+  await requireKnownRepresentative(
+    input.representativeUserId,
+    'representative.requested',
+    null,
+  );
   return scope.db.transaction(async (tx) => {
     const inserted = await tx
       .insert(representativeAuthorisations)
@@ -191,6 +222,13 @@ export async function activateRepresentativeAccess(
     });
     throw new AuthorizationError('POLICY_DENIED');
   }
+
+  // Requests made before this was checked may name anyone.
+  await requireKnownRepresentative(
+    existing.representativeUserId,
+    'representative.activated',
+    id,
+  );
 
   const consentRecordId = existing.consentRecordId;
   // Serialize against concurrent `withdrawConsent` using the same lock order
