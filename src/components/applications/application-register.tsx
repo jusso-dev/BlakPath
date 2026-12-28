@@ -10,6 +10,7 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { NOBODY_ASSIGNED } from '@/domains/applications/workflow';
 import { useHydrated } from '@/lib/hooks/use-hydrated';
 
 export interface RegisterApplication {
@@ -520,6 +521,11 @@ export function ApplicationRegister({
                   className="border-input bg-surface h-10 rounded-md border px-3 text-sm"
                 >
                   <option value="">Anyone</option>
+                  {assignees.length > 0 ? (
+                    <option value={NOBODY_ASSIGNED}>
+                      Nobody, or someone who has left
+                    </option>
+                  ) : null}
                   {assigneeOptions.map((person) => (
                     <option key={person.userId} value={person.userId}>
                       {person.name}

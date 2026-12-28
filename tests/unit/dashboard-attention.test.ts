@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { deriveAttention, type PipelineCounts } from '@/domains/dashboard/attention';
+import { listApplicationsSchema } from '@/domains/applications/schemas';
 import { pageFiltersSchema } from '@/domains/rights-requests/schemas';
 
 /**
@@ -12,6 +13,7 @@ import { pageFiltersSchema } from '@/domains/rights-requests/schemas';
 function emptyCounts(overrides: Partial<PipelineCounts> = {}): PipelineCounts {
   return {
     applicationsByStatus: {},
+    applicationsNobodyAssigned: 0,
     evidencePendingScan: 0,
     evidenceInfected: 0,
     decisionsPending: 0,
@@ -40,6 +42,15 @@ describe('deriveAttention', () => {
     expect(items[0]?.count).toBe(2);
     // A zero-count field never appears.
     expect(items.some((i) => i.key === 'family-links-pending')).toBe(false);
+  });
+
+  it('links cases nobody is looking after to a filter the register accepts', () => {
+    const [item] = deriveAttention(emptyCounts({ applicationsNobodyAssigned: 3 }));
+    expect(item).toMatchObject({ severity: 'warning', count: 3 });
+    const query = new URL(item?.href ?? '', 'https://example.test').searchParams;
+    const assigneeUserId = query.get('assignee');
+    expect(listApplicationsSchema.parse({ assigneeUserId }).assigneeUserId).toBe('none');
+    expect(listApplicationsSchema.safeParse({ assigneeUserId: 'x' }).success).toBe(false);
   });
 
   it('surfaces infected evidence as critical and sorts it first', () => {

@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { COMMUNICATION_PAUSE_REASONS } from './communications-pause';
 import { decodeApplicationCursor } from './cursor';
-import { APPLICATION_STATUSES } from './workflow';
+import { APPLICATION_STATUSES, NOBODY_ASSIGNED } from './workflow';
 
 /**
  * Input validation for the applications domain (zod v4).
@@ -119,7 +119,11 @@ const emptyToUndefined = (value: unknown): unknown =>
  */
 export const listApplicationsSchema = z.object({
   status: z.preprocess(emptyToUndefined, z.enum(APPLICATION_STATUSES).optional()),
-  assigneeUserId: z.preprocess(emptyToUndefined, z.uuid().optional()),
+  /** A person, or `none` for open cases nobody is looking after. */
+  assigneeUserId: z.preprocess(
+    emptyToUndefined,
+    z.union([z.uuid(), z.literal(NOBODY_ASSIGNED)]).optional(),
+  ),
   applicantUserId: z.preprocess(emptyToUndefined, z.uuid().optional()),
   q: z.preprocess(emptyToUndefined, z.string().trim().max(200).optional()),
   cursor: z.preprocess(

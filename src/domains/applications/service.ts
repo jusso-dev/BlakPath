@@ -59,6 +59,7 @@ import {
   sealNoteBody,
 } from '@/lib/encryption/tenant-fields';
 import { decodeApplicationCursor, encodeApplicationCursor } from './cursor';
+import { nobodyAssigned } from './nobody-assigned';
 import { canReadApplication, readsAllApplications } from './policies';
 import {
   addNoteSchema,
@@ -84,6 +85,7 @@ import {
   TRANSITIONS,
   type ApplicationAction,
   type ApplicationStatus,
+  NOBODY_ASSIGNED,
 } from './workflow';
 
 /**
@@ -1095,7 +1097,9 @@ export async function listApplications(
 
   const filters: Array<SQL | undefined> = [isNull(applications.deletedAt)];
   if (input.status) filters.push(eq(applications.status, input.status));
-  if (input.assigneeUserId) {
+  if (input.assigneeUserId === NOBODY_ASSIGNED) {
+    filters.push(nobodyAssigned());
+  } else if (input.assigneeUserId) {
     filters.push(eq(applications.currentAssigneeUserId, input.assigneeUserId));
   }
   if (input.applicantUserId) {

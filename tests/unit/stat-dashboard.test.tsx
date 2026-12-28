@@ -18,6 +18,7 @@ const COUNTS: PipelineCounts = {
   reviewsInDraft: 0,
   meetingsUpcoming: 0,
   tasksByColumn: {},
+  applicationsNobodyAssigned: 0,
   tasksOverdue: 3,
   rightsRequestsOverdue: 2,
   rightsRequestsDueSoon: 1,
