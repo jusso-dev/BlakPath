@@ -4,6 +4,7 @@ import { useRouter } from 'next/navigation';
 import { useEffect, useRef, useState } from 'react';
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
+import { useHydrated } from '@/lib/hooks/use-hydrated';
 
 /**
  * Send a started application to the organisation. Until then nobody there is
@@ -21,6 +22,7 @@ export function SendApplication({
   const router = useRouter();
   const [sent, setSent] = useState(false);
   const [pending, setPending] = useState(false);
+  const hydrated = useHydrated();
   const [error, setError] = useState<string | null>(null);
   const confirmation = useRef<HTMLDivElement>(null);
 
@@ -86,7 +88,7 @@ export function SendApplication({
       <Button
         type="button"
         className="mt-4"
-        disabled={pending}
+        disabled={!hydrated || pending}
         onClick={() => void send()}
       >
         {pending ? 'Sending…' : 'Send to the organisation'}

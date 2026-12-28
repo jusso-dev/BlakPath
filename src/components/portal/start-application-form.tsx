@@ -5,6 +5,7 @@ import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Field } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
+import { useHydrated } from '@/lib/hooks/use-hydrated';
 
 /**
  * Start an application with an organisation that has opened public applications.
@@ -23,6 +24,7 @@ export function StartApplicationForm({
   const [acknowledged, setAcknowledged] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
+  const hydrated = useHydrated();
   const nameRef = useRef<HTMLInputElement>(null);
 
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
@@ -98,7 +100,7 @@ export function StartApplicationForm({
               setName(event.target.value);
               if (nameError) setNameError(null);
             }}
-            disabled={pending}
+            disabled={!hydrated || pending}
             required
           />
         )}
@@ -110,14 +112,14 @@ export function StartApplicationForm({
           className="border-input mt-1 size-4 rounded"
           checked={acknowledged}
           onChange={(event) => setAcknowledged(event.target.checked)}
-          disabled={pending}
+          disabled={!hydrated || pending}
         />
         <span>
           I understand {organisationName} considers this application. BlakPath does not
           determine Aboriginality.
         </span>
       </label>
-      <Button type="submit" disabled={pending || !acknowledged}>
+      <Button type="submit" disabled={!hydrated || pending || !acknowledged}>
         {pending ? 'Starting…' : 'Start application'}
       </Button>
     </form>

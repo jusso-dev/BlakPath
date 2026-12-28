@@ -6,6 +6,7 @@ import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { useHydrated } from '@/lib/hooks/use-hydrated';
 
 /**
  * Send a file for one application. Bytes go to quarantine through the existing
@@ -31,6 +32,9 @@ export function EvidenceUpload({
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
+  // A file chosen before the page is ready would be missed, and sending it would
+  // do nothing, with no message. On a slow phone that wait is easy to beat.
+  const hydrated = useHydrated();
 
   async function onSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -122,12 +126,13 @@ export function EvidenceUpload({
         type="file"
         accept="application/pdf,image/jpeg,image/png,image/tiff,image/heic,image/heif,.doc,.docx"
         required
+        disabled={!hydrated || pending}
         onChange={(event) => setFile(event.target.files?.[0] ?? null)}
       />
       <p className="text-muted-foreground mt-2 text-sm">
         PDF, JPEG, PNG, TIFF, HEIC or Word. Up to 25 MB.
       </p>
-      <Button className="mt-3" type="submit" disabled={pending}>
+      <Button className="mt-3" type="submit" disabled={!hydrated || pending}>
         {pending
           ? 'Sending…'
           : fulfilsRequestId
