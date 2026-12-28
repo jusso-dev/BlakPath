@@ -38,6 +38,7 @@ export interface MeetingWorkspaceProps {
     status: string;
     notes: string | null;
     minutes: string | null;
+    minutesRecordedAt: string | null;
     quorumPresent: boolean | null;
     quorumNote: string | null;
     quorumAttestedAt: string | null;
@@ -78,6 +79,20 @@ function memberName(
   return roster.find((member) => member.userId === userId)?.name ?? 'A member';
 }
 
+/** Minutes being written, or just saved while the page still holds the old ones. */
+interface MinutesDraft {
+  text: string;
+  /** When the minutes this draft started from were saved. Null if there were none. */
+  basedOn: string | null;
+  /** Set once saved: the page's saved time then, so newer page data replaces this. */
+  savedOver?: string | null;
+}
+
+/** ISO timestamps sort as text. */
+function isNewer(time: string | null, than: string | null): boolean {
+  return (time ?? '') > (than ?? '');
+}
+
 export function MeetingWorkspace({
   meeting,
   packVisible,
@@ -94,7 +109,16 @@ export function MeetingWorkspace({
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [applicationId, setApplicationId] = useState(cases[0]?.id ?? '');
-  const [minutes, setMinutes] = useState(meeting.minutes ?? '');
+  const [draft, setDraft] = useState<MinutesDraft | null>(null);
+  const saved = draft?.savedOver !== undefined;
+  const minutesDraft =
+    saved && draft.savedOver !== meeting.minutesRecordedAt ? null : draft;
+  const minutes = minutesDraft?.text ?? meeting.minutes ?? '';
+  /** Someone else saved minutes after this person began writing. */
+  const minutesOvertaken =
+    minutesDraft !== null &&
+    !saved &&
+    isNewer(meeting.minutesRecordedAt, minutesDraft.basedOn);
   const [quorum, setQuorum] = useState<'yes' | 'no' | ''>(
     meeting.quorumPresent === null ? '' : meeting.quorumPresent ? 'yes' : 'no',
   );
@@ -110,6 +134,7 @@ export function MeetingWorkspace({
     method: 'POST' | 'DELETE',
     body: Record<string, unknown> | null,
     success: string,
+    on: { saved?: (data: unknown) => void; conflict?: string } = {},
   ) {
     setBusy(key);
     setError(null);
@@ -124,6 +149,11 @@ export function MeetingWorkspace({
             }
           : {}),
       });
+      if (response.status === 409 && on.conflict) {
+        setError(on.conflict);
+        router.refresh();
+        return;
+      }
       if (!response.ok) {
         setError(
           response.status === 403
@@ -132,6 +162,7 @@ export function MeetingWorkspace({
         );
         return;
       }
+      on.saved?.(await response.json().catch(() => null));
       setMessage(success);
       router.refresh();
     } catch {
@@ -139,6 +170,32 @@ export function MeetingWorkspace({
     } finally {
       setBusy(null);
     }
+  }
+
+  function saveMinutes() {
+    const basedOn = minutesDraft?.basedOn ?? null;
+    const savedOver = meeting.minutesRecordedAt;
+    void send(
+      'minutes',
+      `/api/meetings/${meeting.id}/minutes`,
+      'POST',
+      // Newer minutes are on screen by now, so replacing them is a choice.
+      { minutes, seenRecordedAt: isNewer(basedOn, savedOver) ? basedOn : savedOver },
+      'Minutes recorded.',
+      {
+        saved: (data) => {
+          const time = (data as { meeting?: { minutesRecordedAt?: unknown } } | null)
+            ?.meeting?.minutesRecordedAt;
+          setDraft({
+            text: minutes.trim(),
+            basedOn: typeof time === 'string' ? time : savedOver,
+            savedOver,
+          });
+        },
+        conflict:
+          'Someone else saved minutes after you opened this page, so yours were not saved. Your text is still in the box, and the saved minutes are shown above it.',
+      },
+    );
   }
 
   return (
@@ -494,8 +551,13 @@ export function MeetingWorkspace({
                 {
                   present: quorum === 'yes',
                   ...(quorumNote.trim() ? { note: quorumNote.trim() } : {}),
+                  seenRecordedAt: meeting.quorumAttestedAt,
                 },
                 'Quorum attestation recorded.',
+                {
+                  conflict:
+                    'Someone else recorded quorum after you opened this page, so yours was not recorded. Their attestation is shown under Quorum. Check it, and record yours again if it should replace theirs.',
+                },
               );
             }}
           >
@@ -553,20 +615,40 @@ export function MeetingWorkspace({
               className="grid gap-3 print:hidden"
               onSubmit={(event) => {
                 event.preventDefault();
-                void send(
-                  'minutes',
-                  `/api/meetings/${meeting.id}/minutes`,
-                  'POST',
-                  { minutes },
-                  'Minutes recorded.',
-                );
+                saveMinutes();
               }}
             >
+              {minutesOvertaken ? (
+                <Alert tone="warning" title="Someone else has saved minutes">
+                  <p>
+                    They were saved while you were writing. Your text is still in the box
+                    below and is not saved. The saved minutes are:
+                  </p>
+                  <blockquote className="my-3 border-l-2 pl-3 whitespace-pre-wrap">
+                    {meeting.minutes}
+                  </blockquote>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setDraft(null)}
+                  >
+                    Discard mine and keep these
+                  </Button>
+                </Alert>
+              ) : null}
               <Label htmlFor="minutes">Minutes written by a person</Label>
               <Textarea
                 id="minutes"
                 value={minutes}
-                onChange={(event) => setMinutes(event.target.value)}
+                onChange={(event) =>
+                  setDraft({
+                    text: event.target.value,
+                    basedOn: minutesDraft
+                      ? minutesDraft.basedOn
+                      : meeting.minutesRecordedAt,
+                  })
+                }
                 maxLength={20000}
                 rows={8}
                 required
@@ -576,7 +658,11 @@ export function MeetingWorkspace({
                 disabled={!hydrated || busy !== null || minutes.trim().length === 0}
                 className="w-fit"
               >
-                {busy === 'minutes' ? 'Saving…' : 'Save minutes'}
+                {busy === 'minutes'
+                  ? 'Saving…'
+                  : minutesOvertaken
+                    ? 'Replace the saved minutes with mine'
+                    : 'Save minutes'}
               </Button>
             </form>
             <p className="hidden text-sm whitespace-pre-wrap print:block">

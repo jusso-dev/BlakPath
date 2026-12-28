@@ -49,17 +49,25 @@ export const recordAttendanceSchema = z.object({
 export type RecordAttendanceInput = z.input<typeof recordAttendanceSchema>;
 
 /**
+ * When the record the person was looking at was made, or null if there was none.
+ * If a newer one has been saved since, theirs is refused, not written over it.
+ */
+const seenRecordedAt = z.coerce.date().nullable().optional();
+
+/**
  * A person attests whether quorum was present. `present` is their record,
  * not a count of attendance rows.
  */
 export const attestQuorumSchema = z.object({
   present: z.boolean(),
   note: z.string().trim().max(2000).optional(),
+  seenRecordedAt,
 });
 export type AttestQuorumInput = z.input<typeof attestQuorumSchema>;
 
 /** Minutes text entered by a person. */
 export const recordMinutesSchema = z.object({
   minutes: z.string().trim().min(1).max(20000),
+  seenRecordedAt,
 });
 export type RecordMinutesInput = z.input<typeof recordMinutesSchema>;

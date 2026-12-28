@@ -455,4 +455,42 @@ integration('optimistic concurrency', () => {
       release();
     }
   });
+
+  it('does not let an old page replace newer minutes or quorum', async () => {
+    const { rt, ctx } = await staffContext();
+    const meetings = await import('@/domains/meetings');
+    const organiser = {
+      ...ctx,
+      permissions: new Set(['meeting:create', 'meeting:agenda-manage'] as const),
+    };
+    const run = <T>(work: () => Promise<T>) =>
+      rt.tenancy.runWithTenantContext(organiser, work);
+    const { id } = await run(() =>
+      meetings.createMeeting({
+        title: 'Sitting with two note takers',
+        scheduledStart: new Date('2027-02-01T00:00:00.000Z'),
+      }),
+    );
+
+    const first = await run(() =>
+      meetings.recordMinutes(id, { minutes: 'Full minutes.', seenRecordedAt: null }),
+    );
+    const conflict = { code: 'CONCURRENCY_CONFLICT', status: 409 };
+    await expect(
+      run(() => meetings.recordMinutes(id, { minutes: 'Draft.', seenRecordedAt: null })),
+    ).rejects.toMatchObject(conflict);
+    expect((await run(() => meetings.getMeeting(id))).minutes).toBe('Full minutes.');
+    // Having seen them, a person may replace them.
+    const seenRecordedAt = first.minutesRecordedAt?.toISOString();
+    const second = await run(() =>
+      meetings.recordMinutes(id, { minutes: 'Combined minutes.', seenRecordedAt }),
+    );
+    expect(second.minutes).toBe('Combined minutes.');
+
+    await run(() => meetings.attestQuorum(id, { present: true, seenRecordedAt: null }));
+    await expect(
+      run(() => meetings.attestQuorum(id, { present: false, seenRecordedAt: null })),
+    ).rejects.toMatchObject(conflict);
+    expect((await run(() => meetings.getMeeting(id))).quorumPresent).toBe(true);
+  });
 });

@@ -115,6 +115,7 @@ export default async function MeetingDetailPage({
           status: meeting.status,
           notes: meeting.notes,
           minutes: meeting.minutes,
+          minutesRecordedAt: meeting.minutesRecordedAt?.toISOString() ?? null,
           quorumPresent: meeting.quorumPresent,
           quorumNote: meeting.quorumNote,
           quorumAttestedAt: meeting.quorumAttestedAt?.toISOString() ?? null,
