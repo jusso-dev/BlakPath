@@ -33,6 +33,9 @@ export const APPLICATION_STATUSES = [
 
 export type ApplicationStatus = (typeof APPLICATION_STATUSES)[number];
 
+/** The register's assignee filter for open cases nobody is looking after. */
+export const NOBODY_ASSIGNED = 'none';
+
 /** Statuses from which no further workflow action is possible. */
 export const TERMINAL_STATUSES = Object.freeze(new Set<ApplicationStatus>(['closed']));
 

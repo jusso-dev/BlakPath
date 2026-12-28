@@ -11,7 +11,8 @@ import {
 import { currentScope } from '@/db/tenant-db';
 import { countRightsRequestsDue } from '@/domains/rights-requests';
 import { requireTenantContext } from '@/lib/tenancy/context';
-import { requireAny, subjectFromContext } from '@/lib/permissions/check';
+import { hasPermission, requireAny, subjectFromContext } from '@/lib/permissions/check';
+import { nobodyAssigned } from '@/domains/applications/nobody-assigned';
 import { deriveAttention, type AttentionItem, type PipelineCounts } from './attention';
 
 /**
@@ -60,7 +61,8 @@ export async function getOrganisationStats(): Promise<{
   applicationActivity: ApplicationActivityPoint[];
 }> {
   const ctx = requireTenantContext();
-  requireAny(subjectFromContext(ctx), DASHBOARD_READ);
+  const subject = subjectFromContext(ctx);
+  requireAny(subject, DASHBOARD_READ);
 
   const scope = currentScope();
   const now = new Date();
@@ -79,6 +81,7 @@ export async function getOrganisationStats(): Promise<{
     tasksByColumnRows,
     tasksOverdueRows,
     rightsRequestsDue,
+    nobodyAssignedCount,
   ] = await Promise.all([
     scope.db
       .select({ key: applications.status, n: count() })
@@ -176,10 +179,22 @@ export async function getOrganisationStats(): Promise<{
         ),
       ),
     countRightsRequestsDue(),
+    // Counted only for someone whose register would list the same cases.
+    hasPermission(subject, 'application:read-any')
+      ? scope.db.$count(
+          applications,
+          scope.where(
+            applications.organisationId,
+            isNull(applications.deletedAt),
+            nobodyAssigned(),
+          ),
+        )
+      : Promise.resolve(0),
   ]);
 
   const counts: PipelineCounts = {
     applicationsByStatus: toRecord(applicationsByStatusRows),
+    applicationsNobodyAssigned: nobodyAssignedCount,
     evidencePendingScan: n(evidencePendingRows[0]?.n),
     evidenceInfected: n(evidenceInfectedRows[0]?.n),
     decisionsPending: n(decisionsPendingRows[0]?.n),

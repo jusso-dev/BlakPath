@@ -212,9 +212,9 @@ export function MemberManagement({
         tone: 'success',
         text:
           status === 'revoked'
-            ? 'Access removed. The change applies on the person’s next request.'
+            ? 'Access removed. The change applies on the person’s next request. Any open applications they were looking after still need someone: the dashboard counts them.'
             : status === 'suspended'
-              ? 'Access suspended. The change applies on the person’s next request.'
+              ? 'Access suspended. The change applies on the person’s next request. Any open applications they were looking after still need someone: the dashboard counts them.'
               : 'Access restored.',
       });
       router.refresh();

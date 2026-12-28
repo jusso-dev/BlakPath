@@ -1,3 +1,5 @@
+import { NOBODY_ASSIGNED } from '@/domains/applications/workflow';
+
 /**
  * Dashboard "needs attention" derivation — pure and testable.
  *
@@ -15,6 +17,8 @@
 export interface PipelineCounts {
   /** Applications tallied by their workflow status. */
   applicationsByStatus: Record<string, number>;
+  /** Open applications nobody is looking after, if the reader may see them all. */
+  applicationsNobodyAssigned: number;
   /** Evidence uploaded but not yet scanned (pending or quarantined). */
   evidencePendingScan: number;
   /** Evidence a scan flagged as infected — never servable. */
@@ -86,6 +90,13 @@ export function deriveAttention(counts: PipelineCounts): AttentionItem[] {
       label: 'Rights requests due soon',
       count: counts.rightsRequestsDueSoon,
       href: '/rights-requests?due=due_soon',
+    },
+    {
+      key: 'applications-nobody-assigned',
+      severity: 'warning',
+      label: 'Open applications with nobody assigned',
+      count: counts.applicationsNobodyAssigned,
+      href: `/applications?assignee=${NOBODY_ASSIGNED}`,
     },
     {
       key: 'applications-awaiting-evidence',
