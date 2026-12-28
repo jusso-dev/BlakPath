@@ -206,6 +206,7 @@ function EventLabel({
 /** What an import did, including anything the person needs to check or add. */
 function importSummary(result: {
   created?: number;
+  alreadyHere?: number;
   cancelled?: number;
   unreadable?: number;
   repeating?: number;
@@ -216,6 +217,9 @@ function importSummary(result: {
     parts.push(
       `${meetings(result.repeating)} repeat${result.repeating === 1 ? 's' : ''}: only the first date was added.`,
     );
+  }
+  if (result.alreadyHere) {
+    parts.push(`Left out ${result.alreadyHere} already in BlakPath.`);
   }
   if (result.cancelled) parts.push(`Left out ${result.cancelled} cancelled.`);
   if (result.unreadable) {
