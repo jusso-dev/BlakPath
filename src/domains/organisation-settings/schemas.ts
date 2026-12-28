@@ -177,6 +177,11 @@ export const updateSettingsSchema = z
      * field has changed since, the save is refused. Omit to replace it regardless.
      */
     expected: z.unknown().optional(),
+    /**
+     * The organisation the page was opened for. A person can switch organisation
+     * in another tab, and this text must not be saved to that one.
+     */
+    organisationId: z.uuid().optional(),
   })
   .strict();
 

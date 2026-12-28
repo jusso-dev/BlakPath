@@ -14,13 +14,11 @@ import type { OrganisationSettingsView } from '@/domains/organisation-settings';
 
 /** Two administrators editing the same organisation settings. */
 
-const navigation = vi.hoisted(() => ({ refresh: vi.fn(), push: vi.fn() }));
-vi.mock('next/navigation', () => ({ useRouter: () => navigation }));
+vi.mock('next/navigation', () => ({ useRouter: () => ({ refresh: vi.fn() }) }));
 
 const fetchMock = vi.fn<typeof fetch>();
 
 beforeEach(() => {
-  navigation.refresh.mockClear();
   fetchMock.mockReset();
   vi.stubGlobal('fetch', fetchMock);
 });
@@ -42,9 +40,10 @@ function settings(change: Partial<OrganisationSettingsView>): OrganisationSettin
     ...change,
   };
 }
-const page = (change: Partial<OrganisationSettingsView> = {}) => (
+const page = () => (
   <OrganisationSettingsEditor
-    initialSettings={settings(change)}
+    organisationId="org-1"
+    initialSettings={settings({})}
     initialDomains={[]}
     initialChecklist={{ items: [] }}
   />
@@ -52,30 +51,39 @@ const page = (change: Partial<OrganisationSettingsView> = {}) => (
 function reply(body: unknown, status = 200) {
   fetchMock.mockResolvedValueOnce(new Response(JSON.stringify(body), { status }));
 }
-const refuse = () => reply({ code: 'CONCURRENCY_CONFLICT', error: 'Changed.' }, 409);
+/** A refused save, then the read of what is saved now. */
+function refuse(change: Partial<OrganisationSettingsView>, organisationId = 'org-1') {
+  reply({ code: 'CONCURRENCY_CONFLICT', error: 'Changed.' }, 409);
+  reply({ organisationId, settings: settings(change) });
+}
 const sent = (call: number) =>
   JSON.parse(String(fetchMock.mock.calls[call]?.[1]?.body)) as Record<string, unknown>;
 const section = (name: string) => within(screen.getByRole('region', { name }));
 const wording = () => screen.getByLabelText<HTMLTextAreaElement>('Wording');
 
+const save = (name: string) =>
+  fireEvent.click(section(name).getByRole('button', { name: 'Save' }));
+const REPLACE = 'Replace the saved section with mine';
+const DISCARD = 'Discard mine and use this one';
+
 describe('organisation settings someone else has changed', () => {
+  const theirs = { title: 'Consent', version: '2027-01', body: 'Their wording' };
+  const mine = { title: 'Consent', body: 'My wording' };
+
   it('keeps the edits, shows the saved wording, and replaces it only when asked', async () => {
-    const { rerender, container } = render(page());
+    const { container } = render(page());
     fireEvent.change(wording(), { target: { value: 'My wording' } });
-    refuse();
-    fireEvent.click(section('Consent wording').getByRole('button', { name: 'Save' }));
-    expect((await screen.findByRole('alert')).textContent).toMatch(/were not saved/);
+    refuse({ consentWording: theirs });
+    save('Consent wording');
+    const saved = within(await screen.findByRole('region', { name: 'Saved section' }));
+    expect(screen.getByRole('alert').textContent).toMatch(/were not saved/);
     expect(sent(0)).toEqual({
       field: 'consentWording',
-      value: { title: 'Consent', body: 'My wording' },
+      value: mine,
       expected: { title: 'Consent', body: 'Old wording' },
+      organisationId: 'org-1',
     });
-    expect(navigation.refresh).toHaveBeenCalledTimes(1);
-
-    const theirs = { title: 'Consent', version: '2027-01', body: 'Their wording' };
-    rerender(page({ consentWording: theirs }));
     expect(wording().value).toBe('My wording');
-    const saved = section('Saved section');
     expect(saved.getByText('Their wording')).toBeTruthy();
     expect(saved.getByText('Version 2027-01')).toBeTruthy();
     const { violations } = await axe.run(container, {
@@ -83,44 +91,83 @@ describe('organisation settings someone else has changed', () => {
     });
     expect(violations).toEqual([]);
 
-    const mine = { title: 'Consent', body: 'My wording' };
-    reply({ settings: settings({ consentWording: mine }) });
-    fireEvent.click(
-      screen.getByRole('button', { name: 'Replace the saved section with mine' }),
+    // Until the replacement is answered, neither copy can be called the kept one.
+    let answer: (response: Response) => void = () => {};
+    fetchMock.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+    fireEvent.click(screen.getByRole('button', { name: REPLACE }));
+    expect(
+      screen.getByRole<HTMLButtonElement>('button', { name: DISCARD }).disabled,
+    ).toBe(true);
+    answer(
+      new Response(JSON.stringify({ settings: settings({ consentWording: mine }) })),
     );
     expect(await screen.findByText('Saved.')).toBeTruthy();
-    expect(sent(1)).toMatchObject({ expected: theirs });
+    expect(sent(2)).toMatchObject({ expected: theirs });
     expect(screen.queryByRole('alert')).toBeNull();
 
     // Saving again straight away does not clash with this person's own save.
     reply({ settings: settings({ consentWording: mine }) });
-    fireEvent.click(section('Consent wording').getByRole('button', { name: 'Save' }));
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
-    expect(sent(2)).toMatchObject({ expected: mine });
+    save('Consent wording');
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(4));
+    expect(sent(3)).toMatchObject({ expected: mine });
   });
 
   it('can take the saved wording instead, leaving other sections alone', async () => {
-    const { rerender } = render(page());
+    render(page());
     const colour = () => screen.getByLabelText<HTMLInputElement>('Primary colour');
     fireEvent.change(colour(), { target: { value: '#000000' } });
     fireEvent.change(wording(), { target: { value: 'My wording' } });
-    refuse();
-    fireEvent.click(section('Consent wording').getByRole('button', { name: 'Save' }));
-    await screen.findByRole('alert');
-    rerender(page({ consentWording: { body: 'Their wording' } }));
-    fireEvent.click(
-      screen.getByRole('button', { name: 'Discard mine and use this one' }),
-    );
+    refuse({ consentWording: theirs });
+    save('Consent wording');
+    fireEvent.click(await screen.findByRole('button', { name: DISCARD }));
     expect(wording().value).toBe('Their wording');
     expect(colour().value).toBe('#000000');
     expect(screen.queryByRole('alert')).toBeNull();
+    reply({ settings: settings({ consentWording: theirs }) });
+    save('Consent wording');
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+    expect(sent(2)).toMatchObject({ expected: theirs });
+  });
+
+  it('keeps the edits when the saved copy cannot be read, and tries again', async () => {
+    render(page());
+    fireEvent.change(wording(), { target: { value: 'My wording' } });
+    reply({ code: 'CONCURRENCY_CONFLICT' }, 409);
+    reply({ error: 'Unavailable' }, 503);
+    save('Consent wording');
+    await screen.findByRole('alert');
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    expect(wording().value).toBe('My wording');
+    expect(screen.queryByRole('button', { name: REPLACE })).toBeNull();
+    refuse({ consentWording: theirs });
+    await waitFor(() => {
+      save('Consent wording');
+      expect(fetchMock.mock.calls.length).toBeGreaterThan(2);
+    });
+    expect(await screen.findByRole('button', { name: REPLACE })).toBeTruthy();
+  });
+
+  it('never offers to replace the settings of another organisation', async () => {
+    render(page());
+    refuse({ consentWording: theirs }, 'org-2');
+    save('Consent wording');
+    await screen.findByRole('alert');
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    expect(screen.queryByText('Their wording')).toBeNull();
+    expect(screen.queryByRole('button', { name: REPLACE })).toBeNull();
+
+    cleanup();
+    render(page());
+    reply({ code: 'ORGANISATION_CHANGED', error: 'You have switched.' }, 409);
+    save('Consent wording');
+    expect(await screen.findByText('You have switched.')).toBeTruthy();
   });
 
   it('can be saved again after the connection drops', async () => {
     render(page());
     fetchMock.mockRejectedValueOnce(new TypeError('offline'));
+    save('Branding');
     const branding = section('Branding');
-    fireEvent.click(branding.getByRole('button', { name: 'Save' }));
     expect(await branding.findByText('Could not save. Try again.')).toBeTruthy();
     expect(
       branding.getByRole<HTMLButtonElement>('button', { name: 'Save' }).disabled,

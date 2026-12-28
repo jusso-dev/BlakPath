@@ -480,6 +480,7 @@ describe('WCAG 2.2 AA acceptance & keyboard interaction coverage (#19)', () => {
 
     const { container: settingsContainer } = render(
       <OrganisationSettingsEditor
+        organisationId="org-1"
         initialSettings={{
           terminology: {
             deceased_name_warning: 'Cultural warning: deceased relative name.',

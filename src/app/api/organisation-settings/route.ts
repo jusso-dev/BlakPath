@@ -9,8 +9,11 @@ import { withRequestTenant } from '@/lib/http/tenant-route';
 
 /** GET /api/organisation-settings — current tenant settings. PATCH — replace one field. */
 export const GET = tenantHandler(async function GET(): Promise<Response> {
-  const settings = await withRequestTenant(() => getOrganisationSettings());
-  return NextResponse.json({ settings });
+  const current = await withRequestTenant(async (ctx) => ({
+    organisationId: ctx.organisationId,
+    settings: await getOrganisationSettings(),
+  }));
+  return NextResponse.json(current);
 });
 
 export const PATCH = tenantHandler(async function PATCH(

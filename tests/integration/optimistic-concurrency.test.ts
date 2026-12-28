@@ -361,50 +361,95 @@ integration('optimistic concurrency', () => {
     }
   });
 
-  it("does not let an old page replace a colleague's organisation settings", async () => {
+  async function settingsAdmin() {
     const { rt, ctx } = await staffContext();
     const settings = await import('@/domains/organisation-settings');
     const admin = { ...ctx, permissions: new Set(['tenant:configure'] as const) };
     const run = <T>(work: () => Promise<T>) =>
       rt.tenancy.runWithTenantContext(admin, work);
-    const save = (body: string, expected?: unknown) =>
-      run(() =>
-        settings.updateOrganisationSetting({
-          field: 'consentWording',
-          value: { title: 'Consent', body },
-          ...(expected === undefined ? {} : { expected }),
-        }),
-      );
+    return {
+      organisationId: ctx.organisationId,
+      read: () => run(settings.getOrganisationSettings),
+      save: (input: Record<string, unknown>) =>
+        run(() => settings.updateOrganisationSetting(input)),
+      consent: (body: string, check: Record<string, unknown> = {}) =>
+        run(() =>
+          settings.updateOrganisationSetting({
+            field: 'consentWording',
+            value: { title: 'Consent', body },
+            ...check,
+          }),
+        ),
+    };
+  }
+
+  it("does not let an old page replace a colleague's organisation settings", async () => {
+    const { organisationId, read, save, consent } = await settingsAdmin();
     const conflict = { code: 'CONCURRENCY_CONFLICT', status: 409 };
+    await consent('First wording', { expected: null });
+    const first = (await read()).consentWording;
 
-    // Nothing saved yet, and two people save the first wording at once.
-    const started = await Promise.allSettled([save('One', null), save('Two', null)]);
-    assertOneConflict(started);
-    const first = (await run(settings.getOrganisationSettings)).consentWording;
-
-    const agreed = await save('Agreed wording', first);
-    await expect(save('Old page', first)).rejects.toMatchObject(conflict);
-    const kept = (await run(settings.getOrganisationSettings)).consentWording;
+    const agreed = await consent('Agreed wording', { expected: first, organisationId });
+    await expect(consent('Old page', { expected: first })).rejects.toMatchObject(
+      conflict,
+    );
+    const kept = (await read()).consentWording;
     expect(kept).toEqual({ title: 'Consent', body: 'Agreed wording' });
     expect(agreed.consentWording).toEqual(kept);
 
     // Another section is not a change to this one.
-    await run(() =>
-      settings.updateOrganisationSetting({
-        field: 'branding',
-        value: { primaryColor: '#1B4D3E' },
-        expected: null,
-      }),
-    );
+    await save({ field: 'branding', value: { primaryColor: '#1B4D3E' }, expected: null });
     // Key order is not a difference, and two saves at once let one through.
-    const seen = { body: 'Agreed wording', title: 'Consent' };
+    const expected = { body: 'Agreed wording', title: 'Consent' };
     assertOneConflict(
-      await Promise.allSettled([save('Three', seen), save('Four', seen)]),
+      await Promise.allSettled([
+        consent('Three', { expected }),
+        consent('Four', { expected }),
+      ]),
     );
     // Saving what is already there is fine, and so is a caller that does not check.
-    const latest = (await run(settings.getOrganisationSettings)).consentWording;
-    await save(latest?.body ?? '', first);
-    expect((await save('Unchecked')).consentWording?.body).toBe('Unchecked');
+    await consent((await read()).consentWording?.body ?? '', { expected: first });
+    expect((await consent('Unchecked')).consentWording?.body).toBe('Unchecked');
+
+    // The person has switched organisation in another tab since opening the page.
+    await expect(
+      consent('For another organisation', { organisationId: randomUUID() }),
+    ).rejects.toMatchObject({ code: 'ORGANISATION_CHANGED', status: 409 });
+    expect((await read()).consentWording?.body).toBe('Unchecked');
+  });
+
+  it('handles two first saves of organisation settings at once', async () => {
+    const same = await settingsAdmin();
+    const different = await settingsAdmin();
+    // Both read that there is no row before either creates it.
+    let release = holdClaims(2);
+    try {
+      assertOneConflict(
+        await Promise.allSettled([
+          same.consent('One', { expected: null }),
+          same.consent('Two', { expected: null }),
+        ]),
+      );
+    } finally {
+      release();
+    }
+    release = holdClaims(2);
+    try {
+      await Promise.all([
+        different.consent('Wording', { expected: null }),
+        different.save({
+          field: 'branding',
+          value: { primaryColor: '#1B4D3E' },
+          expected: null,
+        }),
+      ]);
+    } finally {
+      release();
+    }
+    expect(await different.read()).toMatchObject({
+      consentWording: { body: 'Wording' },
+      branding: { primaryColor: '#1B4D3E' },
+    });
   });
 
   it('lets one review finalise and one decision finalise win', async () => {

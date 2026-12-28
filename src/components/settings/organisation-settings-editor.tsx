@@ -1,7 +1,6 @@
 'use client';
 
 import { useState } from 'react';
-import { useRouter } from 'next/navigation';
 import {
   SavedElsewhere,
   useSavedRevision,
@@ -33,18 +32,44 @@ function newId(): string {
   return globalThis.crypto.randomUUID();
 }
 
+interface SettingsResponse {
+  code?: unknown;
+  error?: unknown;
+  organisationId?: unknown;
+  settings?: OrganisationSettingsView;
+}
+
+/** A section can be started again from the saved copy, dropping unsaved edits. */
+interface SectionProps<F extends SettingsField> {
+  /** The organisation these settings belong to. */
+  organisationId: string;
+  initial: OrganisationSettingsView[F];
+  onDiscard: (saved: OrganisationSettingsView[F]) => void;
+}
+
 /**
  * Saving one section. Sends the value the page started from, so a save made
  * from an out-of-date page is refused, not written over someone else's.
+ *
+ * After a refusal only the settings are read again. Reloading the page could
+ * fail for an unrelated reason and lose the unsaved edits in every section.
  */
 function useSettingSave<F extends SettingsField>(
   field: F,
-  initial: OrganisationSettingsView[F],
+  { organisationId, initial, onDiscard }: SectionProps<F>,
 ) {
-  const router = useRouter();
-  const base = useSavedRevision(JSON.stringify(initial));
+  const [saved, setSaved] = useState(initial);
+  const base = useSavedRevision(JSON.stringify(saved));
   const [pending, setPending] = useState(false);
   const [notice, setNotice] = useState<Notice>(null);
+
+  async function readSaved() {
+    const response = await fetch('/api/organisation-settings');
+    const body = (await response.json().catch(() => null)) as SettingsResponse | null;
+    // Another organisation's settings are not a newer copy of these.
+    if (!response.ok || !body?.settings || body.organisationId !== organisationId) return;
+    setSaved(body.settings[field]);
+  }
 
   async function save(value: unknown) {
     setPending(true);
@@ -57,31 +82,24 @@ function useSettingSave<F extends SettingsField>(
           field,
           value,
           expected: JSON.parse(base.seenRevision) as unknown,
+          organisationId,
         }),
       });
-      const body = (await response.json().catch(() => null)) as {
-        error?: unknown;
-        settings?: OrganisationSettingsView;
-      } | null;
+      const body = (await response.json().catch(() => null)) as SettingsResponse | null;
       if (response.ok) {
-        if (body?.settings) base.startFrom(JSON.stringify(body.settings[field]));
+        if (body?.settings) {
+          setSaved(body.settings[field]);
+          base.startFrom(JSON.stringify(body.settings[field]));
+        }
         setNotice({ tone: 'ok', text: 'Saved.' });
         return;
       }
-      if (response.status === 409) {
+      if (body?.code === 'CONCURRENCY_CONFLICT') {
         base.refuse();
-        router.refresh();
+        await readSaved().catch(() => undefined);
         return;
       }
-      setNotice({
-        tone: 'err',
-        text:
-          response.status === 403
-            ? 'No permission for that action.'
-            : response.status === 400 && body?.error === 'Invalid request'
-              ? 'Check the fields and try again.'
-              : 'Could not save. Try again.',
-      });
+      setNotice({ tone: 'err', text: saveError(response.status, body) });
     } catch {
       setNotice({ tone: 'err', text: 'Could not save. Try again.' });
     } finally {
@@ -89,7 +107,26 @@ function useSettingSave<F extends SettingsField>(
     }
   }
 
-  return { base, pending, notice, setNotice, save };
+  return {
+    base,
+    saved,
+    pending,
+    notice,
+    setNotice,
+    save,
+    discard: () => onDiscard(saved),
+  };
+}
+
+function saveError(status: number, body: SettingsResponse | null): string {
+  if (status === 403) return 'No permission for that action.';
+  if (status === 400 && body?.error === 'Invalid request') {
+    return 'Check the fields and try again.';
+  }
+  if (body?.code === 'ORGANISATION_CHANGED' && typeof body.error === 'string') {
+    return body.error;
+  }
+  return 'Could not save. Try again.';
 }
 
 function NoticeLine({ notice }: { notice: Notice }) {
@@ -126,31 +163,31 @@ function Section({
   );
 }
 
-/** A section can be started again from the saved copy, dropping unsaved edits. */
-interface SectionProps<F extends SettingsField> {
-  initial: OrganisationSettingsView[F];
-  onDiscard: () => void;
-}
-
 function SaveBar({
   saving,
   saved,
   onSave,
-  onDiscard,
 }: {
-  saving: Pick<ReturnType<typeof useSettingSave>, 'base' | 'pending' | 'notice'>;
+  saving: Pick<
+    ReturnType<typeof useSettingSave>,
+    'base' | 'pending' | 'notice' | 'discard'
+  >;
   /** The saved copy, one line each, for when someone else has changed it. */
   saved: ReadonlyArray<string | undefined>;
   onSave: () => void;
-  onDiscard: () => void;
 }) {
   const hydrated = useHydrated();
-  const { base, pending, notice } = saving;
+  const { base, pending, notice, discard } = saving;
   const lines = saved.filter((line) => line !== undefined);
   return (
     <>
       {base.refused ? (
-        <SavedElsewhere what="section" overtaken={base.overtaken} onDiscard={onDiscard}>
+        <SavedElsewhere
+          what="section"
+          overtaken={base.overtaken}
+          saving={pending}
+          onDiscard={discard}
+        >
           {lines.length === 0 ? <p>Nothing is saved here.</p> : null}
           {lines.map((line, index) => (
             <p key={index} className="whitespace-pre-wrap">
@@ -196,7 +233,8 @@ function AddRowButton({
 
 const DECEASED_WARNING_KEY = 'deceased_name_warning';
 
-function TerminologySection({ initial, onDiscard }: SectionProps<'terminology'>) {
+function TerminologySection(props: SectionProps<'terminology'>) {
+  const { initial } = props;
   const [deceasedWarning, setDeceasedWarning] = useState(
     () => initial?.[DECEASED_WARNING_KEY] ?? '',
   );
@@ -207,7 +245,7 @@ function TerminologySection({ initial, onDiscard }: SectionProps<'terminology'>)
     if (entries.length === 0) return [{ id: newId(), key: '', label: '' }];
     return entries.map(([key, label]) => ({ id: newId(), key, label }));
   });
-  const saving = useSettingSave('terminology', initial);
+  const saving = useSettingSave('terminology', props);
   const { setNotice } = saving;
 
   async function onSave() {
@@ -309,22 +347,22 @@ function TerminologySection({ initial, onDiscard }: SectionProps<'terminology'>)
       </div>
       <SaveBar
         saving={saving}
-        saved={Object.entries(initial ?? {}).map(([key, label]) =>
+        saved={Object.entries(saving.saved ?? {}).map(([key, label]) =>
           key === DECEASED_WARNING_KEY
             ? `Deceased-name warning: ${label}`
             : `${key}: ${label}`,
         )}
         onSave={onSave}
-        onDiscard={onDiscard}
       />
     </Section>
   );
 }
 
-function BrandingSection({ initial, onDiscard }: SectionProps<'branding'>) {
+function BrandingSection(props: SectionProps<'branding'>) {
+  const { initial } = props;
   const [primaryColor, setPrimaryColor] = useState(initial?.primaryColor ?? '');
   const [logoRef, setLogoRef] = useState(initial?.logoRef ?? '');
-  const saving = useSettingSave('branding', initial);
+  const saving = useSettingSave('branding', props);
 
   async function onSave() {
     const color = primaryColor.trim();
@@ -368,11 +406,10 @@ function BrandingSection({ initial, onDiscard }: SectionProps<'branding'>) {
       <SaveBar
         saving={saving}
         saved={[
-          initial?.primaryColor && `Primary colour: ${initial.primaryColor}`,
-          initial?.logoRef && `Logo reference: ${initial.logoRef}`,
+          saving.saved?.primaryColor && `Primary colour: ${saving.saved.primaryColor}`,
+          saving.saved?.logoRef && `Logo reference: ${saving.saved.logoRef}`,
         ]}
         onSave={onSave}
-        onDiscard={onDiscard}
       />
     </Section>
   );
@@ -382,16 +419,16 @@ function GuidanceSection({
   field,
   title,
   description,
-  initial,
-  onDiscard,
+  ...props
 }: SectionProps<'publicGuidance' | 'eligibilityGuidance'> & {
   field: 'publicGuidance' | 'eligibilityGuidance';
   title: string;
   description: string;
 }) {
+  const { initial } = props;
   const [heading, setHeading] = useState(initial?.title ?? '');
   const [body, setBody] = useState(initial?.body ?? '');
-  const saving = useSettingSave(field, initial);
+  const saving = useSettingSave(field, props);
   const { setNotice } = saving;
 
   async function onSave() {
@@ -427,15 +464,15 @@ function GuidanceSection({
       </div>
       <SaveBar
         saving={saving}
-        saved={[initial?.title, initial?.body]}
+        saved={[saving.saved?.title, saving.saved?.body]}
         onSave={onSave}
-        onDiscard={onDiscard}
       />
     </Section>
   );
 }
 
-function EvidenceSection({ initial, onDiscard }: SectionProps<'evidenceRequirements'>) {
+function EvidenceSection(props: SectionProps<'evidenceRequirements'>) {
+  const { initial } = props;
   const [intro, setIntro] = useState(initial?.intro ?? '');
   const [items, setItems] = useState(() =>
     (initial?.items ?? []).map((item) => ({
@@ -445,7 +482,7 @@ function EvidenceSection({ initial, onDiscard }: SectionProps<'evidenceRequireme
       required: item.required === true,
     })),
   );
-  const saving = useSettingSave('evidenceRequirements', initial);
+  const saving = useSettingSave('evidenceRequirements', props);
   const { setNotice } = saving;
 
   async function onSave() {
@@ -553,24 +590,24 @@ function EvidenceSection({ initial, onDiscard }: SectionProps<'evidenceRequireme
       <SaveBar
         saving={saving}
         saved={[
-          initial?.intro,
-          ...(initial?.items ?? []).map(
+          saving.saved?.intro,
+          ...(saving.saved?.items ?? []).map(
             (item) =>
               `${item.label}${item.detail ? `: ${item.detail}` : ''}${item.required ? ' (asked for)' : ''}`,
           ),
         ]}
         onSave={onSave}
-        onDiscard={onDiscard}
       />
     </Section>
   );
 }
 
-function ConsentSection({ initial, onDiscard }: SectionProps<'consentWording'>) {
+function ConsentSection(props: SectionProps<'consentWording'>) {
+  const { initial } = props;
   const [title, setTitle] = useState(initial?.title ?? '');
   const [version, setVersion] = useState(initial?.version ?? '');
   const [body, setBody] = useState(initial?.body ?? '');
-  const saving = useSettingSave('consentWording', initial);
+  const saving = useSettingSave('consentWording', props);
   const { setNotice } = saving;
 
   async function onSave() {
@@ -625,18 +662,18 @@ function ConsentSection({ initial, onDiscard }: SectionProps<'consentWording'>) 
       <SaveBar
         saving={saving}
         saved={[
-          initial?.title,
-          initial?.version && `Version ${initial.version}`,
-          initial?.body,
+          saving.saved?.title,
+          saving.saved?.version && `Version ${saving.saved.version}`,
+          saving.saved?.body,
         ]}
         onSave={onSave}
-        onDiscard={onDiscard}
       />
     </Section>
   );
 }
 
-function RetentionSection({ initial, onDiscard }: SectionProps<'retentionDefaults'>) {
+function RetentionSection(props: SectionProps<'retentionDefaults'>) {
+  const { initial } = props;
   const [applicationDays, setApplicationDays] = useState(
     initial?.applicationDays?.toString() ?? '',
   );
@@ -649,7 +686,7 @@ function RetentionSection({ initial, onDiscard }: SectionProps<'retentionDefault
   const [certificateDays, setCertificateDays] = useState(
     initial?.certificateDays?.toString() ?? '',
   );
-  const saving = useSettingSave('retentionDefaults', initial);
+  const saving = useSettingSave('retentionDefaults', props);
   const { setNotice } = saving;
 
   function days(raw: string): number | undefined | null {
@@ -715,19 +752,21 @@ function RetentionSection({ initial, onDiscard }: SectionProps<'retentionDefault
       <SaveBar
         saving={saving}
         saved={[
-          initial?.applicationDays && `Application days: ${initial.applicationDays}`,
-          initial?.evidenceDays && `Evidence days: ${initial.evidenceDays}`,
-          initial?.decisionDays && `Decision days: ${initial.decisionDays}`,
-          initial?.certificateDays && `Certificate days: ${initial.certificateDays}`,
+          saving.saved?.applicationDays &&
+            `Application days: ${saving.saved.applicationDays}`,
+          saving.saved?.evidenceDays && `Evidence days: ${saving.saved.evidenceDays}`,
+          saving.saved?.decisionDays && `Decision days: ${saving.saved.decisionDays}`,
+          saving.saved?.certificateDays &&
+            `Certificate days: ${saving.saved.certificateDays}`,
         ].map((line) => line || undefined)}
         onSave={onSave}
-        onDiscard={onDiscard}
       />
     </Section>
   );
 }
 
-function ContactsSection({ initial, onDiscard }: SectionProps<'escalationContacts'>) {
+function ContactsSection(props: SectionProps<'escalationContacts'>) {
+  const { initial } = props;
   const [contacts, setContacts] = useState(() =>
     (initial?.contacts ?? []).map((contact) => ({
       id: newId(),
@@ -737,7 +776,7 @@ function ContactsSection({ initial, onDiscard }: SectionProps<'escalationContact
       phone: contact.phone ?? '',
     })),
   );
-  const saving = useSettingSave('escalationContacts', initial);
+  const saving = useSettingSave('escalationContacts', props);
   const { setNotice } = saving;
 
   async function onSave() {
@@ -818,13 +857,12 @@ function ContactsSection({ initial, onDiscard }: SectionProps<'escalationContact
       </div>
       <SaveBar
         saving={saving}
-        saved={(initial?.contacts ?? []).map((contact) =>
+        saved={(saving.saved?.contacts ?? []).map((contact) =>
           [contact.role, contact.name, contact.email, contact.phone]
             .filter(Boolean)
             .join(', '),
         )}
         onSave={onSave}
-        onDiscard={onDiscard}
       />
     </Section>
   );
@@ -905,22 +943,29 @@ function ChecklistSection({ initial }: { initial: ReadinessChecklistView | null 
 
 /** Admin editor for organisation settings and domain verification. */
 export function OrganisationSettingsEditor({
+  organisationId,
   initialSettings,
   initialDomains,
   initialChecklist,
 }: {
+  /** Saves are refused if the person has since switched organisation. */
+  organisationId: string;
   initialSettings: OrganisationSettingsView;
   initialDomains: OrganisationDomainView[];
   /** From onboarding readiness; null when the stored checklist is unreadable. */
   initialChecklist: ReadinessChecklistView | null;
 }) {
+  const [settings, setSettings] = useState(initialSettings);
   /** How many times each section has been started again from the saved copy. */
   const [restarts, setRestarts] = useState<Partial<Record<SettingsField, number>>>({});
-  function section<F extends SettingsField>(field: F) {
+  function section<F extends SettingsField>(field: F): SectionProps<F> {
     return {
-      initial: initialSettings[field],
-      onDiscard: () =>
-        setRestarts((current) => ({ ...current, [field]: (current[field] ?? 0) + 1 })),
+      organisationId,
+      initial: settings[field],
+      onDiscard: (saved) => {
+        setSettings((current) => ({ ...current, [field]: saved }));
+        setRestarts((current) => ({ ...current, [field]: (current[field] ?? 0) + 1 }));
+      },
     };
   }
   const restart = (field: SettingsField) => `${field}-${restarts[field] ?? 0}`;

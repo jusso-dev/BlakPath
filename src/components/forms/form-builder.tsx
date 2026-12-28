@@ -246,7 +246,12 @@ export function FormBuilder({
       </div>
 
       {base.refused ? (
-        <SavedElsewhere what="form" overtaken={base.overtaken} onDiscard={takeSavedForm}>
+        <SavedElsewhere
+          what="form"
+          overtaken={base.overtaken}
+          saving={save.kind === 'saving'}
+          onDiscard={takeSavedForm}
+        >
           <p>{initialTitle}</p>
           {initialDescription ? (
             <p className="whitespace-pre-wrap">{initialDescription}</p>
