@@ -17,6 +17,8 @@ export const updateFormSchema = z
     description: z.string().trim().max(2000).nullish(),
     /** The full field list; validated by the form field engine. */
     fields: FormFieldsArraySchema.optional(),
+    /** `formRevision` of the form being edited. Refused if it has changed since. */
+    seenRevision: z.string().max(64).optional(),
   })
   .refine(
     (v) => v.title !== undefined || v.description !== undefined || v.fields !== undefined,

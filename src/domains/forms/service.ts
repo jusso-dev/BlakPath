@@ -9,6 +9,7 @@ import {
   versionMatches,
 } from '@/lib/concurrency/claim';
 import { ConcurrencyConflictError } from '@/lib/concurrency/error';
+import { contentRevision } from '@/lib/concurrency/revision';
 import { nanoid } from 'nanoid';
 import { uuidv7 } from 'uuidv7';
 import { db } from '@/db/client';
@@ -83,6 +84,14 @@ import {
 
 export type FormRow = typeof forms.$inferSelect;
 export type FormInvitationRow = typeof formInvitations.$inferSelect;
+
+/** Names the saved copy of what the builder edits. Publishing does not change it. */
+export function formRevision(
+  form: Pick<FormRow, 'title' | 'description' | 'fields'>,
+): string {
+  return contentRevision([form.title, form.description, form.fields]);
+}
+
 /**
  * Invitation row safe to return from an API. The delivery seal stays
  * server-side, and a recipient's unsubmitted draft is only for that recipient.
@@ -194,8 +203,15 @@ export async function updateForm(
   requireAny(subjectFromContext(ctx), FORM_MANAGE);
 
   const input = updateFormSchema.parse(rawInput);
-  const existing = await loadForm(formId);
-  if (!existing) throw new AuthorizationError('POLICY_DENIED');
+  const loaded = await loadFormClaim(formId);
+  if (!loaded) throw new AuthorizationError('POLICY_DENIED');
+  const changed = 'Someone else changed this form after you opened it.';
+  if (
+    input.seenRevision !== undefined &&
+    input.seenRevision !== formRevision(loaded.row)
+  ) {
+    throw new ConcurrencyConflictError(changed);
+  }
 
   const patch: Partial<typeof forms.$inferInsert> = {};
   if (input.title !== undefined) patch.title = input.title;
@@ -203,13 +219,21 @@ export async function updateForm(
   if (input.fields !== undefined) patch.fields = input.fields;
 
   const scope = currentScope();
+  await beforeConditionalWrite();
   return scope.db.transaction(async (tx) => {
     const updated = await tx
       .update(forms)
-      .set(patch)
-      .where(scope.where(forms.organisationId, eq(forms.id, formId)))
+      .set({ ...patch, version: nextRowVersion() })
+      .where(
+        scope.where(
+          forms.organisationId,
+          eq(forms.id, formId),
+          versionMatches(forms.version, loaded.versionText),
+        ),
+      )
       .returning();
-    const row = expectRow(updated[0], 'form');
+    const row = updated[0];
+    if (!row) throw new ConcurrencyConflictError(changed);
 
     await recordAudit(
       {

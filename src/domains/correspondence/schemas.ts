@@ -22,6 +22,8 @@ export const updateTemplateSchema = z
     subjectTemplate: z.string().trim().min(1).max(200).optional(),
     bodyTemplate: z.string().trim().min(1).max(20_000).optional(),
     active: z.boolean().optional(),
+    /** `templateRevision` of the template being edited. Refused if it has changed. */
+    seenRevision: z.string().max(64).optional(),
   })
   .refine(
     (value) =>

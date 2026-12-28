@@ -69,6 +69,7 @@ describe('form builder', () => {
     render(
       <FormBuilder
         formId="form-1"
+        revision="r1"
         initialTitle="Intake questions"
         initialDescription={null}
         initialFields={[]}
@@ -94,6 +95,7 @@ describe('form builder', () => {
     render(
       <FormBuilder
         formId="form-1"
+        revision="r1"
         initialTitle=""
         initialDescription={null}
         initialFields={[]}

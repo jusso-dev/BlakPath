@@ -29,6 +29,7 @@ export {
   createCaseFromResponse,
   createForm,
   createInvitation,
+  formRevision,
   getForm,
   getPublicForm,
   hashConsentWording,

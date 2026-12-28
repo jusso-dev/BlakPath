@@ -1,6 +1,11 @@
 'use client';
 
 import { useMemo, useState } from 'react';
+import { useRouter } from 'next/navigation';
+import {
+  SavedElsewhere,
+  useSavedRevision,
+} from '@/components/concurrency/saved-elsewhere';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
@@ -31,6 +36,8 @@ import { makeEmptyField, slugifyKey, uniqueKey } from '@/lib/forms/builder-helpe
 
 interface FormBuilderProps {
   formId: string;
+  /** Names the saved form these initial values came from. */
+  revision: string;
   initialTitle: string;
   initialDescription: string | null;
   initialFields: FormField[];
@@ -49,10 +56,13 @@ function takenKeys(fields: FormField[], exceptId?: string): Set<string> {
 
 export function FormBuilder({
   formId,
+  revision,
   initialTitle,
   initialDescription,
   initialFields,
 }: FormBuilderProps) {
+  const router = useRouter();
+  const base = useSavedRevision(revision);
   const [title, setTitle] = useState(initialTitle);
   const [description, setDescription] = useState(initialDescription ?? '');
   const [fields, setFields] = useState<FormField[]>(initialFields);
@@ -129,16 +139,34 @@ export function FormBuilder({
           title: title.trim(),
           description: trimmedDescription.length > 0 ? trimmedDescription : null,
           fields: validation.data,
+          seenRevision: base.seenRevision,
         }),
       });
+      if (res.status === 409) {
+        setSave({ kind: 'idle' });
+        base.refuse();
+        router.refresh();
+        return;
+      }
       if (!res.ok) {
         setSave({ kind: 'error', message: 'Could not save. Please try again.' });
         return;
       }
+      const data = (await res.json().catch(() => null)) as { revision?: unknown } | null;
+      if (typeof data?.revision === 'string') base.startFrom(data.revision);
       setSave({ kind: 'saved' });
+      router.refresh();
     } catch {
       setSave({ kind: 'error', message: 'Could not save. Please try again.' });
     }
+  }
+
+  function takeSavedForm() {
+    setTitle(initialTitle);
+    setDescription(initialDescription ?? '');
+    setFields(initialFields);
+    setSave({ kind: 'idle' });
+    base.startFrom(revision);
   }
 
   return (
@@ -217,6 +245,23 @@ export function FormBuilder({
         </Button>
       </div>
 
+      {base.refused ? (
+        <SavedElsewhere what="form" overtaken={base.overtaken} onDiscard={takeSavedForm}>
+          <p>{initialTitle}</p>
+          {initialDescription ? (
+            <p className="whitespace-pre-wrap">{initialDescription}</p>
+          ) : null}
+          <ol className="list-decimal pl-5">
+            {initialFields.map((field) => (
+              <li key={field.id}>
+                {field.label} ({FIELD_TYPE_LABELS[field.type]}
+                {field.required ? ', required' : ''})
+              </li>
+            ))}
+          </ol>
+        </SavedElsewhere>
+      ) : null}
+
       <div className="flex flex-wrap items-center gap-3">
         <Button
           type="button"
@@ -224,7 +269,11 @@ export function FormBuilder({
           size="sm"
           disabled={save.kind === 'saving' || !validation.success}
         >
-          {save.kind === 'saving' ? 'Saving…' : 'Save'}
+          {save.kind === 'saving'
+            ? 'Saving…'
+            : base.overtaken
+              ? 'Replace the saved form with mine'
+              : 'Save'}
         </Button>
         <SaveStatus save={save} validationError={fieldError} />
       </div>

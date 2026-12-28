@@ -2,6 +2,10 @@
 
 import { useState } from 'react';
 import { useRouter } from 'next/navigation';
+import {
+  SavedElsewhere,
+  useSavedRevision,
+} from '@/components/concurrency/saved-elsewhere';
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -21,7 +25,12 @@ export interface TemplateEditorItem {
   subjectTemplate: string;
   bodyTemplate: string;
   active: boolean;
+  /** Names the saved copy these values came from. */
+  revision: string;
 }
+
+type SaveResult =
+  { kind: 'saved'; revision: string | null } | { kind: 'overtaken' } | { kind: 'failed' };
 
 const KINDS = [
   ['outcome', 'Outcome'],
@@ -54,7 +63,12 @@ export function TemplateEditor({ templates }: { templates: TemplateEditorItem[] 
   const [subjectTemplate, setSubjectTemplate] = useState('');
   const [bodyTemplate, setBodyTemplate] = useState('');
 
-  async function submit(key: string, url: string, method: string, body?: unknown) {
+  async function submit(
+    key: string,
+    url: string,
+    method: string,
+    body?: unknown,
+  ): Promise<SaveResult> {
     setBusy(key);
     setError(null);
     try {
@@ -64,10 +78,16 @@ export function TemplateEditor({ templates }: { templates: TemplateEditorItem[] 
         init.body = JSON.stringify(body);
       }
       const response = await fetch(url, init);
-      const data: { error?: string } = await response.json().catch(() => ({}));
+      const data: { error?: string; code?: string; revision?: string } = await response
+        .json()
+        .catch(() => ({}));
+      if (response.status === 409 && data.code === 'CONCURRENCY_CONFLICT') {
+        router.refresh();
+        return { kind: 'overtaken' };
+      }
       if (!response.ok) {
         setError(data.error ?? 'That action could not be completed.');
-        return;
+        return { kind: 'failed' };
       }
       if (key === 'create') {
         setName('');
@@ -75,8 +95,10 @@ export function TemplateEditor({ templates }: { templates: TemplateEditorItem[] 
         setBodyTemplate('');
       }
       router.refresh();
+      return { kind: 'saved', revision: data.revision ?? null };
     } catch {
       setError('Something went wrong. Try again.');
+      return { kind: 'failed' };
     } finally {
       setBusy(null);
     }
@@ -212,19 +234,41 @@ function TemplateForm({
     subjectTemplate: string;
     bodyTemplate: string;
     active: boolean;
-  }) => void;
+    seenRevision: string;
+  }) => Promise<SaveResult>;
 }) {
   const [name, setName] = useState(template.name);
   const [subjectTemplate, setSubjectTemplate] = useState(template.subjectTemplate);
   const [bodyTemplate, setBodyTemplate] = useState(template.bodyTemplate);
   const [active, setActive] = useState(template.active);
+  const base = useSavedRevision(template.revision);
+
+  async function save() {
+    const result = await onSave({
+      name,
+      subjectTemplate,
+      bodyTemplate,
+      active,
+      seenRevision: base.seenRevision,
+    });
+    if (result.kind === 'overtaken') base.refuse();
+    if (result.kind === 'saved' && result.revision) base.startFrom(result.revision);
+  }
+
+  function takeSavedTemplate() {
+    setName(template.name);
+    setSubjectTemplate(template.subjectTemplate);
+    setBodyTemplate(template.bodyTemplate);
+    setActive(template.active);
+    base.startFrom(template.revision);
+  }
 
   return (
     <form
       className="flex flex-col gap-3"
       onSubmit={(event) => {
         event.preventDefault();
-        onSave({ name, subjectTemplate, bodyTemplate, active });
+        void save();
       }}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -257,9 +301,26 @@ function TemplateForm({
         onChange={(event) => setBodyTemplate(event.target.value)}
         required
       />
+      {base.refused ? (
+        <SavedElsewhere
+          what="template"
+          overtaken={base.overtaken}
+          onDiscard={takeSavedTemplate}
+        >
+          <p>
+            {template.name} ({template.active ? 'active' : 'not active'})
+          </p>
+          <p>{template.subjectTemplate}</p>
+          <p className="whitespace-pre-wrap">{template.bodyTemplate}</p>
+        </SavedElsewhere>
+      ) : null}
       <div>
         <Button type="submit" size="sm" variant="outline" disabled={disabled}>
-          {busy ? 'Saving…' : 'Save changes'}
+          {busy
+            ? 'Saving…'
+            : base.overtaken
+              ? 'Replace the saved template with mine'
+              : 'Save changes'}
         </Button>
       </div>
     </form>
