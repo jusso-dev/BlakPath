@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getMeeting } from '@/domains/meetings';
+import { cancelMeeting, getMeeting } from '@/domains/meetings';
 import { tenantHandler } from '@/lib/http/error-response';
 import { withRequestTenant } from '@/lib/http/tenant-route';
 
@@ -10,5 +10,15 @@ export const GET = tenantHandler(async function GET(
 ): Promise<Response> {
   const { id } = await params;
   const meeting = await withRequestTenant(() => getMeeting(id));
+  return NextResponse.json({ meeting });
+});
+
+/** DELETE /api/meetings/[id] — cancel the meeting. The record is kept. */
+export const DELETE = tenantHandler(async function DELETE(
+  _request: Request,
+  { params }: { params: Promise<{ id: string }> },
+): Promise<Response> {
+  const { id } = await params;
+  const meeting = await withRequestTenant(() => cancelMeeting(id));
   return NextResponse.json({ meeting });
 });

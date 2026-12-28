@@ -120,6 +120,7 @@ export default async function MeetingDetailPage({
         })),
         currentUserId: ctx.userId,
         permissions: {
+          cancel: hasPermission(subject, 'meeting:create'),
           agenda: hasPermission(subject, 'meeting:agenda-manage'),
           declareConflict: hasPermission(subject, 'conflict:declare'),
           recordRoll: hasAny(subject, ['meeting:agenda-manage', 'meeting:create']),

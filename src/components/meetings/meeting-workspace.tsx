@@ -61,6 +61,7 @@ export interface MeetingWorkspaceProps {
   attendance: Array<{ userId: string; present: boolean; note: string | null }>;
   currentUserId: string;
   permissions: {
+    cancel: boolean;
     agenda: boolean;
     declareConflict: boolean;
     recordRoll: boolean;
@@ -114,6 +115,8 @@ export function MeetingWorkspace({
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [chosenCaseId, setChosenCaseId] = useState('');
+  const [confirmCancel, setConfirmCancel] = useState(false);
+  const cancelled = meeting.status === 'cancelled';
   const [draft, setDraft] = useState<MinutesDraft | null>(null);
   const saved = draft?.savedOver !== undefined;
   const minutesDraft =
@@ -226,7 +229,19 @@ export function MeetingWorkspace({
               {meeting.title}
             </h1>
           </div>
-          <PrintButton label="Print meeting summary" />
+          <div className="flex flex-wrap gap-2 print:hidden">
+            {permissions.cancel && !cancelled && !confirmCancel ? (
+              <Button
+                type="button"
+                variant="outline"
+                disabled={!hydrated || busy !== null}
+                onClick={() => setConfirmCancel(true)}
+              >
+                Cancel meeting
+              </Button>
+            ) : null}
+            <PrintButton label="Print meeting summary" />
+          </div>
         </div>
         <p className="text-muted-foreground mt-2 text-sm">
           {new Date(meeting.scheduledStart).toLocaleString('en-AU')}
@@ -239,6 +254,58 @@ export function MeetingWorkspace({
           <p className="mt-3 whitespace-pre-wrap">{meeting.notes}</p>
         ) : null}
       </header>
+
+      {cancelled ? (
+        <Alert tone="warning" title="This meeting is cancelled">
+          Its cases need another meeting. The agenda below is kept as a record.
+        </Alert>
+      ) : null}
+      {confirmCancel && !cancelled ? (
+        <section
+          aria-labelledby="cancel-meeting-heading"
+          className="border-border flex flex-col gap-3 rounded-lg border p-4 print:hidden"
+        >
+          <h2 id="cancel-meeting-heading" className="font-semibold">
+            Cancel this meeting?
+          </h2>
+          <p className="text-sm">
+            It stays on the calendar, marked as cancelled, and this cannot be undone. Its
+            cases go back to being ready for the committee, unless they are on another
+            meeting or have a vote open. Nobody is told automatically.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={!hydrated || busy !== null}
+              onClick={() =>
+                void send(
+                  'cancel-meeting',
+                  `/api/meetings/${meeting.id}`,
+                  'DELETE',
+                  null,
+                  'Meeting cancelled.',
+                  {
+                    saved: () => setConfirmCancel(false),
+                    conflict:
+                      'This meeting has minutes or a recorded outcome, so it cannot be cancelled.',
+                  },
+                )
+              }
+            >
+              {busy === 'cancel-meeting' ? 'Cancelling…' : 'Yes, cancel the meeting'}
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              disabled={busy !== null}
+              onClick={() => setConfirmCancel(false)}
+            >
+              Keep the meeting
+            </Button>
+          </div>
+        </section>
+      ) : null}
 
       {error ? (
         <Alert tone="destructive" role="alert" title="Not saved">
@@ -255,7 +322,7 @@ export function MeetingWorkspace({
         <h2 id="agenda-heading" className="text-xl font-semibold">
           Agenda
         </h2>
-        {permissions.agenda && availableCases.length > 0 ? (
+        {permissions.agenda && !cancelled && availableCases.length > 0 ? (
           <form
             className="flex flex-wrap items-end gap-3 print:hidden"
             onSubmit={(event) => {

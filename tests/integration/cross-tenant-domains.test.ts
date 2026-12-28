@@ -1516,6 +1516,11 @@ const CASES: readonly TenantCase[] = [
     fn: 'meetings/service.attestQuorum',
     run: (t) => domain('meetings/service').attestQuorum(t.meeting, { present: true }),
   },
+  // Before the minutes: a meeting that was held cannot be cancelled.
+  {
+    fn: 'meetings/service.cancelMeeting',
+    run: (t) => domain('meetings/service').cancelMeeting(t.meeting),
+  },
   {
     fn: 'meetings/service.recordMinutes',
     run: (t) =>
@@ -1525,10 +1530,6 @@ const CASES: readonly TenantCase[] = [
     fn: 'meetings/service.removeAgendaItem',
     run: (t) => domain('meetings/service').removeAgendaItem(t.agendaItem),
     control: 'writes',
-  },
-  {
-    fn: 'meetings/service.cancelMeeting',
-    run: (t) => domain('meetings/service').cancelMeeting(t.meeting),
   },
 
   // Certificates

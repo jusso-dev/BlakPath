@@ -92,6 +92,7 @@ const actionLabels: Record<string, string> = {
   start_review: 'Start review',
   ready_for_committee: 'Mark ready for committee',
   schedule_committee: 'Record committee scheduling',
+  unschedule_committee: 'Returned from committee without a sitting',
   record_decision: 'Record decision stage complete',
   withdraw: 'Record withdrawal',
   reopen: 'Reopen for intake review',

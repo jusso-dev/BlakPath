@@ -253,6 +253,7 @@ describe('WCAG 2.2 AA acceptance & keyboard interaction coverage (#19)', () => {
         attendance={[{ userId: 'u-1', present: true, note: null }]}
         currentUserId="u-1"
         permissions={{
+          cancel: true,
           agenda: true,
           declareConflict: true,
           recordRoll: true,

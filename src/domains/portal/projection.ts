@@ -31,6 +31,7 @@ const ACTION_SUMMARIES: Record<string, string> = {
   start_review: 'The organisation started review',
   ready_for_committee: 'The organisation marked it ready for committee',
   schedule_committee: 'The organisation recorded a committee sitting',
+  unschedule_committee: 'The application is waiting for another committee sitting',
   record_decision: 'The organisation recorded that a decision was made',
   withdraw: 'The application was withdrawn',
   reopen: 'The organisation reopened the application',
