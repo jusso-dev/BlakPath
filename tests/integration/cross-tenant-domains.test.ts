@@ -1436,6 +1436,10 @@ const CASES: readonly TenantCase[] = [
     run: (t) => domain('meetings/service').listAttendance(t.meeting),
   },
   {
+    fn: 'meetings/service.listMeetingRoster',
+    run: (t) => domain('meetings/service').listMeetingRoster(t.meeting),
+  },
+  {
     fn: 'meetings/service.listMeetingConflicts',
     run: (t) => domain('meetings/service').listMeetingConflicts(t.meeting),
   },
@@ -2356,10 +2360,6 @@ const TENANT_WIDE_READS: ReadonlyArray<{
     run: () => domain('meetings/service').exportMeetingsIcs(new Date()),
   },
   {
-    fn: 'meetings/service.listMeetingRoster',
-    run: () => domain('meetings/service').listMeetingRoster(),
-  },
-  {
     fn: 'memberships/service.listManagedMembers',
     run: () => domain('memberships/service').listManagedMembers(),
   },
@@ -2543,7 +2543,7 @@ const TENANT_WIDE_WRITES: ReadonlyArray<{
 ];
 
 /** Raise these with new cases. A lower number means coverage was lost. */
-const EXPECTED_COVERAGE = { withForeignIds: 149, reads: 43, writes: 9, total: 199 };
+const EXPECTED_COVERAGE = { withForeignIds: 150, reads: 42, writes: 9, total: 199 };
 
 /* ---------------------------------------------------------------------------
  * Harness

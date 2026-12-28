@@ -43,7 +43,7 @@ export default async function MeetingDetailPage({
         : await listAgenda(id);
       const [conflicts, roster, attendance, cases] = await Promise.all([
         listMeetingConflicts(id),
-        listMeetingRoster(),
+        listMeetingRoster(id),
         listAttendance(id),
         hasPermission(subject, 'meeting:agenda-manage')
           ? listAgendaCases()

@@ -6,7 +6,6 @@ import {
   exists,
   inArray,
   isNull,
-  notInArray,
   or,
   sql,
   type SQL,
@@ -38,6 +37,7 @@ import { currentScope } from '@/db/tenant-db';
 import { expectRow } from '@/db/expect-row';
 import { auditReason } from '@/domains/audit/hash';
 import { recordAudit } from '@/domains/audit/service';
+import { isActiveStaff } from '@/domains/memberships/staff';
 import { requireTenantContext, type TenantContext } from '@/lib/tenancy/context';
 import {
   requireAny,
@@ -197,9 +197,6 @@ function isExternalRefUniqueConstraintError(error: unknown): boolean {
   }
   return false;
 }
-
-/** Roles that do not hold a case. Kept out of the assignee filter. */
-const NON_ASSIGNEE_ROLE_SLUGS = ['applicant', 'applicant-representative'] as const;
 
 /** Build a human-friendly per-organisation reference from a fresh id. */
 function makeReference(id: string): string {
@@ -441,18 +438,10 @@ export async function listRegisterAssignees(): Promise<RegisterAssignee[]> {
   requirePermission(subjectFromContext(ctx), 'application:read-any');
   const scope = currentScope();
   return scope.db
-    .selectDistinct({ userId: users.id, name: users.name })
+    .select({ userId: users.id, name: users.name })
     .from(memberships)
     .innerJoin(users, eq(users.id, memberships.userId))
-    .innerJoin(membershipRoles, eq(membershipRoles.membershipId, memberships.id))
-    .innerJoin(roles, eq(roles.id, membershipRoles.roleId))
-    .where(
-      scope.where(
-        memberships.organisationId,
-        eq(memberships.status, 'active'),
-        notInArray(roles.slug, [...NON_ASSIGNEE_ROLE_SLUGS]),
-      ),
-    )
+    .where(scope.where(memberships.organisationId, isActiveStaff()))
     .orderBy(users.name);
 }
 
