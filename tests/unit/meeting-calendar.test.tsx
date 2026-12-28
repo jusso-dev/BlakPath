@@ -589,17 +589,27 @@ describe('MeetingCalendar UI', () => {
     const press = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
     const titleInput = () => screen.getByLabelText<HTMLInputElement>('Title');
 
-    async function openEditForm() {
-      details();
-      const view = render(
-        <MeetingCalendar
-          events={[]}
-          calendarEvents={[
-            { id: 'cal-1', title: 'Clinic', start: event.startAt, status: 'scheduled' },
-          ]}
-          canUpdateEvent
-        />,
-      );
+    const page = (change: { startAt?: string } = {}) => (
+      <MeetingCalendar
+        events={[]}
+        calendarEvents={[
+          {
+            id: 'cal-1',
+            title: 'Clinic',
+            start: change.startAt ?? event.startAt,
+            end: null,
+            status: 'scheduled',
+            allDay: false,
+            rrule: null,
+          },
+        ]}
+        canUpdateEvent
+      />
+    );
+
+    async function openEditForm(change: Parameters<typeof details>[0] = {}) {
+      details(change);
+      const view = render(page());
       fireEvent.click(await screen.findByRole('button', { name: 'Week' }));
       fireEvent.click(screen.getAllByRole('button', { name: /Clinic/ })[0]!);
       fireEvent.click(await screen.findByRole('button', { name: 'Edit event' }));
@@ -668,6 +678,77 @@ describe('MeetingCalendar UI', () => {
       press('Save changes');
       expect(await screen.findByText('Nothing was changed.')).toBeTruthy();
       expect(vi.mocked(fetch).mock.calls).toHaveLength(calls);
+    });
+
+    it('still replaces a field after its first value is put back', async () => {
+      await openEditForm();
+      fireEvent.change(titleInput(), { target: { value: 'My title' } });
+      refuse();
+      details({ title: 'Their title' });
+      press('Save changes');
+      await screen.findByRole('region', { name: 'Saved event' });
+      fireEvent.change(titleInput(), { target: { value: 'Clinic' } });
+      reply({ event });
+      press('Replace these with my changes');
+      expect(await screen.findByText('Event updated.')).toBeTruthy();
+      expect(sent(3)).toEqual({ title: 'Clinic', expected: { title: 'Their title' } });
+    });
+
+    it('keeps the comparison open while the start time is being retyped', async () => {
+      await openEditForm();
+      const form = within(screen.getByRole('form', { name: 'Edit calendar event' }));
+      const start = form.getByLabelText<HTMLInputElement>('Start');
+      const typed = start.value;
+      fireEvent.change(start, { target: { value: '2027-02-01T09:00' } });
+      refuse();
+      details({ startAt: todayIsoAt(15, 0) });
+      press('Save changes');
+      await screen.findByRole('region', { name: 'Saved event' });
+      fireEvent.change(start, { target: { value: '' } });
+      expect(screen.getByRole('region', { name: 'Saved event' })).toBeTruthy();
+      fireEvent.change(start, { target: { value: typed } });
+      reply({ event });
+      press('Replace these with my changes');
+      expect(await screen.findByText('Event updated.')).toBeTruthy();
+      expect(sent(3)).toMatchObject({
+        startAt: event.startAt,
+        expected: { startAt: todayIsoAt(15, 0) },
+      });
+    });
+
+    it('sends nothing for blank text or repeats put back as they were', async () => {
+      await openEditForm({ location: '', description: ' ' });
+      const repeats = within(
+        screen.getByRole('form', { name: 'Edit calendar event' }),
+      ).getByLabelText('Repeats');
+      fireEvent.change(repeats, { target: { value: 'DAILY' } });
+      fireEvent.change(repeats, { target: { value: 'none' } });
+      press('Save changes');
+      expect(await screen.findByText('Nothing was changed.')).toBeTruthy();
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('refuses a drag of an event someone else has changed, and keeps an open edit', async () => {
+      const { rerender } = await openEditForm();
+      fireEvent.change(titleInput(), { target: { value: 'My title' } });
+      fireEvent.change(screen.getByLabelText(/^Event$/), { target: { value: 'cal-1' } });
+      fireEvent.change(screen.getByLabelText(/new date/i), {
+        target: { value: '2027-02-01' },
+      });
+      refuse();
+      press('Move event');
+      expect(await screen.findByText(/already changed this event/)).toBeTruthy();
+      expect(sent(1)).toMatchObject({
+        expected: { startAt: event.startAt, allDay: false, rrule: null },
+      });
+
+      // The refreshed calendar has the new time, and the panel reads it again.
+      const moved = { startAt: todayIsoAt(15, 0) };
+      details(moved);
+      rerender(page(moved));
+      await waitFor(() => expect(fetch).toHaveBeenCalledTimes(3));
+      await screen.findByText(new Date(moved.startAt).toLocaleString('en-AU'));
+      expect(titleInput().value).toBe('My title');
     });
   });
 });

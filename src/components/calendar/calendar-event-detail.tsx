@@ -240,6 +240,8 @@ export function CalendarEventDetail({
   const [editBase, setEditBase] = useState<CalendarDetailEvent | null>(null);
   /** Set when a save was refused because someone else changed the event. */
   const [refused, setRefused] = useState(false);
+  /** Fields in saves that were refused. */
+  const [attempted, setAttempted] = useState<readonly EditableField[]>([]);
   /** The event as it is saved now, once read after a refusal. */
   const [newer, setNewer] = useState<CalendarDetailEvent | null>(null);
   const [editing, setEditing] = useState(false);
@@ -272,12 +274,17 @@ export function CalendarEventDetail({
   // Delete confirmation
   const [confirmDelete, setConfirmDelete] = useState(false);
   const lastSavedRevision = useRef<string | undefined>(undefined);
+  const editingNow = useRef(false);
+  useEffect(() => {
+    editingNow.current = editing;
+  }, [editing]);
 
   function hydrateEditForm(event: CalendarDetailEvent) {
     const startInput = toLocalDateTimeInput(event.startAt);
     const endInput = toLocalDateTimeInput(event.endAt);
     setEditBase(event);
     setRefused(false);
+    setAttempted([]);
     setNewer(null);
     setEditTitle(event.title);
     setEditStart(startInput);
@@ -322,8 +329,8 @@ export function CalendarEventDetail({
         const payload = (await response.json()) as EventDetailsPayload;
         if (!active) return;
         setDetails(payload);
-        hydrateEditForm(payload.event);
-        setEditing(false);
+        // Someone part way through an edit keeps it. Saving checks for clashes.
+        if (!editingNow.current) hydrateEditForm(payload.event);
         setLoadError(null);
       } catch {
         if (!active) return;
@@ -347,32 +354,43 @@ export function CalendarEventDetail({
     return payload.event;
   }
 
-  /** Only what this person changed, so the rest keeps whatever is saved now. */
+  /** What the form holds. A field left alone keeps its exact saved value. */
+  function formValues(base: CalendarDetailEvent): Required<EventChanges> {
+    const text = (typed: string, saved: string | null) =>
+      typed.trim() === (saved ?? '').trim() ? saved : typed.trim() || null;
+    // The times shown have no seconds, so only send one that was edited.
+    const time = (typed: string, shown: string, saved: string | null) => {
+      if (typed === shown) return saved;
+      const date = new Date(typed);
+      return Number.isNaN(date.getTime()) ? null : date.toISOString();
+    };
+    return {
+      title: editTitle.trim(),
+      description: text(editDescription, base.description),
+      location: text(editLocation, base.location),
+      resource: text(editResource, base.resource),
+      // Empty while someone is part way through typing a start time.
+      startAt: time(editStart, initialEditStart, base.startAt) ?? '',
+      endAt: time(editEnd, initialEditEnd, base.endAt),
+      allDay: editAllDay,
+      // Keeps an existing rule, such as one with an end date, unless edited.
+      rrule: editRecurrenceDirty ? buildRrule(editFreq, editCount) : base.rrule,
+      status: editStatus,
+    };
+  }
+
+  /**
+   * Only what this person changed, so the rest keeps whatever is saved now. A
+   * field they tried to save still counts if they put its first value back.
+   */
   function editedFields(base: CalendarDetailEvent): EventChanges {
-    const optional = (text: string) => text.trim() || null;
-    const changes: EventChanges = {};
-    if (editTitle.trim() !== base.title) changes.title = editTitle.trim();
-    if (editAllDay !== base.allDay) changes.allDay = editAllDay;
-    if (optional(editLocation) !== base.location) {
-      changes.location = optional(editLocation);
-    }
-    if (optional(editResource) !== base.resource) {
-      changes.resource = optional(editResource);
-    }
-    if (optional(editDescription) !== base.description) {
-      changes.description = optional(editDescription);
-    }
-    if (editStatus !== base.status) changes.status = editStatus;
-    // Preserve server timestamp precision (seconds/milliseconds) unless edited.
-    if (editStart !== initialEditStart) {
-      changes.startAt = new Date(editStart).toISOString();
-    }
-    if (editEnd !== initialEditEnd) {
-      changes.endAt = editEnd ? new Date(editEnd).toISOString() : null;
-    }
-    // Preserve existing RRULE (including UNTIL boundaries) unless recurrence changed.
-    if (editRecurrenceDirty) changes.rrule = buildRrule(editFreq, editCount);
-    return changes;
+    const values = formValues(base);
+    const fields = (Object.keys(values) as EditableField[]).filter(
+      (field) =>
+        (values[field] !== base[field] || attempted.includes(field)) &&
+        values[field] !== newer?.[field],
+    );
+    return Object.fromEntries(fields.map((field) => [field, values[field]]));
   }
 
   async function reloadAfterMutation(successText: string) {
@@ -402,7 +420,9 @@ export function CalendarEventDetail({
     if (Object.keys(changes).length === 0) {
       setActionError(null);
       setEditing(false);
-      setStatusMessage('Nothing was changed.');
+      setStatusMessage(
+        newer ? 'The event already has your changes.' : 'Nothing was changed.',
+      );
       return;
     }
     setBusy('edit');
@@ -424,6 +444,10 @@ export function CalendarEventDetail({
         };
         if (data.code === 'CONCURRENCY_CONFLICT') {
           setRefused(true);
+          setAttempted((fields) => [
+            ...fields,
+            ...(Object.keys(changes) as EditableField[]),
+          ]);
           const latest = await refreshDetails().catch(() => null);
           setNewer(latest);
           if (!latest) {
@@ -671,6 +695,8 @@ export function CalendarEventDetail({
   }
 
   const staffById = new Map(staffOptions.map((s) => [s.userId, s]));
+
+  const savedLines = editBase && newer ? savedValues(editedFields(editBase), newer) : [];
 
   return (
     <section
@@ -976,13 +1002,12 @@ export function CalendarEventDetail({
                       if (newer) hydrateEditForm(newer);
                     }}
                   >
-                    {newer
-                      ? savedValues(editedFields(editBase), newer).map((line) => (
-                          <p key={line} className="whitespace-pre-wrap">
-                            {line}
-                          </p>
-                        ))
-                      : null}
+                    {savedLines.length === 0 ? <p>It already has your changes.</p> : null}
+                    {savedLines.map((line) => (
+                      <p key={line} className="whitespace-pre-wrap">
+                        {line}
+                      </p>
+                    ))}
                   </SavedElsewhere>
                 </div>
               ) : null}

@@ -472,10 +472,13 @@ export function MeetingCalendar({
         body: JSON.stringify({
           startAt: to.toISOString(),
           ...(end ? { endAt: end } : {}),
-          // Refused if someone else has moved it since this calendar was loaded.
+          // Refused if someone else has changed when it is, or made it repeat,
+          // since this calendar was loaded.
           expected: {
             startAt: current.start,
-            ...(current.end !== undefined ? { endAt: current.end } : {}),
+            endAt: current.end,
+            allDay: current.allDay,
+            rrule: current.rrule,
           },
         }),
       });

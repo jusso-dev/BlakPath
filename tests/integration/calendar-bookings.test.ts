@@ -175,6 +175,13 @@ integration('room bookings', () => {
     const renamed = await update({ title: 'New name', expected: { title: 'Sitting' } });
     expect(renamed.event).toMatchObject({ title: 'New name', status: 'cancelled' });
 
+    // Dragging it, from a page loaded before a colleague made it repeat.
+    const once = { ...seen, allDay: false, rrule: null };
+    await update({ rrule: 'FREQ=WEEKLY;COUNT=4', expected: once });
+    await expect(
+      update({ startAt: new Date('2027-01-31T00:00:00.000Z'), expected: once }),
+    ).rejects.toMatchObject(conflict);
+
     const later = new Date('2027-02-01T03:00:00.000Z');
     const moves = await Promise.allSettled([
       update({ endAt: later, expected: seen }),
