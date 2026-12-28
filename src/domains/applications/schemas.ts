@@ -17,8 +17,18 @@ const APPLICATION_PRIORITIES = ['low', 'normal', 'high'] as const;
 /** Free-form organisation-defined intake fields (administrative only). */
 const intakeSchema = z.record(z.string(), z.unknown());
 
-/** Applicant's name as given — required, trimmed, bounded. */
-const applicantNameSchema = z.string().trim().min(1).max(200);
+/**
+ * Applicant's name as given — required, trimmed, bounded. U+FFFD is what a decoder
+ * writes for a letter it could not read, so a name holding one is already wrong.
+ */
+const applicantNameSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(200)
+  .refine((value) => !value.includes('\uFFFD'), {
+    message: 'Some letters in this name could not be read.',
+  });
 
 /** Optional external/legacy identifier for idempotent migration imports. */
 const externalReferenceSchema = z

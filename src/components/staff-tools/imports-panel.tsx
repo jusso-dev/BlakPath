@@ -11,6 +11,7 @@ import {
   MAX_IMPORT_CSV_ROWS,
   parseApplicationImportLines,
 } from '@/domains/imports/parse-lines';
+import { decodeImportFile, IMPORT_ENCODING_MESSAGE } from '@/domains/imports/read-file';
 import { staffJson } from '@/components/staff-tools/request';
 
 interface ImportResponse {
@@ -41,7 +42,11 @@ export function ImportsPanel() {
       return;
     }
     try {
-      const content = await file.text();
+      const content = decodeImportFile(new Uint8Array(await file.arrayBuffer()));
+      if (content === null) {
+        setError(IMPORT_ENCODING_MESSAGE);
+        return;
+      }
       setText(content);
       setFileName(file.name);
     } catch {
@@ -169,9 +174,10 @@ export function ImportsPanel() {
       <div className="grid gap-2">
         <Label htmlFor="import-csv-file">Upload CSV or text file (optional)</Label>
         <p id="import-csv-file-help" className="text-muted-foreground text-sm">
-          Accepts UTF-8 CSV or plain text up to 5,000 rows (processed in 100-row batches).
-          Optional columns: Name, Priority, External reference. Supplying an external
-          reference prevents duplicates if you re-run the same file.
+          Accepts CSV or plain text up to 5,000 rows (processed in 100-row batches). From
+          Excel, save as “CSV UTF-8” so letters such as ŋ are kept. Optional columns:
+          Name, Priority, External reference. Supplying an external reference prevents
+          duplicates if you re-run the same file.
         </p>
         <Input
           id="import-csv-file"
@@ -192,8 +198,9 @@ export function ImportsPanel() {
         <Label htmlFor="import-lines">Applications to import</Label>
         <p id="import-lines-help" className="text-muted-foreground text-sm">
           One person per line: Name, optional priority (low, normal or high), and optional
-          external reference. Wrap names containing commas in quotes. Lines starting with
-          # are ignored. Imported applications start as drafts. Nothing is decided.
+          external reference. You can paste rows from a spreadsheet. In typed rows, wrap
+          names containing commas in quotes. Lines starting with # are ignored. Imported
+          applications start as drafts. Nothing is decided.
         </p>
         <Textarea
           id="import-lines"
