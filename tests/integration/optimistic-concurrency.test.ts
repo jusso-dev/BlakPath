@@ -452,6 +452,52 @@ integration('optimistic concurrency', () => {
     });
   });
 
+  it('does not let an old page give back a permission a colleague removed', async () => {
+    const { rt, ctx } = await staffContext();
+    const roles = await import('@/domains/roles');
+    const admin = { ...ctx, permissions: new Set(['membership:manage'] as const) };
+    const run = <T>(work: () => Promise<T>) =>
+      rt.tenancy.runWithTenantContext(admin, work);
+    const { id } = await run(() =>
+      roles.createCustomRole({
+        slug: 'case-helper',
+        name: 'Case helper',
+        permissions: ['application:read-assigned', 'correspondence:send'],
+      }),
+    );
+    const load = async () => {
+      const role = (await run(roles.listOrganisationRoles)).find((row) => row.id === id);
+      if (!role) throw new Error('role missing');
+      return role;
+    };
+    const save = (input: Parameters<typeof roles.updateCustomRole>[1]) =>
+      run(() => roles.updateCustomRole(id, input));
+
+    const { revision: seenRevision, permissions } = await load();
+    const narrowed = await save({
+      permissions: ['application:read-assigned'],
+      seenRevision,
+    });
+    await expect(
+      save({ name: 'Renamed', permissions: [...permissions], seenRevision }),
+    ).rejects.toMatchObject({ code: 'CONCURRENCY_CONFLICT', status: 409 });
+    const kept = await load();
+    expect(kept).toMatchObject({
+      name: 'Case helper',
+      permissions: ['application:read-assigned'],
+    });
+    // The revision a save returns is the one the page would load.
+    expect(narrowed.revision).toBe(kept.revision);
+
+    const release = holdClaims(2);
+    try {
+      const rename = (name: string) => save({ name, seenRevision: kept.revision });
+      assertOneConflict(await Promise.allSettled([rename('One'), rename('Two')]));
+    } finally {
+      release();
+    }
+  });
+
   it('lets one review finalise and one decision finalise win', async () => {
     const { rt, ctx } = await staffContext();
     const application = await rt.tenancy.runWithTenantContext(ctx, () =>

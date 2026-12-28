@@ -20,6 +20,7 @@ const ROLES: OrganisationRoleView[] = [
     isSystem: false,
     permissions: ['application:read-assigned', 'correspondence:send'],
     memberCount: 0,
+    revision: 'r1',
   },
   {
     id: '00000000-0000-4000-8000-000000000502',
@@ -29,6 +30,7 @@ const ROLES: OrganisationRoleView[] = [
     isSystem: true,
     permissions: ['membership:manage', 'tenant:configure'],
     memberCount: 2,
+    revision: 's1',
   },
 ];
 
@@ -170,5 +172,82 @@ describe('CustomRoleEditor UI', () => {
       ),
     ).toBeTruthy();
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  describe('when someone else has changed the role', () => {
+    const [mine] = ROLES;
+    if (!mine) throw new Error('Expected a role.');
+    const theirs: OrganisationRoleView = {
+      ...mine,
+      name: 'Liaison',
+      permissions: ['application:read-assigned', 'meeting:create'],
+      revision: 'r2',
+    };
+    const reply = (body: unknown, status = 200) =>
+      vi.mocked(fetch).mockResolvedValueOnce(
+        new Response(JSON.stringify(body), {
+          status,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+    const sent = (call: number) =>
+      JSON.parse(String(vi.mocked(fetch).mock.calls[call]?.[1]?.body)) as unknown;
+    const press = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
+    const roleName = () => screen.getByLabelText<HTMLInputElement>('Role name');
+
+    /** Edit the name, save, and be refused. */
+    function saveAndBeRefused(roles: OrganisationRoleView[]) {
+      const view = render(<CustomRoleEditor roles={ROLES} />);
+      press('Edit');
+      fireEvent.change(roleName(), { target: { value: 'My name' } });
+      reply({ code: 'CONCURRENCY_CONFLICT', error: 'Changed.' }, 409);
+      reply({ roles });
+      press('Save role changes');
+      return view;
+    }
+
+    it('keeps the edits, shows what differs, and replaces it only when asked', async () => {
+      const { container } = saveAndBeRefused([theirs]);
+      const saved = await screen.findByRole('region', { name: 'Saved role' });
+      expect(sent(0)).toMatchObject({ name: 'My name', seenRevision: 'r1' });
+      expect(roleName().value).toBe('My name');
+      expect(saved.textContent).toContain('yours would add: correspondence:send');
+      expect(saved.textContent).toContain('yours would remove: meeting:create');
+      const results = await axe.run(container, {
+        runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa'] },
+      });
+      expect(results.violations).toEqual([]);
+
+      reply({ role: { ...mine, revision: 'r3' } });
+      press('Replace the saved role with mine');
+      expect(await screen.findByText('Updated custom role "My name".')).toBeTruthy();
+      expect(sent(2)).toMatchObject({
+        permissions: mine.permissions,
+        seenRevision: 'r2',
+      });
+    });
+
+    it('can take the saved role instead', async () => {
+      saveAndBeRefused([theirs]);
+      await screen.findByRole('region', { name: 'Saved role' });
+      press('Discard mine and use this one');
+      expect(roleName().value).toBe('Liaison');
+      expect(screen.getByLabelText<HTMLInputElement>(/meeting:create/).checked).toBe(
+        true,
+      );
+      expect(screen.queryByRole('region', { name: 'Saved role' })).toBeNull();
+      reply({ role: theirs });
+      press('Save role changes');
+      expect(await screen.findByText('Updated custom role "Liaison".')).toBeTruthy();
+      expect(sent(2)).toMatchObject({ seenRevision: 'r2' });
+    });
+
+    it('says so when the role has been deleted', async () => {
+      saveAndBeRefused([]);
+      expect(await screen.findByText('Someone else has deleted this role.')).toBeTruthy();
+      expect(roleName().value).toBe('My name');
+      press('Cancel');
+      expect(navigation.refresh).toHaveBeenCalled();
+    });
   });
 });

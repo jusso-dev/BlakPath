@@ -241,6 +241,8 @@ describe('custom roles service', () => {
           isSystem: false,
         },
       ], // loadOwnedCustomRole
+      [{ id: ROLE_ID, name: 'Community Liaison', description: null }], // SELECT ... FOR NO KEY UPDATE
+      [{ permissionKey: 'application:read-assigned' }], // tx.select(rolePermissions)
       [
         {
           id: ROLE_ID,
@@ -251,7 +253,6 @@ describe('custom roles service', () => {
           isSystem: false,
         },
       ], // tx.update(roles).returning()
-      [{ permissionKey: 'application:read-assigned' }], // tx.select(rolePermissions)
       [], // tx.delete(rolePermissions)
       [], // tx.insert(rolePermissions)
       [{ membershipId: 'mem-1' }], // memberRows count

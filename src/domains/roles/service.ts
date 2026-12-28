@@ -10,6 +10,9 @@ import {
 import { currentScope } from '@/db/tenant-db';
 import { expectRow } from '@/db/expect-row';
 import { recordAudit } from '@/domains/audit/service';
+import { beforeConditionalWrite } from '@/lib/concurrency/claim';
+import { ConcurrencyConflictError } from '@/lib/concurrency/error';
+import { contentRevision } from '@/lib/concurrency/revision';
 import { isPermission, type Permission } from '@/lib/permissions/catalog';
 import { requirePermission, subjectFromContext } from '@/lib/permissions/check';
 import { AuthorizationError } from '@/lib/permissions/errors';
@@ -43,6 +46,16 @@ export interface OrganisationRoleView {
   readonly isSystem: boolean;
   readonly permissions: readonly Permission[];
   readonly memberCount: number;
+  /** Names this saved copy of what the editor changes. Members do not affect it. */
+  readonly revision: string;
+}
+
+/** `permissions` must be sorted. */
+function roleRevision(
+  role: { name: string; description: string | null },
+  permissions: readonly Permission[],
+): string {
+  return contentRevision([role.name, role.description, permissions]);
 }
 
 const uuidSchema = z.uuid();
@@ -165,15 +178,19 @@ export async function listOrganisationRoles(): Promise<OrganisationRoleView[]> {
   }
 
   return visible
-    .map((role) => ({
-      id: role.id,
-      slug: role.slug,
-      name: role.name,
-      description: role.description,
-      isSystem: role.isSystem,
-      permissions: [...new Set(grantsByRole.get(role.id) ?? [])].sort() as Permission[],
-      memberCount: membersByRole.get(role.id)?.size ?? 0,
-    }))
+    .map((role) => {
+      const permissions = [...new Set(grantsByRole.get(role.id) ?? [])].sort();
+      return {
+        id: role.id,
+        slug: role.slug,
+        name: role.name,
+        description: role.description,
+        isSystem: role.isSystem,
+        permissions,
+        memberCount: membersByRole.get(role.id)?.size ?? 0,
+        revision: roleRevision(role, permissions),
+      };
+    })
     .sort((a, b) => {
       if (a.isSystem !== b.isSystem) return a.isSystem ? 1 : -1;
       return a.name.localeCompare(b.name);
@@ -272,6 +289,7 @@ export async function createCustomRole(
     isSystem: false,
     permissions: input.permissions,
     memberCount: 0,
+    revision: roleRevision(created, input.permissions),
   };
 }
 
@@ -304,27 +322,17 @@ export async function updateCustomRole(
   }
 
   const scope = currentScope();
+  const ownedRole = and(
+    eq(roles.id, roleId),
+    eq(roles.organisationId, scope.organisationId),
+    eq(roles.isSystem, false),
+  );
+  await beforeConditionalWrite();
   const { saved: updated, beforePermissions } = await scope.db.transaction(async (tx) => {
-    const patch: Partial<typeof roles.$inferInsert> = { updatedAt: new Date() };
-    if (input.name !== undefined) patch.name = input.name;
-    if (input.description !== undefined) patch.description = input.description;
-
-    const rows = await tx
-      .update(roles)
-      .set(patch)
-      .where(
-        and(
-          eq(roles.id, roleId),
-          eq(roles.organisationId, scope.organisationId),
-          eq(roles.isSystem, false),
-        ),
-      )
-      .returning();
-    const saved = rows[0];
-    if (!saved) throw new AuthorizationError('POLICY_DENIED');
-
-    // Read current grants inside the transaction after acquiring the row lock
-    // on `roles` so concurrent edits serialize and `before` stays accurate.
+    // Hold the role first, so simultaneous edits take turns and the grants read
+    // next are the ones being replaced. Assigning the role is not held up.
+    const [current] = await tx.select().from(roles).where(ownedRole).for('no key update');
+    if (!current) throw new AuthorizationError('POLICY_DENIED');
     const currentGrants = await tx
       .select({ permissionKey: rolePermissions.permissionKey })
       .from(rolePermissions)
@@ -333,6 +341,21 @@ export async function updateCustomRole(
       .map((g) => g.permissionKey)
       .filter((key): key is Permission => isPermission(key))
       .sort();
+    if (
+      input.seenRevision !== undefined &&
+      input.seenRevision !== roleRevision(current, currentPermissions)
+    ) {
+      throw new ConcurrencyConflictError(
+        'Someone else changed this role after you opened it.',
+      );
+    }
+
+    const patch: Partial<typeof roles.$inferInsert> = { updatedAt: new Date() };
+    if (input.name !== undefined) patch.name = input.name;
+    if (input.description !== undefined) patch.description = input.description;
+
+    const rows = await tx.update(roles).set(patch).where(ownedRole).returning();
+    const saved = expectRow(rows[0], 'role');
 
     if (input.permissions) {
       await tx.delete(rolePermissions).where(eq(rolePermissions.roleId, roleId));
@@ -382,14 +405,16 @@ export async function updateCustomRole(
       ),
     );
 
+  const permissions = input.permissions ?? beforePermissions;
   return {
     id: updated.id,
     slug: updated.slug,
     name: updated.name,
     description: updated.description,
     isSystem: false,
-    permissions: input.permissions ?? beforePermissions,
+    permissions,
     memberCount: new Set(memberRows.map((r) => r.membershipId)).size,
+    revision: roleRevision(updated, permissions),
   };
 }
 

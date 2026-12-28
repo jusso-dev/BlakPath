@@ -4,6 +4,10 @@ import { Lock, Pencil, Plus, ShieldCheck, Trash2 } from 'lucide-react';
 import { useMemo, useState, type FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
 import { StepUpDialog, useStepUp } from '@/components/auth/step-up-dialog';
+import {
+  SavedElsewhere,
+  useSavedRevision,
+} from '@/components/concurrency/saved-elsewhere';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -38,6 +42,17 @@ function slugifyName(name: string): string {
   return candidate.slice(0, 50).replace(/-+$/g, '');
 }
 
+/** Someone else changed the role after this person opened it. */
+class RoleChangedError extends Error {}
+
+/** The role as it is saved now, or null if it has been deleted. */
+async function readRole(id: string): Promise<OrganisationRoleView | null> {
+  const response = await fetch('/api/roles');
+  if (!response.ok) throw new Error('Roles could not be read.');
+  const body = (await response.json()) as { roles: OrganisationRoleView[] };
+  return body.roles.find((role) => role.id === id) ?? null;
+}
+
 async function roleMutation(
   url: string,
   method: 'POST' | 'PATCH' | 'DELETE',
@@ -65,6 +80,7 @@ async function roleMutation(
     code?: string;
     error?: string;
   } | null;
+  if (payload?.code === 'CONCURRENCY_CONFLICT') throw new RoleChangedError();
   if (payload?.code === 'ROLE_IN_USE') {
     throw new Error(
       'This role cannot be deleted while it is assigned to members or referenced by organisation invitations.',
@@ -111,6 +127,9 @@ export function CustomRoleEditor({ roles }: { roles: readonly OrganisationRoleVi
   const stepUp = useStepUp();
 
   const [editingRoleId, setEditingRoleId] = useState<string | null>(null);
+  /** The saved copy of the role being edited, as far as this page knows. */
+  const [savedRole, setSavedRole] = useState<OrganisationRoleView | null>(null);
+  const base = useSavedRevision(savedRole?.revision ?? '');
   const [formOpen, setFormOpen] = useState(false);
   const [name, setName] = useState('');
   const [slug, setSlug] = useState('');
@@ -132,6 +151,8 @@ export function CustomRoleEditor({ roles }: { roles: readonly OrganisationRoleVi
 
   function openCreateForm() {
     setEditingRoleId(null);
+    setSavedRole(null);
+    base.startFrom('');
     setName('');
     setSlug('');
     setSlugTouched(false);
@@ -144,6 +165,8 @@ export function CustomRoleEditor({ roles }: { roles: readonly OrganisationRoleVi
 
   function openEditForm(role: OrganisationRoleView) {
     setEditingRoleId(role.id);
+    setSavedRole(role);
+    base.startFrom(role.revision);
     setName(role.name);
     setSlug(role.slug);
     setSlugTouched(true);
@@ -158,6 +181,8 @@ export function CustomRoleEditor({ roles }: { roles: readonly OrganisationRoleVi
     setFormOpen(false);
     setEditingRoleId(null);
     setError(null);
+    // The list still shows the role as it was before someone else changed it.
+    if (base.refused) router.refresh();
   }
 
   function togglePermission(key: Permission) {
@@ -199,6 +224,7 @@ export function CustomRoleEditor({ roles }: { roles: readonly OrganisationRoleVi
             name: name.trim(),
             description: description.trim() ? description.trim() : null,
             permissions: selectedPermissions,
+            seenRevision: base.seenRevision,
           },
           () => stepUp.request(),
         );
@@ -221,6 +247,14 @@ export function CustomRoleEditor({ roles }: { roles: readonly OrganisationRoleVi
       setEditingRoleId(null);
       router.refresh();
     } catch (caught) {
+      if (editingRoleId && caught instanceof RoleChangedError) {
+        base.refuse();
+        // If this fails the edits stay, and saving again reads it again.
+        const latest = await readRole(editingRoleId).catch(() => undefined);
+        if (latest) setSavedRole(latest);
+        if (latest === null) setError('Someone else has deleted this role.');
+        return;
+      }
       setError(
         caught instanceof Error
           ? caught.message
@@ -425,6 +459,30 @@ export function CustomRoleEditor({ roles }: { roles: readonly OrganisationRoleVi
                 </div>
               </div>
 
+              {savedRole && base.refused ? (
+                <SavedElsewhere
+                  what="role"
+                  overtaken={base.overtaken}
+                  saving={busy}
+                  onDiscard={() => openEditForm(savedRole)}
+                >
+                  <p>
+                    {savedRole.name}
+                    {savedRole.description ? `: ${savedRole.description}` : ''}
+                  </p>
+                  <PermissionDifference
+                    label="Permissions yours would add"
+                    keys={selectedPermissions.filter(
+                      (key) => !savedRole.permissions.includes(key),
+                    )}
+                  />
+                  <PermissionDifference
+                    label="Permissions yours would remove"
+                    keys={savedRole.permissions.filter((key) => !selectedSet.has(key))}
+                  />
+                </SavedElsewhere>
+              ) : null}
+
               <div className="flex flex-wrap items-center gap-2">
                 <Button
                   type="submit"
@@ -438,9 +496,11 @@ export function CustomRoleEditor({ roles }: { roles: readonly OrganisationRoleVi
                 >
                   {busy
                     ? 'Saving…'
-                    : editingRoleId
-                      ? 'Save role changes'
-                      : 'Create custom role'}
+                    : base.overtaken
+                      ? 'Replace the saved role with mine'
+                      : editingRoleId
+                        ? 'Save role changes'
+                        : 'Create custom role'}
                 </Button>
                 <Button
                   type="button"
@@ -577,5 +637,20 @@ export function CustomRoleEditor({ roles }: { roles: readonly OrganisationRoleVi
         </ul>
       </details>
     </section>
+  );
+}
+
+function PermissionDifference({
+  label,
+  keys,
+}: {
+  label: string;
+  keys: readonly Permission[];
+}) {
+  return (
+    <p>
+      {label}:{' '}
+      {keys.length === 0 ? 'none' : <span className="font-mono">{keys.join(', ')}</span>}
+    </p>
   );
 }

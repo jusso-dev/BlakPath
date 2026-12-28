@@ -39,6 +39,8 @@ export const updateCustomRoleSchema = z
     name: z.string().trim().min(1).max(80).optional(),
     description: z.string().trim().max(300).nullable().optional(),
     permissions: rolePermissionsListSchema.optional(),
+    /** `revision` of the role being edited. Refused if it has changed since. */
+    seenRevision: z.string().max(64).optional(),
   })
   .refine(
     (value) =>
