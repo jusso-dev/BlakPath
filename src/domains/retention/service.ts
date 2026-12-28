@@ -12,7 +12,7 @@ import {
 import { currentScope, type TenantScope } from '@/db/tenant-db';
 import { expectRow } from '@/db/expect-row';
 import { recordAudit } from '@/domains/audit/service';
-import { toCsv } from '@/domains/reporting/csv';
+import { CSV_BOM, toCsv } from '@/domains/reporting/csv';
 import {
   assertDifferentActor,
   requirePermission,
@@ -555,7 +555,8 @@ export async function exportDestructionRegister(): Promise<string> {
   const ctx = requireTenantContext();
   requirePermission(subjectFromContext(ctx), 'retention:manage');
   const rows = await listDestructionRegister();
-  const csv = toCsv(DESTRUCTION_REGISTER_COLUMNS, destructionRegisterRows(rows));
+  const csv =
+    CSV_BOM + toCsv(DESTRUCTION_REGISTER_COLUMNS, destructionRegisterRows(rows));
   await recordAudit({
     action: 'retention.register_exported',
     resourceType: 'destruction_register',
