@@ -116,15 +116,13 @@ integration('room bookings', () => {
       emailVerified: true,
     }));
     await runtime.db.insert(runtime.schema.users).values(staff);
-    await runtime.db
-      .insert(runtime.schema.memberships)
-      .values(
-        staff.map(({ id }) => ({
-          organisationId,
-          userId: id,
-          status: 'active' as const,
-        })),
-      );
+    await runtime.db.insert(runtime.schema.memberships).values(
+      staff.map(({ id }) => ({
+        organisationId,
+        userId: id,
+        status: 'active' as const,
+      })),
+    );
     const options = await run(() => runtime.calendar.listCalendarStaffOptions());
     expect(options).toHaveLength(210);
   });
