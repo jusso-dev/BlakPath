@@ -63,12 +63,16 @@ function useSettingSave<F extends SettingsField>(
   const [pending, setPending] = useState(false);
   const [notice, setNotice] = useState<Notice>(null);
 
-  async function readSaved() {
+  /** Returns whether the saved copy could be read. */
+  async function readSaved(): Promise<boolean> {
     const response = await fetch('/api/organisation-settings');
     const body = (await response.json().catch(() => null)) as SettingsResponse | null;
     // Another organisation's settings are not a newer copy of these.
-    if (!response.ok || !body?.settings || body.organisationId !== organisationId) return;
+    if (!response.ok || !body?.settings || body.organisationId !== organisationId) {
+      return false;
+    }
     setSaved(body.settings[field]);
+    return true;
   }
 
   async function save(value: unknown) {
@@ -96,7 +100,12 @@ function useSettingSave<F extends SettingsField>(
       }
       if (body?.code === 'CONCURRENCY_CONFLICT') {
         base.refuse();
-        await readSaved().catch(() => undefined);
+        if (!(await readSaved().catch(() => false))) {
+          setNotice({
+            tone: 'err',
+            text: 'The newer copy could not be loaded. Save again to retry.',
+          });
+        }
         return;
       }
       setNotice({ tone: 'err', text: saveError(response.status, body) });

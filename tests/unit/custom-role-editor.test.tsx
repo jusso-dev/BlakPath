@@ -239,6 +239,15 @@ describe('CustomRoleEditor UI', () => {
       reply({ role: theirs });
       press('Save role changes');
       expect(await screen.findByText('Updated custom role "Liaison".')).toBeTruthy();
+
+      // Cancelling after a discard still refreshes the list, which is out of date.
+      cleanup();
+      saveAndBeRefused([theirs]);
+      await screen.findByRole('region', { name: 'Saved role' });
+      press('Discard mine and use this one');
+      navigation.refresh.mockClear();
+      press('Cancel');
+      expect(navigation.refresh).toHaveBeenCalledTimes(1);
       expect(sent(2)).toMatchObject({ seenRevision: 'r2' });
     });
 
@@ -246,8 +255,36 @@ describe('CustomRoleEditor UI', () => {
       saveAndBeRefused([]);
       expect(await screen.findByText('Someone else has deleted this role.')).toBeTruthy();
       expect(roleName().value).toBe('My name');
-      press('Cancel');
-      expect(navigation.refresh).toHaveBeenCalled();
+      navigation.refresh.mockClear();
+
+      // The server refuses a save to a missing role without saying why.
+      cleanup();
+      render(<CustomRoleEditor roles={ROLES} />);
+      press('Edit');
+      reply({ code: 'FORBIDDEN' }, 403);
+      reply({ roles: [] });
+      press('Save role changes');
+      expect(await screen.findByText('Someone else has deleted this role.')).toBeTruthy();
+      reply({ code: 'FORBIDDEN' }, 403);
+      reply({ roles: ROLES });
+      press('Save role changes');
+      expect(
+        await screen.findByText(/Your role does not allow that action/),
+      ).toBeTruthy();
+    });
+
+    it('says so when the newer role cannot be loaded, and tries again', async () => {
+      render(<CustomRoleEditor roles={ROLES} />);
+      press('Edit');
+      reply({ code: 'CONCURRENCY_CONFLICT' }, 409);
+      reply({}, 503);
+      press('Save role changes');
+      expect(await screen.findByText(/newer role could not be loaded/)).toBeTruthy();
+      reply({ code: 'CONCURRENCY_CONFLICT' }, 409);
+      reply({ roles: [theirs] });
+      press('Save role changes');
+      expect(await screen.findByRole('region', { name: 'Saved role' })).toBeTruthy();
+      expect(screen.queryByText(/newer role could not be loaded/)).toBeNull();
     });
   });
 });

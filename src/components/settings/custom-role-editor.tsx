@@ -45,6 +45,9 @@ function slugifyName(name: string): string {
 /** Someone else changed the role after this person opened it. */
 class RoleChangedError extends Error {}
 
+/** Not allowed, or the role no longer exists: the server does not say which. */
+class RoleRefusedError extends Error {}
+
 /** The role as it is saved now, or null if it has been deleted. */
 async function readRole(id: string): Promise<OrganisationRoleView | null> {
   const response = await fetch('/api/roles');
@@ -95,7 +98,7 @@ async function roleMutation(
     );
   }
   if (response.status === 403) {
-    throw new Error(
+    throw new RoleRefusedError(
       'Your role does not allow that action, or the record is no longer available.',
     );
   }
@@ -181,8 +184,9 @@ export function CustomRoleEditor({ roles }: { roles: readonly OrganisationRoleVi
     setFormOpen(false);
     setEditingRoleId(null);
     setError(null);
-    // The list still shows the role as it was before someone else changed it.
-    if (base.refused) router.refresh();
+    // The list may still show the role as it was before someone else changed it.
+    const listed = roles.find((role) => role.id === savedRole?.id);
+    if (base.refused || listed?.revision !== savedRole?.revision) router.refresh();
   }
 
   function togglePermission(key: Permission) {
@@ -247,13 +251,19 @@ export function CustomRoleEditor({ roles }: { roles: readonly OrganisationRoleVi
       setEditingRoleId(null);
       router.refresh();
     } catch (caught) {
-      if (editingRoleId && caught instanceof RoleChangedError) {
-        base.refuse();
-        // If this fails the edits stay, and saving again reads it again.
+      const changed = caught instanceof RoleChangedError;
+      if (editingRoleId && (changed || caught instanceof RoleRefusedError)) {
         const latest = await readRole(editingRoleId).catch(() => undefined);
-        if (latest) setSavedRole(latest);
-        if (latest === null) setError('Someone else has deleted this role.');
-        return;
+        if (latest === null) {
+          setError('Someone else has deleted this role.');
+          return;
+        }
+        if (changed) {
+          base.refuse();
+          if (latest) setSavedRole(latest);
+          else setError('The newer role could not be loaded. Save again to retry.');
+          return;
+        }
       }
       setError(
         caught instanceof Error
