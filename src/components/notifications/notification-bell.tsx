@@ -78,10 +78,15 @@ export function NotificationBell() {
           id="notification-panel"
           className="border-border bg-surface absolute top-full right-0 z-50 mt-2 rounded-lg border p-3 shadow-lg"
         >
-          <NotificationList compact onUnreadCountChange={setUnreadCount} />
+          <NotificationList
+            compact
+            onUnreadCountChange={setUnreadCount}
+            onFollow={() => setOpen(false)}
+          />
           <div className="border-border mt-2 border-t pt-2 text-right">
             <Link
               href="/notifications"
+              onClick={() => setOpen(false)}
               className="text-primary hover:text-primary-hover rounded-sm text-sm font-semibold"
             >
               View all notifications
