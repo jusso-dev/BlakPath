@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
+  anyOverlap,
+  bookedTimes,
+  isOverBefore,
   expandOccurrences,
   formatExdates,
   overlaps,
@@ -195,5 +198,60 @@ describe('exdates', () => {
     const [parsed] = parseIcs(ics).events;
     expect(parsed?.rrule).toBe('FREQ=WEEKLY;COUNT=4');
     expect(parsed?.exdates).toEqual([new Date(Date.UTC(2026, 8, 8, 9, 0, 0))]);
+  });
+});
+
+describe('booked times', () => {
+  const at = (iso: string) => new Date(iso);
+  const booking = {
+    startAt: at('2027-02-01T00:00:00.000Z'),
+    endAt: null,
+    allDay: false,
+    rrule: null,
+    exdate: null,
+    timezone: 'Australia/Sydney',
+  };
+
+  it('holds an all-day event from midnight to midnight, across a clock change', () => {
+    // Daylight saving ends on Sunday 4 April 2027, so that day has 25 hours.
+    const [day] = bookedTimes({
+      ...booking,
+      allDay: true,
+      startAt: at('2027-04-03T23:00:00.000Z'),
+    });
+    expect(day).toEqual({
+      start: Date.parse('2027-04-03T13:00:00.000Z'),
+      end: Date.parse('2027-04-04T14:00:00.000Z'),
+    });
+  });
+
+  it('does not count the day an all-day event ends at midnight', () => {
+    const [days] = bookedTimes({
+      ...booking,
+      allDay: true,
+      startAt: at('2027-01-31T13:00:00.000Z'),
+      endAt: at('2027-02-02T13:00:00.000Z'),
+    });
+    expect(days).toEqual({
+      start: Date.parse('2027-01-31T13:00:00.000Z'),
+      end: Date.parse('2027-02-02T13:00:00.000Z'),
+    });
+  });
+
+  it('finds an overlap anywhere in two lists, but not where they only touch', () => {
+    const times = (...pairs: [number, number][]) =>
+      pairs.map(([start, end]) => ({ start, end }));
+    expect(anyOverlap(times([0, 1], [10, 12]), times([2, 9], [11, 13]))).toBe(true);
+    expect(anyOverlap(times([0, 2], [4, 6]), times([2, 4], [6, 8]))).toBe(false);
+    expect(anyOverlap([], times([0, 1]))).toBe(false);
+  });
+
+  it('only rules out a repeating booking once its last date has passed', () => {
+    const weekly = { ...booking, rrule: 'FREQ=WEEKLY;COUNT=4' };
+    expect(isOverBefore(weekly, Date.parse('2027-02-22T00:30:00.000Z'))).toBe(false);
+    expect(isOverBefore(weekly, Date.parse('2027-04-01T00:00:00.000Z'))).toBe(true);
+    const until = { ...booking, rrule: 'FREQ=DAILY;UNTIL=20270301T000000Z' };
+    expect(isOverBefore(until, Date.parse('2027-03-01T00:30:00.000Z'))).toBe(false);
+    expect(isOverBefore(until, Date.parse('2027-03-10T00:00:00.000Z'))).toBe(true);
   });
 });

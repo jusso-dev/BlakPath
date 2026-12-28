@@ -1,0 +1,157 @@
+import { randomUUID } from 'node:crypto';
+import { eq } from 'drizzle-orm';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import type { TenantContext } from '@/lib/tenancy/context';
+
+/** Room and resource bookings on real Postgres. Skipped unless RUN_INTEGRATION=true. */
+const integration = process.env.RUN_INTEGRATION === 'true' ? describe : describe.skip;
+
+integration('room bookings', () => {
+  const userId = randomUUID();
+  let organisationId: string;
+  let close: (() => Promise<void>) | undefined;
+
+  async function load() {
+    const client = await import('@/db/client');
+    const schema = await import('@/db/schema');
+    const tenancy = await import('@/lib/tenancy/context');
+    const calendar = await import('@/domains/calendar');
+    close = () => client.sqlClient.end({ timeout: 5 });
+    return { db: client.db, schema, tenancy, calendar };
+  }
+  let runtime: Awaited<ReturnType<typeof load>>;
+
+  const run = <T>(work: () => Promise<T>) =>
+    runtime.tenancy.runWithTenantContext(
+      {
+        organisationId,
+        userId,
+        membershipId: randomUUID(),
+        permissions: new Set(['calendar:create', 'calendar:update-any']),
+        roles: ['integration-tester'],
+        sessionId: randomUUID(),
+        correlationId: randomUUID(),
+        requestId: randomUUID(),
+      } as TenantContext,
+      work,
+    );
+  type Create = Parameters<typeof runtime.calendar.createCalendarEvent>[0];
+  const book = (title: string, startAt: string, more: Partial<Create> = {}) =>
+    run(() =>
+      runtime.calendar.createCalendarEvent({
+        title,
+        resource: 'Hall',
+        startAt: new Date(startAt),
+        ...more,
+      }),
+    );
+  const clashes = async (...args: Parameters<typeof book>) =>
+    (await book(...args)).conflicts.map((event) => event.title);
+  const refused = { name: 'CalendarConflictError', code: 'RESOURCE_CONFLICT' };
+  const blockDoubleBookings = () =>
+    runtime.db
+      .insert(runtime.schema.featureFlags)
+      .values({ key: 'calendar-resource-hard-block', organisationId, enabled: true });
+
+  beforeAll(async () => {
+    runtime = await load();
+    await runtime.db.insert(runtime.schema.users).values({
+      id: userId,
+      name: 'Bookings Officer',
+      email: `bookings-${userId.slice(0, 8)}@example.test`,
+      emailVerified: true,
+    });
+  });
+  beforeEach(async () => {
+    organisationId = randomUUID();
+    await runtime.db.insert(runtime.schema.organisations).values({
+      id: organisationId,
+      legalName: 'Bookings Organisation',
+      slug: `bookings-${organisationId.slice(0, 8)}`,
+      status: 'active',
+    });
+  });
+  afterAll(async () => close?.());
+
+  it('finds a clash in a room with a long history', async () => {
+    const day = 86_400_000;
+    const start = Date.parse('2026-01-01T00:00:00.000Z');
+    await runtime.db.insert(runtime.schema.calendarEvents).values(
+      Array.from({ length: 60 }, (_, index) => ({
+        organisationId,
+        title: `Past ${index}`,
+        resource: 'Hall',
+        startAt: new Date(start + index * day),
+      })),
+    );
+    await book('Sitting', '2027-02-01T00:00:00.000Z');
+    expect(await clashes('Workshop', '2027-02-01T00:30:00.000Z')).toEqual(['Sitting']);
+    expect(await clashes('Later', '2027-02-01T05:00:00.000Z')).toEqual([]);
+  });
+
+  it('finds a clash with any date of a repeating booking', async () => {
+    // 10 am each Monday in Sydney, which is 23:00 UTC in summer and 00:00 in winter.
+    await book('Weekly circle', '2027-03-21T23:00:00.000Z', {
+      rrule: 'FREQ=WEEKLY;COUNT=4',
+      exdate: '20270328T230000Z',
+    });
+    expect(await clashes('Third week', '2027-04-05T00:15:00.000Z')).toEqual([
+      'Weekly circle',
+    ]);
+    expect(await clashes('Skipped week', '2027-03-28T23:15:00.000Z')).toEqual([]);
+    expect(await clashes('After the last', '2027-04-19T00:15:00.000Z')).toEqual([]);
+    // And the other way round: a new repeating booking over a single one.
+    expect(
+      await clashes('Daily', '2027-04-17T00:15:00.000Z', { rrule: 'FREQ=DAILY;COUNT=5' }),
+    ).toEqual(['After the last']);
+  });
+
+  it('treats an all-day event as the whole day', async () => {
+    await book('Open day', '2027-02-01T22:00:00.000Z', { allDay: true });
+    // 6 pm on the same Sydney day, then 8 am the next.
+    expect(await clashes('Evening', '2027-02-02T07:00:00.000Z')).toEqual(['Open day']);
+    expect(await clashes('Next day', '2027-02-02T21:00:00.000Z')).toEqual([]);
+  });
+
+  it('gives the room to one of two people booking at once', async () => {
+    await blockDoubleBookings();
+    for (let round = 1; round <= 5; round += 1) {
+      const at = `2027-02-0${round}T00:00:00.000Z`;
+      const results = await Promise.allSettled([book('One', at), book('Two', at)]);
+      expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+      expect(results.find((result) => result.status === 'rejected')).toMatchObject({
+        reason: refused,
+      });
+    }
+  });
+
+  it('refuses a move that clashes, but not cancelling or renaming', async () => {
+    const first = await book('First', '2027-02-01T00:00:00.000Z');
+    const second = await book('Second', '2027-02-01T00:30:00.000Z');
+    const third = await book('Third', '2027-02-01T06:00:00.000Z');
+    await blockDoubleBookings();
+    const update = (
+      id: string,
+      input: Parameters<typeof runtime.calendar.updateCalendarEvent>[1],
+    ) => run(() => runtime.calendar.updateCalendarEvent(id, input));
+
+    await expect(
+      update(third.event.id, { startAt: new Date('2027-02-01T00:15:00.000Z') }),
+    ).rejects.toMatchObject(refused);
+    // These two clashed before double bookings were blocked.
+    const renamed = await update(second.event.id, { title: 'Renamed', resource: 'Hall' });
+    expect(renamed.conflicts.map((event) => event.title)).toEqual(['First']);
+    const cancelled = await update(first.event.id, { status: 'cancelled' });
+    expect(cancelled.conflicts).toEqual([]);
+    // A cancelled event no longer holds the room, and cannot take it back.
+    await expect(update(first.event.id, { status: 'scheduled' })).rejects.toMatchObject(
+      refused,
+    );
+
+    const stored = await runtime.db
+      .select({ title: runtime.schema.calendarEvents.title })
+      .from(runtime.schema.calendarEvents)
+      .where(eq(runtime.schema.calendarEvents.organisationId, organisationId));
+    expect(stored).toHaveLength(3);
+  });
+});

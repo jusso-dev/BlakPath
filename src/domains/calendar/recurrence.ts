@@ -149,3 +149,91 @@ export function overlaps(
   const bE = bEnd ? bEnd.getTime() : bStart.getTime() + 3_600_000;
   return aStart.getTime() < bE && bStart.getTime() < aE;
 }
+
+const HOUR_MS = 3_600_000;
+const DAY_MS = 24 * HOUR_MS;
+/** More than any all-day event reaches past its own start or end. */
+export const BOOKING_MARGIN_MS = 2 * DAY_MS;
+
+/** What decides when an event holds its room or other resource. */
+export interface Booking {
+  startAt: Date;
+  endAt: Date | null;
+  allDay: boolean;
+  rrule: string | null;
+  exdate: string | null;
+  timezone: string;
+}
+
+export interface BookedTime {
+  start: number;
+  end: number;
+}
+
+/**
+ * Every period a booking holds its resource, in order. No end means one hour. An
+ * all-day event holds the whole of each day it touches, in its own time zone.
+ * Dates starting after `before` may be left out.
+ */
+export function bookedTimes(booking: Booking, before?: number): BookedTime[] {
+  const formatter =
+    createZoneFormatter(booking.timezone) ?? createZoneFormatter('UTC') ?? undefined;
+  const midnight = (time: number, addDays: number): number => {
+    if (!formatter) return time;
+    const wall = wallPartsInZone(new Date(time), formatter);
+    const day = new Date(Date.UTC(wall.year, wall.month - 1, wall.day + addDays));
+    return wallTimeToUtc(
+      {
+        year: day.getUTCFullYear(),
+        month: day.getUTCMonth() + 1,
+        day: day.getUTCDate(),
+        hour: 0,
+        minute: 0,
+        second: 0,
+      },
+      0,
+      formatter,
+    ).getTime();
+  };
+  return expandOccurrences({
+    start: booking.startAt,
+    end: booking.endAt,
+    rrule: booking.rrule,
+    exdate: booking.exdate,
+    timezone: booking.timezone,
+    from: booking.startAt,
+    to: new Date(before === undefined ? 8.64e15 : before + BOOKING_MARGIN_MS),
+  }).map((occurrence) => {
+    const start = occurrence.start.getTime();
+    const end = occurrence.end?.getTime() ?? start + HOUR_MS;
+    if (!booking.allDay) return { start, end };
+    // An end at midnight does not touch the day that starts then.
+    return { start: midnight(start, 0), end: midnight(Math.max(start, end - 1), 1) };
+  });
+}
+
+/** Cheap check that a booking's last date is over by `time`. */
+export function isOverBefore(booking: Booking, time: number): boolean {
+  const rule = parseRrule(booking.rrule);
+  const start = booking.startAt.getTime();
+  const length = (booking.endAt?.getTime() ?? start + HOUR_MS) - start;
+  const lastStart = !rule
+    ? start
+    : (rule.until?.getTime() ??
+      start + (rule.count ?? 365) * (rule.freq === 'DAILY' ? 1 : 7) * DAY_MS);
+  return lastStart + length + BOOKING_MARGIN_MS <= time;
+}
+
+/** Whether any two periods overlap. Both lists must be in order. */
+export function anyOverlap(a: readonly BookedTime[], b: readonly BookedTime[]): boolean {
+  let i = 0;
+  let j = 0;
+  for (;;) {
+    const x = a[i];
+    const y = b[j];
+    if (!x || !y) return false;
+    if (x.start < y.end && y.start < x.end) return true;
+    if (x.end <= y.end) i += 1;
+    else j += 1;
+  }
+}
