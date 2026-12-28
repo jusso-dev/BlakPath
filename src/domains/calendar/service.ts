@@ -92,8 +92,7 @@ export async function listCalendarStaffOptions(): Promise<CalendarStaffOption[]>
     .from(memberships)
     .innerJoin(users, eq(users.id, memberships.userId))
     .where(scope.where(memberships.organisationId, eq(memberships.status, 'active')))
-    .orderBy(asc(users.name))
-    .limit(200);
+    .orderBy(asc(users.name), asc(users.id));
 }
 
 const CALENDAR_READ = ['calendar:read-any', 'meeting:pack-access'] as const;
@@ -325,6 +324,10 @@ export async function createCalendarEvent(
   });
 }
 
+/**
+ * Every event, oldest first. Never cut short: a missing event looks like a free
+ * day, and the newest would be the ones to go.
+ */
 export async function listCalendarEvents(range?: {
   from?: Date;
   to?: Date;
@@ -341,8 +344,7 @@ export async function listCalendarEvents(range?: {
     .select()
     .from(calendarEvents)
     .where(scope.where(calendarEvents.organisationId, ...conditions))
-    .orderBy(asc(calendarEvents.startAt))
-    .limit(500);
+    .orderBy(asc(calendarEvents.startAt), asc(calendarEvents.id));
 }
 
 /** Expand recurring masters into occurrences for agenda/week views. */

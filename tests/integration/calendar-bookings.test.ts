@@ -27,7 +27,11 @@ integration('room bookings', () => {
         organisationId,
         userId,
         membershipId: randomUUID(),
-        permissions: new Set(['calendar:create', 'calendar:update-any']),
+        permissions: new Set([
+          'calendar:create',
+          'calendar:read-any',
+          'calendar:update-any',
+        ]),
         roles: ['integration-tester'],
         sessionId: randomUUID(),
         correlationId: randomUUID(),
@@ -87,6 +91,42 @@ integration('room bookings', () => {
     await book('Sitting', '2027-02-01T00:00:00.000Z');
     expect(await clashes('Workshop', '2027-02-01T00:30:00.000Z')).toEqual(['Sitting']);
     expect(await clashes('Later', '2027-02-01T05:00:00.000Z')).toEqual([]);
+  });
+
+  it('lists every event, including the newest', async () => {
+    const start = Date.parse('2024-01-01T00:00:00.000Z');
+    await runtime.db.insert(runtime.schema.calendarEvents).values(
+      Array.from({ length: 620 }, (_, index) => ({
+        organisationId,
+        title: `Event ${index}`,
+        startAt: new Date(start + index * 86_400_000),
+      })),
+    );
+    const { event } = await book('Just added', '2027-02-01T00:00:00.000Z');
+    const events = await run(() => runtime.calendar.listCalendarEvents());
+    expect(events).toHaveLength(621);
+    expect(events.at(-1)?.id).toBe(event.id);
+  });
+
+  it('offers every staff member as a guest', async () => {
+    const staff = Array.from({ length: 210 }, (_, index) => ({
+      id: randomUUID(),
+      name: `Staff ${String(index).padStart(3, '0')}`,
+      email: `staff-${index}-${organisationId.slice(0, 8)}@example.test`,
+      emailVerified: true,
+    }));
+    await runtime.db.insert(runtime.schema.users).values(staff);
+    await runtime.db
+      .insert(runtime.schema.memberships)
+      .values(
+        staff.map(({ id }) => ({
+          organisationId,
+          userId: id,
+          status: 'active' as const,
+        })),
+      );
+    const options = await run(() => runtime.calendar.listCalendarStaffOptions());
+    expect(options).toHaveLength(210);
   });
 
   it('finds a clash with any date of a repeating booking', async () => {
