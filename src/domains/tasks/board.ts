@@ -27,6 +27,44 @@ export function isDoneColumn(status: BoardColumn): boolean {
   return status === 'done';
 }
 
+/** The least a card needs to be placed on the board. */
+interface Card {
+  readonly id: string;
+  readonly status: BoardColumn;
+}
+
+/**
+ * Put a card where it was dropped: in the place of the card it landed on, or at
+ * the bottom of the column when it landed on none. Returns the board in its new
+ * order with the card's new neighbours, so what is saved is what is shown.
+ */
+export function dropCard<T extends Card>(
+  cards: readonly T[],
+  cardId: string,
+  status: BoardColumn,
+  overId?: string,
+): { cards: T[]; beforeId?: string; afterId?: string } | null {
+  const card = cards.find((candidate) => candidate.id === cardId);
+  if (!card) return null;
+  const column = cards.filter((candidate) => candidate.status === status);
+  const others = cards.filter(
+    (candidate) => candidate.id !== cardId && candidate.status !== status,
+  );
+  const target = column.findIndex((candidate) => candidate.id === overId);
+  const destination = column.filter((candidate) => candidate.id !== cardId);
+  // Within a column the cards between close up, so the target's own place is right
+  // whichever way the card moved.
+  const at = target === -1 ? destination.length : target;
+  destination.splice(at, 0, { ...card, status });
+  const beforeId = destination[at - 1]?.id;
+  const afterId = destination[at + 1]?.id;
+  return {
+    cards: [...others, ...destination],
+    ...(beforeId ? { beforeId } : {}),
+    ...(afterId ? { afterId } : {}),
+  };
+}
+
 /**
  * Compute a fractional position for a card dropped between two neighbours.
  *

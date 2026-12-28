@@ -8,6 +8,7 @@
 export {
   BOARD_COLUMNS,
   BOARD_PRIORITIES,
+  dropCard,
   isDoneColumn,
   positionBetween,
   type BoardColumn,
@@ -31,9 +32,11 @@ export {
   createTask,
   deleteTask,
   listBoardTasks,
+  listTaskAssignees,
   listTasks,
   moveTask,
   updateTask,
   type BoardTaskView,
+  type TaskAssignee,
   type TaskRow,
 } from './service';
