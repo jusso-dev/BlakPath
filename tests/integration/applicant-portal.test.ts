@@ -104,14 +104,12 @@ integration('applicant portal boundaries', () => {
   async function sendOwnApplication(ownId: string, otherId: string) {
     const { applications, db, portal, schema, tenancy } = runtime;
     const [membershipId, roleId] = [randomUUID(), randomUUID()];
-    await db
-      .insert(schema.memberships)
-      .values({
-        id: membershipId,
-        organisationId,
-        userId: staffUserId,
-        status: 'active',
-      });
+    await db.insert(schema.memberships).values({
+      id: membershipId,
+      organisationId,
+      userId: staffUserId,
+      status: 'active',
+    });
     await db
       .insert(schema.roles)
       .values({ id: roleId, organisationId, slug: 'intake', name: 'Intake' });
