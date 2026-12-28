@@ -167,6 +167,13 @@
     max-width: 100%;
     height: auto;
   }
+
+  /* A menu is as wide as its longest option, such as a name with an email
+     address. Keep it inside its column, so it cannot widen the whole page. */
+  select {
+    min-width: 0;
+    max-width: 100%;
+  }
 }
 
 /* --- Utility: visually hidden but available to assistive tech ---------- */
