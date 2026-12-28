@@ -1,4 +1,4 @@
-import { and, asc, eq, exists, isNull, or } from 'drizzle-orm';
+import { and, asc, eq, exists, ilike, isNull, or, type SQL } from 'drizzle-orm';
 import { uuidv7 } from 'uuidv7';
 import { z } from 'zod';
 import {
@@ -29,6 +29,7 @@ import {
   createClientSchema,
   createGroupSchema,
   createTeamSchema,
+  listClientsSchema,
   removeGroupMemberSchema,
   removeTeamMemberSchema,
   type AddGroupMemberInput,
@@ -37,6 +38,7 @@ import {
   type CreateClientInput,
   type CreateGroupInput,
   type CreateTeamInput,
+  type ListClientsInput,
   type RemoveGroupMemberInput,
   type RemoveTeamMemberInput,
 } from './schemas';
@@ -465,14 +467,15 @@ export async function createClient(raw: CreateClientInput): Promise<ClientRow> {
   return expectRow(row, 'client');
 }
 
-export async function listClients(): Promise<ClientRow[]> {
-  const ctx = requireTenantContext();
-  const subject = subjectFromContext(ctx);
+/**
+ * People the actor may see. read-any sees the whole tenant; read-assigned sees
+ * their own linked record plus people sitting in their teams.
+ */
+function readableClients(): SQL | undefined {
+  const subject = subjectFromContext(requireTenantContext());
   requireAny(subject, CLIENT_READ);
   const scope = currentScope();
-  // read-any sees the whole tenant; read-assigned sees own linked record plus
-  // clients sitting in the actor's teams.
-  const assignmentFilter = hasPermission(subject, 'client:read-any')
+  const assigned = hasPermission(subject, 'client:read-any')
     ? undefined
     : or(
         eq(clients.linkedUserId, subject.userId),
@@ -489,19 +492,62 @@ export async function listClients(): Promise<ClientRow[]> {
             ),
         ),
       );
+  return scope.where(clients.organisationId, isNull(clients.deletedAt), assigned);
+}
+
+export interface ClientOption {
+  id: string;
+  displayName: string;
+}
+
+/**
+ * Everyone the actor may link to a case, by name. Never cut short: a person
+ * missing here looks as though they have no record. Contact details stay sealed.
+ */
+export async function listClientOptions(): Promise<ClientOption[]> {
+  return currentScope()
+    .db.select({ id: clients.id, displayName: clients.displayName })
+    .from(clients)
+    .where(readableClients())
+    .orderBy(asc(clients.displayName), asc(clients.id));
+}
+
+const CLIENT_PAGE_SIZE = 100;
+
+export interface ClientPage {
+  clients: ClientRow[];
+  /** Everyone who matches, on every page. */
+  total: number;
+  page: number;
+  pages: number;
+}
+
+/** One page of the people register, optionally only names containing `q`. */
+export async function listClients(rawInput: ListClientsInput = {}): Promise<ClientPage> {
+  const input = listClientsSchema.parse(rawInput);
+  const scope = currentScope();
+  const matches = and(
+    readableClients(),
+    input.q
+      ? ilike(clients.displayName, `%${input.q.replace(/[\\%_]/g, '\\$&')}%`)
+      : undefined,
+  );
+  const total = await scope.db.$count(clients, matches);
+  const pages = Math.max(1, Math.ceil(total / CLIENT_PAGE_SIZE));
+  const page = Math.min(input.page, pages);
   const rows = await scope.db
     .select()
     .from(clients)
-    .where(
-      scope.where(
-        clients.organisationId,
-        isNull(clients.deletedAt),
-        ...(assignmentFilter ? [assignmentFilter] : []),
-      ),
-    )
-    .orderBy(asc(clients.displayName))
-    .limit(500);
-  return openClientRows(scope.organisationId, rows);
+    .where(matches)
+    .orderBy(asc(clients.displayName), asc(clients.id))
+    .limit(CLIENT_PAGE_SIZE)
+    .offset((page - 1) * CLIENT_PAGE_SIZE);
+  return {
+    clients: await openClientRows(scope.organisationId, rows),
+    total,
+    page,
+    pages,
+  };
 }
 
 export async function assignClient(

@@ -758,6 +758,12 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
                   className="border-input bg-surface h-10 rounded-md border px-3 text-sm"
                 >
                   <option value="">Not linked yet</option>
+                  {props.clientId &&
+                  !clients.some((client) => client.id === props.clientId) ? (
+                    <option value={props.clientId}>
+                      Linked to a client record you cannot open
+                    </option>
+                  ) : null}
                   {clients.map((client) => (
                     <option key={client.id} value={client.id}>
                       {client.displayName}

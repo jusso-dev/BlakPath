@@ -1,18 +1,37 @@
 'use client';
 
+import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useState, useTransition } from 'react';
 import { Button } from '@/components/ui/button';
 import { useHydrated } from '@/lib/hooks/use-hydrated';
 import type { ClientRow } from '@/domains/teams';
 
+function pageHref(search: string, page: number): string {
+  const params = new URLSearchParams();
+  if (search) params.set('q', search);
+  if (page > 1) params.set('page', String(page));
+  const query = params.toString();
+  return query ? `/clients?${query}` : '/clients';
+}
+
 /** Client register. Lists tenant clients, registers new ones, assigns teams. */
 export function ClientRegister({
   initial,
+  search = '',
+  total,
+  page = 1,
+  pages = 1,
   teams,
   canAssign,
 }: {
+  /** The people on this page. */
   initial: ClientRow[];
+  search?: string;
+  /** Everyone who matches the search, on every page. */
+  total: number;
+  page?: number;
+  pages?: number;
   teams: Array<{ id: string; name: string }>;
   canAssign: boolean;
 }) {
@@ -47,7 +66,11 @@ export function ClientRegister({
         setMessage('Could not register client.');
         return;
       }
-      setMessage('Client registered.');
+      setMessage(
+        pages > 1 || search
+          ? 'Client registered. Search for their name if they are not on this page.'
+          : 'Client registered.',
+      );
       setName('');
       setEmail('');
       router.refresh();
@@ -93,9 +116,45 @@ export function ClientRegister({
           Client records belong to your council only. Never shared across tenants.
         </p>
       </div>
+      <form
+        method="get"
+        action="/clients"
+        role="search"
+        className="flex flex-wrap items-end gap-2"
+      >
+        <div className="flex flex-col gap-1">
+          <label htmlFor="client-search" className="text-xs font-medium">
+            Search by name
+          </label>
+          <input
+            key={search}
+            id="client-search"
+            name="q"
+            type="search"
+            maxLength={200}
+            className="rounded border px-2 py-1 text-sm"
+            defaultValue={search}
+          />
+        </div>
+        <Button type="submit" size="sm" variant="outline">
+          Search
+        </Button>
+        {search ? (
+          <Link href="/clients" className="text-primary py-1 text-sm underline">
+            Show everyone
+          </Link>
+        ) : null}
+      </form>
+      <p className="text-muted-foreground text-sm">
+        {total} {total === 1 ? 'client' : 'clients'}
+        {search ? ` matching “${search}”` : ''}
+        {pages > 1 ? `, page ${page} of ${pages}` : ''}
+      </p>
       <ul className="divide-y rounded-lg border" aria-label="Clients">
         {initial.length === 0 ? (
-          <li className="text-muted-foreground p-3 text-sm">No clients yet.</li>
+          <li className="text-muted-foreground p-3 text-sm">
+            {search ? 'No client has that name.' : 'No clients yet.'}
+          </li>
         ) : null}
         {initial.map((c) => {
           const assigned = teamName(c.assignedTeamId);
@@ -148,6 +207,20 @@ export function ClientRegister({
           );
         })}
       </ul>
+      {pages > 1 ? (
+        <nav aria-label="Client pages" className="flex gap-4 text-sm">
+          {page > 1 ? (
+            <Link href={pageHref(search, page - 1)} className="text-primary underline">
+              Previous page
+            </Link>
+          ) : null}
+          {page < pages ? (
+            <Link href={pageHref(search, page + 1)} className="text-primary underline">
+              Next page
+            </Link>
+          ) : null}
+        </nav>
+      ) : null}
       <form
         onSubmit={onCreate}
         className="flex flex-wrap items-end gap-2"

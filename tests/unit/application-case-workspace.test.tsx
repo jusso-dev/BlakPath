@@ -347,4 +347,16 @@ describe('application case workspace', () => {
     expect(revokeObjectUrl).toHaveBeenCalledWith('blob:subject-bundle');
     clickSpy.mockRestore();
   });
+
+  it('does not call a case unlinked when the viewer cannot open the record', () => {
+    const clients = [{ id: 'client-2', displayName: 'Someone Else' }];
+    const { rerender } = render(workspace({ clientId: 'client-1', clients }));
+    const chosen = () =>
+      screen.getByLabelText<HTMLSelectElement>('Client record').selectedOptions[0]?.text;
+    expect(chosen()).toBe('Linked to a client record you cannot open');
+    rerender(workspace({ clientId: 'client-2', clients }));
+    expect(chosen()).toBe('Someone Else');
+    rerender(workspace({ clientId: null, clients }));
+    expect(chosen()).toBe('Not linked yet');
+  });
 });
