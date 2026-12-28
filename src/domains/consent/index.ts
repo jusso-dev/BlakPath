@@ -15,9 +15,12 @@ export {
 
 export {
   hasLiveConsent,
+  listConsentPeople,
   listConsents,
   listConsentsForClient,
   recordConsent,
   withdrawConsent,
+  type ConsentAccount,
+  type ConsentPeople,
   type ConsentRow,
 } from './service';

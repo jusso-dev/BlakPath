@@ -7,6 +7,7 @@ import {
   StaffToolFrame,
   ToolUnavailable,
 } from '@/components/staff-tools/staff-tool-frame';
+import { listConsentPeople } from '@/domains/consent';
 import { listRepresentativeAuthorisations } from '@/domains/representatives';
 import { loadToolPage } from '@/lib/staff/load-tool-page';
 
@@ -17,23 +18,25 @@ const description =
 
 export default async function RepresentativesPage() {
   const loaded = await loadToolPage('/representatives', async () => {
-    const rows = await listRepresentativeAuthorisations();
+    const [rows, people] = await Promise.all([
+      listRepresentativeAuthorisations(),
+      listConsentPeople(),
+    ]);
     const items: RepresentativeItem[] = rows.map((row) => ({
       id: row.id,
-      subjectUserId: row.subjectUserId,
-      representativeUserId: row.representativeUserId,
+      subjectName: row.subjectName,
+      representativeName: row.representativeName,
       purpose: row.purpose,
       status: row.status,
       expiresAt: row.expiresAt?.toISOString() ?? null,
-      consentRecordId: row.consentRecordId,
     }));
-    return items;
+    return { items, people: people.accounts };
   });
 
   return (
     <StaffToolFrame title="Representatives" description={description}>
       {loaded.kind === 'ready' ? (
-        <RepresentativesPanel items={loaded.data} />
+        <RepresentativesPanel items={loaded.data.items} people={loaded.data.people} />
       ) : (
         <ToolUnavailable kind={loaded.kind} />
       )}

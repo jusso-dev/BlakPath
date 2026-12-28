@@ -103,8 +103,8 @@ test('keyboard users can use organisation tool screens', async ({ page }) => {
   const controls = [
     ['/reports', 'Reports', 'Report'],
     ['/imports', 'Imports', 'Applications to import'],
-    ['/consents', 'Consents', 'Account ID of the person'],
-    ['/representatives', 'Representatives', 'Account ID of the person being represented'],
+    ['/consents', 'Consents', 'Person'],
+    ['/representatives', 'Representatives', 'Person being represented'],
     ['/settings/api-keys', 'API keys', 'Key name'],
     ['/settings/webhooks', 'Webhooks', 'Endpoint URL'],
     ['/settings/sso', 'Single sign-on', 'Provider key'],

@@ -11,6 +11,7 @@ import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { staffJson } from '@/components/staff-tools/request';
 import { formatStaffDate, humanStatus } from '@/components/staff-tools/staff-tool-frame';
+import { accountLabel, type PersonOption } from '@/components/staff-tools/person-option';
 import {
   COMMON_CONSENT_PURPOSES,
   CONSENT_METHODS,
@@ -18,10 +19,16 @@ import {
   GUARDIAN_RELATIONSHIPS,
   GUARDIAN_RELATIONSHIP_LABELS,
   consentMethodLabel,
+  consentPurposeLabel,
   guardianRelationshipLabel,
   type ConsentMethod,
   type GuardianRelationship,
 } from '@/domains/consent/methods';
+
+interface ConsentPeople {
+  accounts: readonly PersonOption[];
+  clients: ReadonlyArray<{ id: string; displayName: string }>;
+}
 
 interface ConsentItem {
   id: string;
@@ -40,12 +47,18 @@ interface ConsentItem {
   notes: string | null;
 }
 
-type TargetKind = 'subject' | 'client';
-
-export function ConsentsPanel({ canWrite }: { canWrite: boolean }) {
-  const [targetKind, setTargetKind] = useState<TargetKind>('subject');
-  const [targetId, setTargetId] = useState('');
-  const [purpose, setPurpose] = useState('representative-access');
+export function ConsentsPanel({
+  canWrite,
+  people,
+}: {
+  canWrite: boolean;
+  people: ConsentPeople;
+}) {
+  /** `subject:<account id>` or `client:<record id>`. */
+  const [person, setPerson] = useState('');
+  const [purposeChoice, setPurposeChoice] = useState<string>('representative-access');
+  /** Typed when none of the listed purposes fits. */
+  const [otherPurpose, setOtherPurpose] = useState('');
   const [method, setMethod] = useState<ConsentMethod>('signed_form');
   const [witnessName, setWitnessName] = useState('');
   const [guardianName, setGuardianName] = useState('');
@@ -59,16 +72,19 @@ export function ConsentsPanel({ canWrite }: { canWrite: boolean }) {
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
 
-  async function load(kind: TargetKind, id: string) {
-    const queryKey = kind === 'subject' ? 'subject' : 'client';
-    const response = await fetch(`/api/consents?${queryKey}=${encodeURIComponent(id)}`);
+  const [kind, id] = person.split(':');
+  const account = people.accounts.find((candidate) => candidate.id === id);
+  const personName = account
+    ? accountLabel(account)
+    : people.clients.find((candidate) => candidate.id === id)?.displayName;
+
+  async function load() {
+    const response = await fetch(`/api/consents?${kind}=${id}`);
     if (!response.ok) {
       throw new Error(
         response.status === 403
           ? 'Your role does not allow that action, or the record is no longer available.'
-          : kind === 'subject'
-            ? 'Those consents could not be loaded. Check the account ID and try again.'
-            : 'Those consents could not be loaded. Check the client record ID and try again.',
+          : 'Those consents could not be loaded. Please try again.',
       );
     }
     const body = (await response.json()) as { consents: ConsentItem[] };
@@ -86,7 +102,7 @@ export function ConsentsPanel({ canWrite }: { canWrite: boolean }) {
           setError(null);
           setMessage(null);
           try {
-            await load(targetKind, targetId.trim());
+            await load();
           } catch (caught) {
             setError(
               caught instanceof Error
@@ -98,57 +114,54 @@ export function ConsentsPanel({ canWrite }: { canWrite: boolean }) {
           }
         }}
       >
-        <fieldset className="grid gap-2">
-          <legend className="text-sm font-medium">Person record type</legend>
-          <div className="flex flex-wrap gap-4 text-sm">
-            <label className="flex items-center gap-2">
-              <input
-                type="radio"
-                name="consent-target-kind"
-                checked={targetKind === 'subject'}
-                onChange={() => {
-                  setTargetKind('subject');
-                  setLoaded(false);
-                  setItems([]);
-                }}
-              />
-              <span>Portal account ID</span>
-            </label>
-            <label className="flex items-center gap-2">
-              <input
-                type="radio"
-                name="consent-target-kind"
-                checked={targetKind === 'client'}
-                onChange={() => {
-                  setTargetKind('client');
-                  setLoaded(false);
-                  setItems([]);
-                }}
-              />
-              <span>Client record ID (no portal account)</span>
-            </label>
-          </div>
-        </fieldset>
         <Field
           id="consent-subject"
-          label={
-            targetKind === 'subject'
-              ? 'Account ID of the person'
-              : 'Client record ID of the person'
-          }
+          label="Person"
           required
           description="Consent is looked up for one person at a time. Agreement is never inferred."
         >
           {(props) => (
-            <Input
+            <select
               {...props}
-              value={targetId}
-              autoComplete="off"
-              spellCheck={false}
-              onChange={(event) => setTargetId(event.target.value)}
-            />
+              value={person}
+              disabled={busy !== null}
+              onChange={(event) => {
+                setPerson(event.target.value);
+                setLoaded(false);
+                setItems([]);
+                setMessage(null);
+                setError(null);
+              }}
+              className="border-input bg-surface h-10 w-full rounded-md border px-3 text-sm"
+            >
+              <option value="">Choose a person</option>
+              {people.accounts.length > 0 ? (
+                <optgroup label="People with an applicant account">
+                  {people.accounts.map((account) => (
+                    <option key={account.id} value={`subject:${account.id}`}>
+                      {accountLabel(account)}
+                    </option>
+                  ))}
+                </optgroup>
+              ) : null}
+              {people.clients.length > 0 ? (
+                <optgroup label="Client records">
+                  {people.clients.map((client) => (
+                    <option key={client.id} value={`client:${client.id}`}>
+                      {client.displayName}
+                    </option>
+                  ))}
+                </optgroup>
+              ) : null}
+            </select>
           )}
         </Field>
+        {people.accounts.length + people.clients.length === 0 ? (
+          <p className="text-muted-foreground text-sm">
+            There is nobody to choose yet. You can choose people on the cases and client
+            records you can see.
+          </p>
+        ) : null}
         <Button type="submit" variant="outline" disabled={busy !== null}>
           {busy === 'lookup' ? 'Loading…' : 'Show consents'}
         </Button>
@@ -164,10 +177,8 @@ export function ConsentsPanel({ canWrite }: { canWrite: boolean }) {
             setMessage(null);
             try {
               await staffJson('/api/consents', 'POST', {
-                ...(targetKind === 'subject'
-                  ? { subjectUserId: targetId.trim() }
-                  : { clientId: targetId.trim() }),
-                purpose: purpose.trim(),
+                ...(kind === 'client' ? { clientId: id } : { subjectUserId: id }),
+                purpose: purposeChoice === 'other' ? otherPurpose.trim() : purposeChoice,
                 method,
                 ...(method === 'verbal_witnessed' && witnessName.trim()
                   ? { witnessName: witnessName.trim() }
@@ -186,8 +197,9 @@ export function ConsentsPanel({ canWrite }: { canWrite: boolean }) {
               setNotes('');
               setWitnessName('');
               setGuardianName('');
-              setMessage('Consent recorded.');
-              await load(targetKind, targetId.trim());
+              setExpiresAt('');
+              setMessage(`Consent recorded for ${personName}.`);
+              await load();
             } catch (caught) {
               setError(
                 caught instanceof Error ? caught.message : 'That could not be saved.',
@@ -197,30 +209,48 @@ export function ConsentsPanel({ canWrite }: { canWrite: boolean }) {
             }
           }}
         >
-          <h2 className="text-lg font-semibold">Record a grant</h2>
-          <Field
-            id="consent-purpose"
-            label="Purpose"
-            required
-            description="Use representative-access when this grant will back a representative. Other purposes (for example evidence-handling or inter-organisation-sharing) are stored exactly as written."
-          >
+          <h2 className="text-lg font-semibold">Record consent</h2>
+          <Field id="consent-purpose" label="What they agreed to" required>
             {(props) => (
-              <>
-                <Input
-                  {...props}
-                  list="consent-common-purposes"
-                  value={purpose}
-                  maxLength={200}
-                  onChange={(event) => setPurpose(event.target.value)}
-                />
-                <datalist id="consent-common-purposes">
-                  {COMMON_CONSENT_PURPOSES.map((value) => (
-                    <option key={value} value={value} />
-                  ))}
-                </datalist>
-              </>
+              <select
+                {...props}
+                value={purposeChoice}
+                disabled={busy !== null}
+                onChange={(event) => setPurposeChoice(event.target.value)}
+                className="border-input bg-surface h-10 w-full rounded-md border px-3 text-sm"
+              >
+                {COMMON_CONSENT_PURPOSES.map((value) => (
+                  <option key={value} value={value}>
+                    {consentPurposeLabel(value)}
+                  </option>
+                ))}
+                <option value="other">Something else</option>
+              </select>
             )}
           </Field>
+          {purposeChoice === 'other' ? (
+            <Field
+              id="consent-other-purpose"
+              label="Describe it"
+              required
+              description="Stored exactly as written."
+            >
+              {(props) => (
+                <Input
+                  {...props}
+                  value={otherPurpose}
+                  maxLength={200}
+                  onChange={(event) => setOtherPurpose(event.target.value)}
+                />
+              )}
+            </Field>
+          ) : null}
+          {kind === 'client' && purposeChoice === 'representative-access' ? (
+            <Alert tone="warning" title="This will not back a representative">
+              A representative can only be recorded for someone with an applicant account.
+              Choose their account in the list above, if they have one.
+            </Alert>
+          ) : null}
 
           <div className="grid gap-2">
             <Label htmlFor="consent-method">How consent was given</Label>
@@ -313,8 +343,17 @@ export function ConsentsPanel({ canWrite }: { canWrite: boolean }) {
               onChange={(event) => setNotes(event.target.value)}
             />
           </div>
-          <Button type="submit" disabled={busy !== null}>
-            {busy === 'record' ? 'Recording…' : 'Record consent'}
+          {person ? null : (
+            <p className="text-muted-foreground text-sm">
+              Choose the person at the top of the page first.
+            </p>
+          )}
+          <Button type="submit" disabled={busy !== null || !person}>
+            {busy === 'record'
+              ? 'Recording…'
+              : personName
+                ? `Record consent for ${personName}`
+                : 'Record consent'}
           </Button>
         </form>
       ) : null}
@@ -336,7 +375,7 @@ export function ConsentsPanel({ canWrite }: { canWrite: boolean }) {
         </p>
         {!loaded ? (
           <p className="text-muted-foreground mt-2 text-sm">
-            Enter a person’s account ID or client record ID and choose Show consents.
+            Choose a person, then Show consents.
           </p>
         ) : items.length === 0 ? (
           <p className="text-muted-foreground mt-2 text-sm">
@@ -352,7 +391,7 @@ export function ConsentsPanel({ canWrite }: { canWrite: boolean }) {
                 <li key={item.id} className="flex flex-col gap-2 py-3">
                   <div className="flex flex-wrap items-center gap-2">
                     <p className="text-sm font-medium">
-                      {item.purpose} · {humanStatus(item.status)}
+                      {consentPurposeLabel(item.purpose)} · {humanStatus(item.status)}
                     </p>
                     <Badge tone="neutral" icon={FileCheck2}>
                       {consentMethodLabel(item.method)}
@@ -382,9 +421,6 @@ export function ConsentsPanel({ canWrite }: { canWrite: boolean }) {
                     </p>
                   ) : null}
                   {item.notes ? <p className="text-sm">{item.notes}</p> : null}
-                  <p className="text-muted-foreground text-xs break-all">
-                    Record {item.id}
-                  </p>
                   {canWrite && item.status === 'granted' && !item.revokedAt ? (
                     <div>
                       <Button
@@ -402,7 +438,7 @@ export function ConsentsPanel({ canWrite }: { canWrite: boolean }) {
                               setMessage(
                                 'Consent withdrawn and any linked representative authorisations revoked.',
                               );
-                              await load(targetKind, targetId.trim());
+                              await load();
                             } catch (caught) {
                               setError(
                                 caught instanceof Error
@@ -415,7 +451,9 @@ export function ConsentsPanel({ canWrite }: { canWrite: boolean }) {
                           })();
                         }}
                       >
-                        {busy === item.id ? 'Withdrawing…' : `Withdraw ${item.purpose}`}
+                        {busy === item.id
+                          ? 'Withdrawing…'
+                          : `Withdraw: ${consentPurposeLabel(item.purpose)}`}
                       </Button>
                     </div>
                   ) : null}

@@ -9,5 +9,6 @@ export {
   listRepresentativeAuthorisations,
   requestRepresentativeAccess,
   revokeRepresentativeAccess,
+  type NamedRepresentative,
   type RepresentativeRow,
 } from './service';
