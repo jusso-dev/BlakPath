@@ -91,7 +91,12 @@ export function RepresentativesPanel({
             />
           )}
         </Field>
-        <Field id="rep-user" label="Account ID of the representative" required>
+        <Field
+          id="rep-user"
+          label="Account ID of the representative"
+          required
+          description="They must already have an account with this organisation."
+        >
           {(props) => (
             <Input
               {...props}

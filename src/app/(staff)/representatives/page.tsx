@@ -13,7 +13,7 @@ import { loadToolPage } from '@/lib/staff/load-tool-page';
 export const metadata: Metadata = { title: 'Representatives — BlakPath' };
 
 const description =
-  'Let an authorised person act for someone else. Access stays pending until you activate it, and activation needs a live consent grant. Nothing here is automatic.';
+  'Record that a person may act for someone else. Each authorisation stays pending until you activate it, and that needs a live consent grant. This is a record only: it does not let the representative open the person’s case in BlakPath.';
 
 export default async function RepresentativesPage() {
   const loaded = await loadToolPage('/representatives', async () => {
