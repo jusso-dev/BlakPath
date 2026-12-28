@@ -30,9 +30,11 @@ const integration = process.env.RUN_INTEGRATION === 'true' ? describe : describe
 
 integration('reminder sweep idempotency', () => {
   let cleanup: (() => Promise<void>) | undefined;
+  let close: (() => Promise<void>) | undefined;
 
   afterAll(async () => {
     await cleanup?.();
+    await close?.();
   });
 
   it('re-runs a crashed sweep without duplicating per-user notifications', async () => {
@@ -52,8 +54,8 @@ integration('reminder sweep idempotency', () => {
         .delete(schema.organisations)
         .where(drizzle.eq(schema.organisations.id, orgId));
       await db.delete(schema.users).where(drizzle.inArray(schema.users.id, userIds));
-      await sqlClient.end({ timeout: 5 });
     };
+    close = () => sqlClient.end({ timeout: 5 });
 
     await db.insert(schema.organisations).values({
       id: orgId,
@@ -126,5 +128,90 @@ integration('reminder sweep idempotency', () => {
 
     // A third run is a no-op: the reminder is marked sent.
     await expect(calendar.processReminderSweep(input)).resolves.toEqual({ sent: 0 });
+  }, 30_000);
+
+  it('reminds people of every date, and again when the time changes', async () => {
+    const { db } = await import('@/db/client');
+    const schema = await import('@/db/schema');
+    const calendar = await import('@/domains/calendar');
+    const { runWithTenantContext } = await import('@/lib/tenancy/context');
+    const { eq } = await import('drizzle-orm');
+    const { randomUUID } = await import('node:crypto');
+    const organisationId = randomUUID();
+    const userId = randomUUID();
+    await db.insert(schema.organisations).values({
+      id: organisationId,
+      legalName: 'Repeating Reminder Organisation',
+      slug: `reminders-${organisationId.slice(0, 8)}`,
+      status: 'active',
+    });
+    await db.insert(schema.users).values({
+      id: userId,
+      name: 'Repeat Tester',
+      email: `repeat-${userId.slice(0, 8)}@example.test`,
+    });
+    const context = {
+      organisationId,
+      userId,
+      membershipId: randomUUID(),
+      permissions: new Set(['calendar:create', 'calendar:update-any']),
+      roles: ['integration-tester'],
+      sessionId: randomUUID(),
+      correlationId: randomUUID(),
+      requestId: randomUUID(),
+    } as Parameters<typeof runWithTenantContext>[0];
+    const run = <T>(work: () => Promise<T>) => runWithTenantContext(context, work);
+    async function add(title: string, startAt: string, rrule?: string) {
+      const { event } = await run(() =>
+        calendar.createCalendarEvent({
+          title,
+          startAt: new Date(startAt),
+          ...(rrule ? { rrule } : {}),
+        }),
+      );
+      await db
+        .insert(schema.calendarEventAttendees)
+        .values({ organisationId, eventId: event.id, userId });
+      await run(() => calendar.addReminder(event.id, { minutesBefore: 60 }));
+      return event.id;
+    }
+    const sweep = async (now: string) => {
+      const input = { organisationId, correlationId: 'repeat', now: new Date(now) };
+      const { sent } = await calendar.processReminderSweep(input);
+      expect(await calendar.processReminderSweep(input)).toEqual({ sent: 0 });
+      return sent;
+    };
+    const bodies = async () =>
+      (
+        await db
+          .select({ body: schema.notifications.body })
+          .from(schema.notifications)
+          .where(eq(schema.notifications.organisationId, organisationId))
+          .orderBy(schema.notifications.createdAt)
+      ).map((row) => row.body);
+
+    await add('Circle', '2027-02-01T00:00:00.000Z', 'FREQ=WEEKLY;COUNT=3');
+    expect(await sweep('2027-01-31T23:05:00.000Z')).toBe(1);
+    expect(await sweep('2027-02-04T00:00:00.000Z')).toBe(0);
+    expect(await sweep('2027-02-07T23:05:00.000Z')).toBe(1);
+    expect(await sweep('2027-02-14T23:05:00.000Z')).toBe(1);
+    expect(await sweep('2027-02-21T23:05:00.000Z')).toBe(0);
+    const weekly = await bodies();
+    expect(weekly.map((body) => /\d+ February/.exec(body ?? '')?.[0])).toEqual([
+      '1 February',
+      '8 February',
+      '15 February',
+    ]);
+
+    // Reminded of 11 am, then it moves to 11.30 am.
+    const moved = await add('Sitting', '2027-03-01T00:00:00.000Z');
+    expect(await sweep('2027-02-28T23:05:00.000Z')).toBe(1);
+    const update = (input: Parameters<typeof calendar.updateCalendarEvent>[1]) =>
+      run(() => calendar.updateCalendarEvent(moved, input));
+    await update({ title: 'Renamed' });
+    expect(await sweep('2027-02-28T23:10:00.000Z')).toBe(0);
+    await update({ startAt: new Date('2027-03-01T00:30:00.000Z') });
+    expect(await sweep('2027-02-28T23:35:00.000Z')).toBe(1);
+    expect((await bodies()).at(-1)).toContain('11:30 am');
   }, 30_000);
 });

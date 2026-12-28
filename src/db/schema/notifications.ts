@@ -42,7 +42,7 @@ export const notifications = pgTable(
     /** When an email copy was dispatched by the notification worker. */
     emailedAt: timestamp('emailed_at', { withTimezone: true }),
     /**
-     * Optional producer idempotency key, e.g. `calendar-reminder:<id>:<user>`.
+     * Optional producer idempotency key, e.g. `calendar-reminder:<id>:<user>:<start>`.
      * Unique per tenant so a retried producer (a reminder sweep that crashed
      * part-way) cannot create, or email, the same notification twice.
      */
