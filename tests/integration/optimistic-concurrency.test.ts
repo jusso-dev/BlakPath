@@ -323,6 +323,44 @@ integration('optimistic concurrency', () => {
     expect(invitation?.status).toBe('completed');
   });
 
+  it("does not let an old page replace a colleague's form", async () => {
+    const { rt, ctx } = await staffContext();
+    const { formRevision, getForm, updateForm } = rt.forms;
+    const run = <T>(work: () => Promise<T>) => rt.tenancy.runWithTenantContext(ctx, work);
+    const opened = await run(() => rt.forms.createForm({ title: 'Family history' }));
+    const seenRevision = formRevision(opened);
+    const question = {
+      id: randomUUID(),
+      key: 'family_line',
+      label: 'Family line',
+      type: 'text' as const,
+      required: false,
+    };
+
+    // Publishing is not an edit, so it does not get in the way of one.
+    await run(() => rt.forms.publishForm(opened.id));
+    const first = await run(() =>
+      updateForm(opened.id, { fields: [question], seenRevision }),
+    );
+    await expect(
+      run(() => updateForm(opened.id, { title: 'Old page', fields: [], seenRevision })),
+    ).rejects.toMatchObject({ code: 'CONCURRENCY_CONFLICT', status: 409 });
+    const kept = await run(() => getForm(opened.id));
+    expect(kept.title).toBe('Family history');
+    expect(kept.fields).toEqual([question]);
+
+    // The revision a save returns is the one the page would load.
+    expect(formRevision(first)).toBe(formRevision(kept));
+    const release = holdClaims(2);
+    try {
+      const rename = (title: string) =>
+        run(() => updateForm(opened.id, { title, seenRevision: formRevision(kept) }));
+      assertOneConflict(await Promise.allSettled([rename('One'), rename('Two')]));
+    } finally {
+      release();
+    }
+  });
+
   it('lets one review finalise and one decision finalise win', async () => {
     const { rt, ctx } = await staffContext();
     const application = await rt.tenancy.runWithTenantContext(ctx, () =>

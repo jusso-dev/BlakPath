@@ -11,6 +11,7 @@ import { handlePageError, isRecordId } from '@/lib/http/page-errors';
 import { withRequestTenant } from '@/lib/http/tenant-route';
 import { formatAnswerValue, parseFieldsJson, type FormField } from '@/lib/forms/fields';
 import {
+  formRevision,
   getForm,
   listInvitations,
   listResponses,
@@ -120,6 +121,7 @@ export default async function FormEditorPage({
         <section aria-label="Form builder">
           <FormBuilder
             formId={form.id}
+            revision={formRevision(form)}
             initialTitle={form.title}
             initialDescription={form.description}
             initialFields={fields}

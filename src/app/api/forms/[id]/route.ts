@@ -2,6 +2,7 @@ import type { NextRequest } from 'next/server';
 import { NextResponse } from 'next/server';
 import { withRequestTenant } from '@/lib/http/tenant-route';
 import {
+  formRevision,
   getForm,
   listInvitations,
   listResponses,
@@ -36,5 +37,5 @@ export const PATCH = tenantHandler(async function PATCH(
   const { id } = await params;
   const body = (await request.json()) as UpdateFormInput;
   const form = await withRequestTenant(() => updateForm(id, body));
-  return NextResponse.json({ form });
+  return NextResponse.json({ form, revision: formRevision(form) });
 });

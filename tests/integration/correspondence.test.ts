@@ -165,6 +165,61 @@ integration('correspondence', () => {
     ).rejects.toMatchObject({ name: 'CorrespondenceError', code: 'unknown_merge_field' });
   });
 
+  it("does not let an old page replace a colleague's template wording", async () => {
+    const { createTemplate, listTemplates, templateRevision, updateTemplate } =
+      runtime.correspondence;
+    const { id } = await asStaff(() =>
+      createTemplate({
+        name: 'Shared wording',
+        kind: 'general',
+        subjectTemplate: 'Hello',
+        bodyTemplate: 'First wording',
+      }),
+    );
+    const load = async () => {
+      const row = (await asStaff(listTemplates)).find((item) => item.id === id);
+      if (!row) throw new Error('template missing');
+      return row;
+    };
+    const save = (bodyTemplate: string, seenRevision: string) =>
+      asStaff(() => updateTemplate(id, { bodyTemplate, seenRevision }));
+    const conflict = { code: 'CONCURRENCY_CONFLICT', status: 409 };
+
+    const seenRevision = templateRevision(await load());
+    const first = await save('Agreed wording', seenRevision);
+    await expect(save('Old page', seenRevision)).rejects.toMatchObject(conflict);
+    const kept = await load();
+    expect(kept.bodyTemplate).toBe('Agreed wording');
+
+    // The revision a save returns is the one the page would load.
+    expect(templateRevision(first)).toBe(templateRevision(kept));
+
+    // Two saves that both checked before either wrote: one wins.
+    const host = globalThis as { __blakpathClaimBarrier?: () => Promise<void> };
+    let waiting = 0;
+    let open: () => void = () => {};
+    const both = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    host.__blakpathClaimBarrier = async () => {
+      waiting += 1;
+      if (waiting === 2) open();
+      await both;
+    };
+    try {
+      const results = await Promise.allSettled([
+        save('One', templateRevision(kept)),
+        save('Two', templateRevision(kept)),
+      ]);
+      expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+      expect(results.find((result) => result.status === 'rejected')).toMatchObject({
+        reason: conflict,
+      });
+    } finally {
+      delete host.__blakpathClaimBarrier;
+    }
+  });
+
   it('drafts, sends once, and keeps only ciphertext and a hashed link', async () => {
     const { item, preview } = await asStaff(() =>
       runtime.correspondence.draftCorrespondence(applicationId, {

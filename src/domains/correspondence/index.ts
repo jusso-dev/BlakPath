@@ -64,6 +64,7 @@ export {
   seedStarterTemplates,
   sendCorrespondence,
   sendEvidenceRequestNotice,
+  templateRevision,
   updateTemplate,
   type CorrespondenceItemRow,
   type CorrespondenceItemView,

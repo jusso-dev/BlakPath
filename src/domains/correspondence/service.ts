@@ -19,6 +19,9 @@ import { expectRow } from '@/db/expect-row';
 import { recordAudit } from '@/domains/audit/service';
 import { getApplication, type ApplicationRow } from '@/domains/applications';
 import { isSuppressed } from '@/domains/email';
+import { beforeConditionalWrite } from '@/lib/concurrency/claim';
+import { ConcurrencyConflictError } from '@/lib/concurrency/error';
+import { contentRevision } from '@/lib/concurrency/revision';
 import { env } from '@/lib/env';
 import {
   openCorrespondenceItemRows,
@@ -86,6 +89,21 @@ import {
  */
 
 export type CorrespondenceTemplateRow = typeof correspondenceTemplates.$inferSelect;
+
+/** Names the saved copy of what the editor changes. Takes an opened template. */
+export function templateRevision(
+  template: Pick<
+    CorrespondenceTemplateRow,
+    'name' | 'subjectTemplate' | 'bodyTemplate' | 'active'
+  >,
+): string {
+  return contentRevision([
+    template.name,
+    template.subjectTemplate,
+    template.bodyTemplate,
+    template.active,
+  ]);
+}
 export type CorrespondenceItemRow = typeof correspondenceItems.$inferSelect;
 
 /**
@@ -461,6 +479,15 @@ export async function updateTemplate(
     .limit(1);
   const existing = scope.assertOwned(existingRows[0]);
   if (!existing) throw new AuthorizationError('POLICY_DENIED');
+  const changedElsewhere = 'Someone else changed this template after you opened it.';
+  if (input.seenRevision !== undefined) {
+    const [seen] = await openTemplateRows(scope.organisationId, [existing]);
+    if (
+      input.seenRevision !== templateRevision(expectRow(seen, 'correspondence template'))
+    ) {
+      throw new ConcurrencyConflictError(changedElsewhere);
+    }
+  }
   if (input.name && (await nameTaken(input.name, templateId))) {
     throw new CorrespondenceError('duplicate_template_name');
   }
@@ -471,6 +498,7 @@ export async function updateTemplate(
       : {}),
     ...(input.bodyTemplate !== undefined ? { bodyTemplate: input.bodyTemplate } : {}),
   });
+  await beforeConditionalWrite();
   const row = await scope.db.transaction(async (tx) => {
     const updated = await tx
       .update(correspondenceTemplates)
@@ -483,10 +511,16 @@ export async function updateTemplate(
         scope.where(
           correspondenceTemplates.organisationId,
           eq(correspondenceTemplates.id, templateId),
+          // Still the row that was checked above. Sealed text differs every time.
+          eq(correspondenceTemplates.name, existing.name),
+          eq(correspondenceTemplates.subjectTemplate, existing.subjectTemplate),
+          eq(correspondenceTemplates.bodyTemplate, existing.bodyTemplate),
+          eq(correspondenceTemplates.active, existing.active),
         ),
       )
       .returning();
-    const changed = expectRow(updated[0], 'correspondence template');
+    const changed = updated[0];
+    if (!changed) throw new ConcurrencyConflictError(changedElsewhere);
     await recordAudit(
       {
         action: 'correspondence.template_updated',

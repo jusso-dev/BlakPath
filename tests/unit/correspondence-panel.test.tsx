@@ -159,6 +159,7 @@ describe('TemplateEditor', () => {
             subjectTemplate: 'Outcome {{application.reference}}',
             bodyTemplate: 'Dear {{applicant.name}}',
             active: true,
+            revision: 'r1',
           },
         ]}
       />,
@@ -198,6 +199,7 @@ describe('TemplateEditor', () => {
             subjectTemplate: 'Outcome',
             bodyTemplate: 'Body',
             active: true,
+            revision: 'r1',
           },
         ]}
       />,

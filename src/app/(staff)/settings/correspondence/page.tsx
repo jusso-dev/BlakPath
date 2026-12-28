@@ -3,7 +3,7 @@ import {
   TemplateEditor,
   type TemplateEditorItem,
 } from '@/components/correspondence/template-editor';
-import { listTemplates } from '@/domains/correspondence';
+import { listTemplates, templateRevision } from '@/domains/correspondence';
 import {
   isTenantKeyUnavailable,
   TENANT_KEY_UNAVAILABLE_MESSAGE,
@@ -42,6 +42,7 @@ async function loadTemplates(): Promise<Loaded> {
           subjectTemplate: row.subjectTemplate,
           bodyTemplate: row.bodyTemplate,
           active: row.active,
+          revision: templateRevision(row),
         })),
       };
     });
