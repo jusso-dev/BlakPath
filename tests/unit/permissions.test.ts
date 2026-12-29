@@ -13,16 +13,23 @@ import {
   permissionsForRole,
 } from '@/lib/permissions/roles';
 import {
+  allow,
   assertDifferentActor,
   assertNotConflicted,
+  can,
+  deny,
   every,
   hasAll,
   hasAny,
   hasPermission,
+  not,
+  requireAll,
+  requireAny,
   requirePermission,
   requirePolicy,
   requiring,
   some,
+  subjectFromContext,
   type Policy,
   type Subject,
 } from '@/lib/permissions/check';
@@ -279,5 +286,49 @@ describe('contextual policies', () => {
     } catch (error) {
       expect((error as AuthorizationError).code).toBe('POLICY_DENIED');
     }
+  });
+
+  it('allow, deny and not evaluate through can', () => {
+    const app: App = { assignedTo: null };
+    expect(can(allow<App>(), subject, app)).toBe(true);
+    expect(can(deny<App>(), subject, app)).toBe(false);
+    expect(can(not(allow<App>()), subject, app)).toBe(false);
+    expect(can(not(deny<App>()), subject, app)).toBe(true);
+  });
+});
+
+describe('subjects and multi-key requirements', () => {
+  const subject = subjectWith('application:read-own', 'application:create');
+
+  it('requireAny needs one key, requireAll needs every key', () => {
+    expect(() =>
+      requireAny(subject, ['application:read-any', 'application:create']),
+    ).not.toThrow();
+    expect(() => requireAny(subject, ['application:read-any'])).toThrow(
+      AuthorizationError,
+    );
+    expect(() => requireAny(subject, [])).toThrow(AuthorizationError);
+    expect(() =>
+      requireAll(subject, ['application:read-own', 'application:create']),
+    ).not.toThrow();
+    expect(() =>
+      requireAll(subject, ['application:read-own', 'application:read-any']),
+    ).toThrow(AuthorizationError);
+  });
+
+  it('subjectFromContext carries only the user and their permissions', () => {
+    const permissions = new Set<string>(['application:create']);
+    expect(
+      subjectFromContext({
+        organisationId: 'org-1',
+        userId: 'user-9',
+        membershipId: 'membership-1',
+        permissions,
+        roles: ['platform-operator'],
+        sessionId: 'session-1',
+        correlationId: 'correlation-1',
+        requestId: 'request-1',
+      }),
+    ).toEqual({ userId: 'user-9', permissions });
   });
 });

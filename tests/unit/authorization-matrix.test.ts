@@ -9,11 +9,14 @@ import {
   UNROUTED_PERMISSIONS,
   accessLabel,
   denyActorFor,
+  denyActorLabel,
   denyStatusesFor,
   isMutating,
   roleSatisfies,
   routeFile,
   routeKey,
+  type Gate,
+  type RouteMatrixEntry,
 } from '@/lib/permissions/route-matrix';
 import { SYSTEM_ROLE_SLUGS, permissionsForRole } from '@/lib/permissions/roles';
 
@@ -200,6 +203,38 @@ describe('authorisation matrix drift', () => {
     }
     for (const entry of ROUTE_MATRIX) {
       expect(accessLabel(entry).length).toBeGreaterThan(0);
+    }
+  });
+
+  it('derives a deny case from each kind of gate', () => {
+    const entry = (gate: Gate): RouteMatrixEntry => ({
+      method: 'POST',
+      path: '/api/example',
+      gate,
+    });
+    const cases: [Gate, string, readonly number[]][] = [
+      [{ kind: 'public' }, '—', []],
+      [{ kind: 'platform-operator' }, 'applicant', [403]],
+      [{ kind: 'member' }, 'revoked membership', [403]],
+      [{ kind: 'session' }, 'anonymous', [401]],
+      [{ kind: 'auth' }, 'anonymous', [403]],
+      [{ kind: 'api-key' }, 'no credential', [401]],
+      [{ kind: 'webhook-secret' }, 'no credential', [403, 503]],
+      [{ kind: 'scim' }, 'no credential', [403]],
+    ];
+    for (const [gate, label, statuses] of cases) {
+      expect(denyActorLabel(denyActorFor(entry(gate))), gate.kind).toBe(label);
+      expect(denyStatusesFor(entry(gate)), gate.kind).toEqual(statuses);
+    }
+  });
+
+  it('never treats a credential gate as satisfied by a role', () => {
+    for (const slug of SYSTEM_ROLE_SLUGS) {
+      expect(roleSatisfies(slug, { kind: 'api-key' })).toBe(false);
+      expect(roleSatisfies(slug, { kind: 'member' })).toBe(true);
+      expect(roleSatisfies(slug, { kind: 'platform-operator' })).toBe(
+        slug === 'platform-operator',
+      );
     }
   });
 });
