@@ -97,7 +97,7 @@ Dev tooling, also deferred (not production dependencies):
 | `dotenv`        | 16.4     | 18.0.7               | Two majors. Used by migrate, seed, and Drizzle config. |
 | `vite` override | 6.4.6    | 8.3.4                | Left capped for Vitest 3.                              |
 
-`nodemailer` is on 10.x. `undici` moved from 6.x to 7.x (the line Node 24 bundles) so it is within one major of 8.x.
+`nodemailer` is on 11.x (reviewed 2026-12-29: v11 refuses malformed addresses instead of repairing them). `undici` moved from 6.x to 7.x (the line Node 24 bundles) so it is within one major of 8.x.
 
 OpenTelemetry `sdk-node`, the OTLP exporter, and auto-instrumentations are on the 0.222 / 0.80 line after #30. Current 0.x releases are 0.223 / 0.81.
 

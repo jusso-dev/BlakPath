@@ -28,6 +28,7 @@ export interface ReadinessChecklistView {
   }>;
 }
 
+/** For a row added in the browser. Rows the server also draws are numbered. */
 function newId(): string {
   return globalThis.crypto.randomUUID();
 }
@@ -251,8 +252,8 @@ function TerminologySection(props: SectionProps<'terminology'>) {
     const entries = Object.entries(initial ?? {}).filter(
       ([key]) => key !== DECEASED_WARNING_KEY,
     );
-    if (entries.length === 0) return [{ id: newId(), key: '', label: '' }];
-    return entries.map(([key, label]) => ({ id: newId(), key, label }));
+    if (entries.length === 0) return [{ id: 'saved-0', key: '', label: '' }];
+    return entries.map(([key, label], index) => ({ id: `saved-${index}`, key, label }));
   });
   const saving = useSettingSave('terminology', props);
   const { setNotice } = saving;
@@ -484,8 +485,8 @@ function EvidenceSection(props: SectionProps<'evidenceRequirements'>) {
   const { initial } = props;
   const [intro, setIntro] = useState(initial?.intro ?? '');
   const [items, setItems] = useState(() =>
-    (initial?.items ?? []).map((item) => ({
-      id: newId(),
+    (initial?.items ?? []).map((item, index) => ({
+      id: `saved-${index}`,
       label: item.label,
       detail: item.detail ?? '',
       required: item.required === true,
@@ -777,8 +778,8 @@ function RetentionSection(props: SectionProps<'retentionDefaults'>) {
 function ContactsSection(props: SectionProps<'escalationContacts'>) {
   const { initial } = props;
   const [contacts, setContacts] = useState(() =>
-    (initial?.contacts ?? []).map((contact) => ({
-      id: newId(),
+    (initial?.contacts ?? []).map((contact, index) => ({
+      id: `saved-${index}`,
       role: contact.role,
       name: contact.name ?? '',
       email: contact.email ?? '',

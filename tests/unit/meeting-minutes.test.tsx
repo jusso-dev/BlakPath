@@ -38,6 +38,7 @@ function page(meeting: Partial<MeetingWorkspaceProps['meeting']> = {}) {
       attendance={[]}
       currentUserId="user-1"
       permissions={{
+        cancel: true,
         agenda: false,
         declareConflict: false,
         recordRoll: true,

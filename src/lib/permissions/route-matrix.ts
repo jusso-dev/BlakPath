@@ -580,6 +580,8 @@ export const ROUTE_MATRIX: readonly RouteMatrixEntry[] = [
   }),
   route('POST', '/api/meetings', anyOf(['meeting:create'])),
   route('GET', '/api/meetings/[id]', anyOf(MEETING_READ)),
+  route('DELETE', '/api/meetings/[id]', anyOf(['meeting:create'])),
+  route('PATCH', '/api/meetings/[id]', anyOf(['meeting:create'])),
   route('GET', '/api/meetings/[id]/agenda', anyOf(MEETING_READ)),
   route('POST', '/api/meetings/[id]/agenda', anyOf(['meeting:agenda-manage'])),
   route('POST', '/api/meetings/[id]/agenda/bulk', anyOf(['meeting:agenda-manage']), {

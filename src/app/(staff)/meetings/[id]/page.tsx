@@ -43,7 +43,7 @@ export default async function MeetingDetailPage({
         : await listAgenda(id);
       const [conflicts, roster, attendance, cases] = await Promise.all([
         listMeetingConflicts(id),
-        listMeetingRoster(),
+        listMeetingRoster(id),
         listAttendance(id),
         hasPermission(subject, 'meeting:agenda-manage')
           ? listAgendaCases()
@@ -120,6 +120,7 @@ export default async function MeetingDetailPage({
         })),
         currentUserId: ctx.userId,
         permissions: {
+          cancel: hasPermission(subject, 'meeting:create'),
           agenda: hasPermission(subject, 'meeting:agenda-manage'),
           declareConflict: hasPermission(subject, 'conflict:declare'),
           recordRoll: hasAny(subject, ['meeting:agenda-manage', 'meeting:create']),

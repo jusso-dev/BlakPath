@@ -74,6 +74,7 @@ export type ApplicationAction =
   | 'start_review'
   | 'ready_for_committee'
   | 'schedule_committee'
+  | 'unschedule_committee'
   | 'record_decision'
   | 'withdraw'
   | 'reopen'
@@ -140,6 +141,14 @@ export const TRANSITIONS = Object.freeze({
     from: ['ready_for_committee'],
     to: 'in_committee',
     permissions: ['meeting:agenda-manage'],
+    audit: 'workflow.transitioned',
+  },
+  unschedule_committee: {
+    // Undoes `schedule_committee` when a case loses its sitting. Applied when a
+    // meeting is cancelled or a case leaves an agenda, not chosen on a case.
+    from: ['in_committee'],
+    to: 'ready_for_committee',
+    permissions: ['meeting:agenda-manage', 'meeting:create'],
     audit: 'workflow.transitioned',
   },
   record_decision: {
@@ -223,9 +232,9 @@ export function permissionsForAction(action: ApplicationAction): readonly Permis
   return TRANSITIONS[action].permissions;
 }
 
-/** Every action legally available from `from`, in declared order. */
+/** Every action a person may choose from `from`, in declared order. */
 export function availableActions(from: ApplicationStatus): ApplicationAction[] {
-  return (Object.keys(TRANSITIONS) as ApplicationAction[]).filter((action) =>
-    canTransition(action, from),
+  return (Object.keys(TRANSITIONS) as ApplicationAction[]).filter(
+    (action) => action !== 'unschedule_committee' && canTransition(action, from),
   );
 }

@@ -595,7 +595,7 @@ export function ApplicationCaseWorkspace(props: ApplicationCaseWorkspaceProps) {
     : null;
 
   return (
-    <div className="grid gap-8 lg:grid-cols-[minmax(0,1fr)_20rem] print:block print:space-y-6">
+    <div className="grid grid-cols-1 gap-8 lg:grid-cols-[minmax(0,1fr)_20rem] print:block print:space-y-6">
       <StepUpDialog open={stepUp.open} onFinish={stepUp.finish} />
       <div className="flex min-w-0 flex-col gap-8">
         {error ? (

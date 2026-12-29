@@ -50,10 +50,17 @@ beforeEach(() => {
 
 describe('notification inbox service', () => {
   it('lists only through a tenant scope and caps the requested page size', async () => {
-    state.results.push([{ id: 'notice-1', title: 'Update' }]);
+    state.results.push([
+      {
+        id: 'notice-1',
+        title: 'Update',
+        resourceType: 'task',
+        resourceId: 'task-1',
+      },
+    ]);
 
     await expect(listNotifications(1000)).resolves.toEqual([
-      { id: 'notice-1', title: 'Update' },
+      { id: 'notice-1', title: 'Update', href: '/board' },
     ]);
 
     expect(state.where).toHaveBeenCalledOnce();

@@ -186,7 +186,12 @@ export function AuditLogScreen({
               ? 'No audit events match these filters.'
               : `Showing ${fromRow.toLocaleString('en-AU')}–${toRow.toLocaleString('en-AU')} of ${page.total.toLocaleString('en-AU')}.`}
           </p>
-          <div className="border-border mt-3 overflow-x-auto rounded-lg border">
+          <div
+            tabIndex={0}
+            role="region"
+            aria-label="Audit events"
+            className="border-border mt-3 overflow-x-auto rounded-lg border"
+          >
             <table className="w-full min-w-[48rem] text-left text-sm">
               <caption className="sr-only">Audit events for this organisation</caption>
               <thead className="bg-surface-muted text-muted-foreground">

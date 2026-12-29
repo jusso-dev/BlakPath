@@ -206,7 +206,7 @@ export function TeamManagement({
                   className="flex flex-wrap items-end gap-2"
                   aria-label={`Add member to ${team.name}`}
                 >
-                  <div className="flex flex-col gap-1">
+                  <div className="flex max-w-full flex-col gap-1">
                     <label
                       htmlFor={`team-member-${team.id}`}
                       className="text-xs font-medium"
@@ -346,7 +346,7 @@ export function TeamManagement({
                   className="flex flex-wrap items-end gap-2"
                   aria-label={`Add member to ${group.name}`}
                 >
-                  <div className="flex flex-col gap-1">
+                  <div className="flex max-w-full flex-col gap-1">
                     <label
                       htmlFor={`group-member-${group.id}`}
                       className="text-xs font-medium"

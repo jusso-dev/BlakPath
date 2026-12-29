@@ -562,7 +562,7 @@ export function ApplicationRegister({
                   checked={allVisibleSelected}
                   disabled={!hydrated || bulkBusy}
                   onChange={toggleAllVisible}
-                  className="border-input text-primary focus-visible:ring-ring size-4 rounded"
+                  className="border-input text-primary focus-visible:ring-ring size-6 rounded"
                 />
                 Select all visible ({filtered.length})
               </label>
@@ -694,7 +694,7 @@ export function ApplicationRegister({
                       checked={selectedVisibleSet.has(application.id)}
                       disabled={!hydrated || bulkBusy}
                       onChange={() => toggleRowSelection(application.id)}
-                      className="border-input text-primary focus-visible:ring-ring size-4 rounded"
+                      className="border-input text-primary focus-visible:ring-ring size-6 rounded"
                     />
                   </div>
                 ) : null}

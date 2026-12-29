@@ -3,6 +3,7 @@ import {
   asc,
   desc,
   eq,
+  gt,
   gte,
   inArray,
   isNull,
@@ -16,6 +17,7 @@ import { z } from 'zod';
 import {
   applications,
   conflictDeclarations,
+  decisions,
   evidence,
   meetingAgendaItems,
   meetingAttendance,
@@ -26,6 +28,7 @@ import {
 import { currentScope } from '@/db/tenant-db';
 import { expectRow } from '@/db/expect-row';
 import { recordAudit } from '@/domains/audit/service';
+import { isActiveStaff } from '@/domains/memberships/staff';
 import { requireTenantContext } from '@/lib/tenancy/context';
 import {
   hasAny,
@@ -35,12 +38,16 @@ import {
   subjectFromContext,
 } from '@/lib/permissions/check';
 import { AuthorizationError } from '@/lib/permissions/errors';
-import { transitionApplication } from '@/domains/applications';
-import { ApplicationWorkflowError } from '@/domains/applications/workflow';
+import {
+  applyApplicationTransition,
+  recordApplicationTransitionAudit,
+} from '@/domains/applications';
 import { ConcurrencyConflictError } from '@/lib/concurrency/error';
+import { ClientSafeError } from '@/lib/http/error-response';
 import { logger } from '@/lib/observability/logger';
 import { buildIcs, parseIcs, type IcsEvent } from '@/lib/calendar/ics';
-import { DEFAULT_EVENT_TIMEZONE } from '@/domains/calendar/format';
+import { DEFAULT_EVENT_TIMEZONE, formatEventTime } from '@/domains/calendar/format';
+import { notifyMeetingChange } from '@/domains/notifications/dispatch';
 import { nextRowVersion } from '@/lib/concurrency/claim';
 import {
   openAttendanceRows,
@@ -66,6 +73,8 @@ import {
   type DeclareConflictInput,
   type RecordAttendanceInput,
   type RecordMinutesInput,
+  updateMeetingSchema,
+  type UpdateMeetingInput,
 } from './schemas';
 
 /**
@@ -226,36 +235,342 @@ export async function createMeeting(rawInput: CreateMeetingInput): Promise<Meeti
   });
 }
 
-/** Cancel a scheduled meeting. */
-export async function cancelMeeting(meetingId: string): Promise<MeetingRow> {
+/**
+ * Cancel a meeting. The record and its agenda are kept, and its cases go back to
+ * waiting for a sitting. A meeting that has been held cannot be cancelled.
+ * Cancelling again changes nothing, but finishes returning any cases left behind.
+ */
+export async function cancelMeeting(
+  meetingId: string,
+): Promise<{ meeting: MeetingRow; casesNotReturned: number }> {
   const ctx = requireTenantContext();
   requirePermission(subjectFromContext(ctx), 'meeting:create');
-
-  const existing = await loadMeeting(meetingId);
-  if (!existing) throw new AuthorizationError('POLICY_DENIED');
+  if (!isUuid(meetingId)) throw new AuthorizationError('POLICY_DENIED');
 
   const scope = currentScope();
-  const cancelled = await scope.db.transaction(async (tx) => {
+  const { cancelled, applicationIds, newlyCancelled } = await scope.db.transaction(
+    async (tx) => {
+      const [existing] = await tx
+        .select()
+        .from(meetings)
+        .where(
+          scope.where(
+            meetings.organisationId,
+            eq(meetings.id, meetingId),
+            isNull(meetings.deletedAt),
+          ),
+        )
+        .for('update');
+      if (!existing) throw new AuthorizationError('POLICY_DENIED');
+      const agenda = await tx
+        .select({ applicationId: meetingAgendaItems.applicationId })
+        .from(meetingAgendaItems)
+        .where(
+          scope.where(
+            meetingAgendaItems.organisationId,
+            eq(meetingAgendaItems.meetingId, meetingId),
+          ),
+        );
+      const applicationIds = agenda.map((item) => item.applicationId);
+      if (existing.status === 'cancelled') {
+        return { cancelled: existing, applicationIds, newlyCancelled: false };
+      }
+
+      await refuseIfHeld(tx, existing, 'cancelled');
+
+      const updated = await tx
+        .update(meetings)
+        .set({ status: 'cancelled' })
+        .where(scope.where(meetings.organisationId, eq(meetings.id, meetingId)))
+        .returning();
+      const row = expectRow(updated[0], 'meeting');
+
+      await recordAudit(
+        {
+          action: 'meeting.cancelled',
+          resourceType: 'meeting',
+          resourceId: meetingId,
+          result: 'success',
+        },
+        tx,
+      );
+
+      return { cancelled: row, applicationIds, newlyCancelled: true };
+    },
+  );
+  const casesNotReturned = await returnCasesWithoutASitting(applicationIds);
+  if (newlyCancelled) await tellCommittee('cancelled', cancelled);
+  const meeting = await openMeeting(scope.organisationId, cancelled);
+  return { meeting, casesNotReturned };
+}
+
+/** A meeting with minutes or an outcome is a record of something that happened. */
+async function refuseIfHeld(
+  tx: Tx,
+  meeting: MeetingRow,
+  change: 'cancelled' | 'changed',
+): Promise<void> {
+  const outcomes = await tx.$count(
+    decisions,
+    currentScope().where(
+      decisions.organisationId,
+      eq(decisions.meetingId, meeting.id),
+      eq(decisions.status, 'finalised'),
+      isNull(decisions.deletedAt),
+    ),
+  );
+  if (meeting.minutesRecordedAt || outcomes > 0) {
+    throw new ClientSafeError(
+      409,
+      'MEETING_HELD',
+      `This meeting has minutes or a recorded outcome, so it cannot be ${change}.`,
+    );
+  }
+}
+
+/** Let the committee know, unless the meeting is already in the past. */
+async function tellCommittee(
+  kind: 'cancelled' | 'changed',
+  meeting: MeetingRow,
+): Promise<void> {
+  if (meeting.scheduledStart.getTime() < Date.now()) return;
+  const ctx = requireTenantContext();
+  await notifyMeetingChange({
+    organisationId: ctx.organisationId,
+    correlationId: ctx.correlationId,
+    change: {
+      kind,
+      meetingId: meeting.id,
+      actorUserId: ctx.userId,
+      when: formatEventTime(meeting.scheduledStart, DEFAULT_EVENT_TIMEZONE),
+      location: meeting.location,
+    },
+  });
+}
+
+/**
+ * Change a meeting's title, time or place. Refused if it has been cancelled or
+ * held, or if someone else changed the same thing since the person opened it. The
+ * committee is told when the time or place changes, but not for a new title.
+ */
+export async function updateMeeting(
+  meetingId: string,
+  rawInput: UpdateMeetingInput,
+): Promise<MeetingRow> {
+  const ctx = requireTenantContext();
+  requirePermission(subjectFromContext(ctx), 'meeting:create');
+  if (!isUuid(meetingId)) throw new AuthorizationError('POLICY_DENIED');
+  const { expected = {}, ...input } = updateMeetingSchema.parse(rawInput);
+
+  const scope = currentScope();
+  const { saved, moved } = await scope.db.transaction(async (tx) => {
+    const [existing] = await tx
+      .select()
+      .from(meetings)
+      .where(
+        scope.where(
+          meetings.organisationId,
+          eq(meetings.id, meetingId),
+          isNull(meetings.deletedAt),
+          ne(meetings.status, 'cancelled'),
+        ),
+      )
+      .for('update');
+    if (!existing) throw new AuthorizationError('POLICY_DENIED');
+    await refuseIfHeld(tx, existing, 'changed');
+
+    const fields = ['title', 'scheduledStart', 'scheduledEnd', 'location'] as const;
+    const same = (a: unknown, b: unknown) =>
+      a instanceof Date && b instanceof Date ? a.getTime() === b.getTime() : a === b;
+    if (
+      fields.some(
+        (field) =>
+          expected[field] !== undefined && !same(expected[field], existing[field]),
+      )
+    ) {
+      throw new ConcurrencyConflictError(
+        'Someone else changed this meeting after you opened it.',
+      );
+    }
+
+    const next = {
+      title: input.title ?? existing.title,
+      scheduledStart: input.scheduledStart ?? existing.scheduledStart,
+      scheduledEnd:
+        input.scheduledEnd !== undefined ? input.scheduledEnd : existing.scheduledEnd,
+      location: input.location !== undefined ? input.location || null : existing.location,
+    };
+    if (next.scheduledEnd && next.scheduledEnd <= next.scheduledStart) {
+      throw new z.ZodError([
+        {
+          code: 'custom',
+          path: ['scheduledEnd'],
+          message: 'The meeting must end after it starts.',
+        },
+      ]);
+    }
+    const changed = fields.filter((field) => !same(next[field], existing[field]));
+    if (changed.length === 0) return { saved: existing, moved: false };
+
     const updated = await tx
       .update(meetings)
-      .set({ status: 'cancelled' })
+      .set(next)
       .where(scope.where(meetings.organisationId, eq(meetings.id, meetingId)))
       .returning();
     const row = expectRow(updated[0], 'meeting');
-
     await recordAudit(
       {
-        action: 'meeting.cancelled',
+        action: 'meeting.updated',
         resourceType: 'meeting',
         resourceId: meetingId,
         result: 'success',
+        after: { data: { changed }, allow: ['changed'] },
       },
       tx,
     );
-
-    return row;
+    return { saved: row, moved: changed.some((field) => field !== 'title') };
   });
-  return openMeeting(scope.organisationId, cancelled);
+  if (moved) await tellCommittee('changed', saved);
+  return openMeeting(scope.organisationId, saved);
+}
+
+/** A sitting that began longer ago than this will not hear a case now. */
+const SITTING_OVER_AFTER_MS = 24 * 3_600_000;
+
+type Tx = Parameters<
+  Parameters<ReturnType<typeof currentScope>['db']['transaction']>[0]
+>[0];
+
+/**
+ * Whether a meeting can still take cases. Holds it until the transaction ends, so
+ * it cannot be cancelled between this check and the change that relies on it.
+ */
+async function holdOpenMeeting(tx: Tx, meetingId: string): Promise<boolean> {
+  const scope = currentScope();
+  const [meeting] = await tx
+    .select({ status: meetings.status })
+    .from(meetings)
+    .where(
+      scope.where(
+        meetings.organisationId,
+        eq(meetings.id, meetingId),
+        isNull(meetings.deletedAt),
+      ),
+    )
+    .for('share');
+  return meeting !== undefined && meeting.status !== 'cancelled';
+}
+
+/** Holds a case and says where it is up to. */
+async function holdCase(tx: Tx, applicationId: string): Promise<string | undefined> {
+  const scope = currentScope();
+  const [row] = await tx
+    .select({ status: applications.status })
+    .from(applications)
+    .where(
+      scope.where(
+        applications.organisationId,
+        eq(applications.id, applicationId),
+        isNull(applications.deletedAt),
+      ),
+    )
+    .for('update');
+  return row?.status;
+}
+
+/**
+ * Move a case that has just gone on an agenda into the committee stage. Only from
+ * `ready_for_committee`, and only while the meeting is still going ahead. In any
+ * other state the agenda item stays and the case is left as it is.
+ */
+async function scheduleForSitting(
+  meetingId: string,
+  applicationId: string,
+): Promise<void> {
+  await currentScope().db.transaction(async (tx) => {
+    if (!(await holdOpenMeeting(tx, meetingId))) return;
+    if ((await holdCase(tx, applicationId)) !== 'ready_for_committee') {
+      logger.debug(
+        { applicationId, meetingId },
+        'agenda add: application not in a schedulable state — leaving status unchanged',
+      );
+      return;
+    }
+    const applied = await applyApplicationTransition(
+      tx,
+      applicationId,
+      'schedule_committee',
+    );
+    await recordApplicationTransitionAudit('schedule_committee', applied, tx);
+  });
+}
+
+/**
+ * Cases reach the committee stage by going on an agenda. When one has no sitting
+ * left to be heard at, it goes back to being ready for the committee, so it is
+ * seen and rescheduled. One with a vote open stays where it is.
+ *
+ * Runs after the change it follows. A failure is logged and counted, not thrown:
+ * the meeting or agenda has already changed, and the case can still go on another
+ * agenda. Returns how many failed.
+ */
+async function returnCasesWithoutASitting(
+  applicationIds: readonly string[],
+): Promise<number> {
+  let failed = 0;
+  for (const applicationId of applicationIds) {
+    try {
+      await returnCaseWithoutASitting(applicationId);
+    } catch (error) {
+      failed += 1;
+      logger.error({ applicationId, err: error }, 'case not returned from committee');
+    }
+  }
+  return failed;
+}
+
+async function returnCaseWithoutASitting(applicationId: string): Promise<void> {
+  const scope = currentScope();
+  const stillSitting = new Date(Date.now() - SITTING_OVER_AFTER_MS);
+  await scope.db.transaction(async (tx) => {
+    // Held first. A case going on another agenda now either has its item seen
+    // below, or waits here and is scheduled again afterwards.
+    if ((await holdCase(tx, applicationId)) !== 'in_committee') return;
+    const [sitting] = await tx
+      .select({ id: meetingAgendaItems.id })
+      .from(meetingAgendaItems)
+      .innerJoin(meetings, eq(meetings.id, meetingAgendaItems.meetingId))
+      .where(
+        scope.where(
+          meetingAgendaItems.organisationId,
+          eq(meetingAgendaItems.applicationId, applicationId),
+          ne(meetings.status, 'cancelled'),
+          isNull(meetings.deletedAt),
+          gt(meetings.scheduledStart, stillSitting),
+        ),
+      )
+      .limit(1);
+    if (sitting) return;
+    const [vote] = await tx
+      .select({ id: decisions.id })
+      .from(decisions)
+      .where(
+        scope.where(
+          decisions.organisationId,
+          eq(decisions.applicationId, applicationId),
+          eq(decisions.status, 'proposed'),
+          isNull(decisions.deletedAt),
+        ),
+      )
+      .limit(1);
+    if (vote) return;
+    const applied = await applyApplicationTransition(
+      tx,
+      applicationId,
+      'unschedule_committee',
+    );
+    await recordApplicationTransitionAudit('unschedule_committee', applied, tx);
+  });
 }
 
 /** One meeting the actor may read. Missing and out-of-tenant look the same. */
@@ -291,7 +606,10 @@ export async function addAgendaItem(
 
   const input = addAgendaItemSchema.parse(rawInput);
   const meeting = await loadMeeting(meetingId);
-  if (!meeting) throw new AuthorizationError('POLICY_DENIED');
+  // A case put on a cancelled meeting would wait for a sitting that never comes.
+  if (!meeting || meeting.status === 'cancelled') {
+    throw new AuthorizationError('POLICY_DENIED');
+  }
 
   const scope = currentScope();
   const ownedApp = await scope.db
@@ -341,6 +659,9 @@ export async function addAgendaItem(
   }
 
   const row = await scope.db.transaction(async (tx) => {
+    if (!(await holdOpenMeeting(tx, meetingId))) {
+      throw new AuthorizationError('POLICY_DENIED');
+    }
     const inserted = await tx
       .insert(meetingAgendaItems)
       .values(
@@ -370,22 +691,12 @@ export async function addAgendaItem(
     return insertedRow;
   });
 
-  // Best-effort: placing a matter on the agenda advances it into the committee
-  // stage. Only legal from `ready_for_committee`. A lost race means another
-  // request already moved it. Either way the agenda item stays.
+  // Placing a matter on the agenda advances it into the committee stage. A lost
+  // race means another request already moved it. The agenda item stays.
   try {
-    await transitionApplication(input.applicationId, 'schedule_committee');
+    await scheduleForSitting(meetingId, input.applicationId);
   } catch (error) {
-    if (
-      !(error instanceof ApplicationWorkflowError) &&
-      !(error instanceof ConcurrencyConflictError)
-    ) {
-      throw error;
-    }
-    logger.debug(
-      { applicationId: input.applicationId, meetingId },
-      'agenda add: application not in a schedulable state — leaving status unchanged',
-    );
+    if (!(error instanceof ConcurrencyConflictError)) throw error;
   }
 
   return row;
@@ -468,6 +779,9 @@ export async function bulkAddAgendaItems(
   const succeeded: string[] = [];
   if (toAdd.length > 0) {
     const insertedRows = await scope.db.transaction(async (tx) => {
+      if (!(await holdOpenMeeting(tx, meetingId))) {
+        throw new AuthorizationError('POLICY_DENIED');
+      }
       const lastRows = await tx
         .select({ position: meetingAgendaItems.position })
         .from(meetingAgendaItems)
@@ -543,44 +857,52 @@ export async function bulkAddAgendaItems(
 
   for (const applicationId of toSchedule) {
     try {
-      await transitionApplication(applicationId, 'schedule_committee');
+      await scheduleForSitting(meetingId, applicationId);
     } catch (error) {
-      if (
-        error instanceof ApplicationWorkflowError ||
-        error instanceof ConcurrencyConflictError
-      ) {
-        logger.debug(
-          { applicationId, meetingId },
-          'bulk agenda add: application not in a schedulable state — leaving status unchanged',
-        );
-      } else {
-        schedulingPending.push(applicationId);
-        logger.warn(
-          { applicationId, meetingId, err: error },
-          'bulk agenda add: scheduling transition failed after agenda item committed',
-        );
-      }
+      // Another request has just moved it on.
+      if (error instanceof ConcurrencyConflictError) continue;
+      schedulingPending.push(applicationId);
+      logger.warn(
+        { applicationId, meetingId, err: error },
+        'bulk agenda add: scheduling transition failed after agenda item committed',
+      );
     }
   }
 
   return { succeeded, skipped, schedulingPending };
 }
 
-/** Remove an application from a meeting's agenda. */
-export async function removeAgendaItem(itemId: string): Promise<void> {
+/**
+ * Remove an application from a meeting's agenda. If it has no other sitting, it
+ * goes back to being ready for the committee.
+ */
+export async function removeAgendaItem(
+  itemId: string,
+): Promise<{ casesNotReturned: number }> {
   const ctx = requireTenantContext();
   requirePermission(subjectFromContext(ctx), 'meeting:agenda-manage');
   if (!isUuid(itemId)) throw new AuthorizationError('POLICY_DENIED');
 
   const scope = currentScope();
-  await scope.db.transaction(async (tx) => {
+  const applicationId = await scope.db.transaction(async (tx) => {
+    const [item] = await tx
+      .select({ meetingId: meetingAgendaItems.meetingId })
+      .from(meetingAgendaItems)
+      .where(
+        scope.where(meetingAgendaItems.organisationId, eq(meetingAgendaItems.id, itemId)),
+      );
+    // The agenda of a cancelled meeting is kept as a record.
+    if (!item || !(await holdOpenMeeting(tx, item.meetingId))) {
+      throw new AuthorizationError('POLICY_DENIED');
+    }
     const deleted = await tx
       .delete(meetingAgendaItems)
       .where(
         scope.where(meetingAgendaItems.organisationId, eq(meetingAgendaItems.id, itemId)),
       )
-      .returning({ id: meetingAgendaItems.id });
-    if (deleted.length === 0) throw new AuthorizationError('POLICY_DENIED');
+      .returning({ applicationId: meetingAgendaItems.applicationId });
+    const [removed] = deleted;
+    if (!removed) throw new AuthorizationError('POLICY_DENIED');
 
     await recordAudit(
       {
@@ -591,7 +913,9 @@ export async function removeAgendaItem(itemId: string): Promise<void> {
       },
       tx,
     );
+    return removed.applicationId;
   });
+  return { casesNotReturned: await returnCasesWithoutASitting([applicationId]) };
 }
 
 /**
@@ -1021,21 +1345,39 @@ export async function listMeetingConflicts(meetingId: string): Promise<ConflictR
   return openConflictRows(scope.organisationId, rows);
 }
 
-/** Active members, so a person can record who was in the room. */
-export async function listMeetingRoster(): Promise<
-  Array<{ userId: string; name: string }>
-> {
+/**
+ * Staff who may have been in the room, and anyone already recorded for this
+ * meeting even if they have since left. Applicants are never listed.
+ */
+export async function listMeetingRoster(
+  meetingId: string,
+): Promise<Array<{ userId: string; name: string }>> {
   const ctx = requireTenantContext();
   requireAny(subjectFromContext(ctx), MEETING_READ);
+  if (!(await loadMeeting(meetingId))) throw new AuthorizationError('POLICY_DENIED');
   const scope = currentScope();
   return scope.db
     .select({ userId: users.id, name: users.name })
     .from(memberships)
     .innerJoin(users, eq(users.id, memberships.userId))
     .where(
-      and(
-        eq(memberships.organisationId, scope.organisationId),
-        eq(memberships.status, 'active'),
+      scope.where(
+        memberships.organisationId,
+        or(
+          isActiveStaff(),
+          inArray(
+            memberships.userId,
+            scope.db
+              .select({ userId: meetingAttendance.userId })
+              .from(meetingAttendance)
+              .where(
+                scope.where(
+                  meetingAttendance.organisationId,
+                  eq(meetingAttendance.meetingId, meetingId),
+                ),
+              ),
+          ),
+        ),
       ),
     )
     .orderBy(asc(users.name));
@@ -1189,7 +1531,10 @@ export async function attestQuorum(
   requireAny(subjectFromContext(ctx), MEETING_RUN);
   const input = attestQuorumSchema.parse(rawInput);
   const meeting = await loadMeeting(meetingId);
-  if (!meeting) throw new AuthorizationError('POLICY_DENIED');
+  // Nothing was held, so there is nothing to record.
+  if (!meeting || meeting.status === 'cancelled') {
+    throw new AuthorizationError('POLICY_DENIED');
+  }
 
   const scope = currentScope();
   const quorumNote = await sealMeetingText(
@@ -1213,6 +1558,7 @@ export async function attestQuorum(
           meetings.organisationId,
           eq(meetings.id, meetingId),
           isNull(meetings.deletedAt),
+          ne(meetings.status, 'cancelled'),
           stillAsSeen(meetings.quorumAttestedAt, input.seenRecordedAt),
         ),
       )
@@ -1248,7 +1594,10 @@ export async function recordMinutes(
   requireAny(subjectFromContext(ctx), MEETING_RUN);
   const input = recordMinutesSchema.parse(rawInput);
   const meeting = await loadMeeting(meetingId);
-  if (!meeting) throw new AuthorizationError('POLICY_DENIED');
+  // Nothing was held, so there is nothing to record.
+  if (!meeting || meeting.status === 'cancelled') {
+    throw new AuthorizationError('POLICY_DENIED');
+  }
 
   const scope = currentScope();
   const minutes = await sealMeetingText(
@@ -1271,6 +1620,7 @@ export async function recordMinutes(
           meetings.organisationId,
           eq(meetings.id, meetingId),
           isNull(meetings.deletedAt),
+          ne(meetings.status, 'cancelled'),
           stillAsSeen(meetings.minutesRecordedAt, input.seenRecordedAt),
         ),
       )

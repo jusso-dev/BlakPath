@@ -199,6 +199,59 @@ function readers(
   return chosen;
 }
 
+/** People a committee meeting matters to: they run it, read its pack or vote. */
+const MEETING_NOTICE_PERMISSIONS = [
+  'meeting:pack-access',
+  'meeting:agenda-manage',
+  'decision:vote',
+] as const satisfies readonly Permission[];
+
+export interface MeetingChange {
+  readonly kind: 'cancelled' | 'changed';
+  readonly meetingId: string;
+  readonly actorUserId: string;
+  /** Local start time, already formatted. */
+  readonly when: string;
+  readonly location: string | null;
+}
+
+/**
+ * Tell the committee that a meeting is off, or that its time or place changed.
+ * Not the person who did it. Names no case and leaves out the meeting's title.
+ */
+export function planMeetingNotifications(
+  change: MeetingChange,
+  staff: readonly StaffMember[],
+): PlannedNotification[] {
+  const place = change.location ? ` at ${change.location}` : '';
+  return staff
+    .filter(
+      (member) =>
+        member.userId !== change.actorUserId &&
+        hasAny(asSubject(member), MEETING_NOTICE_PERMISSIONS),
+    )
+    .sort((left, right) => left.userId.localeCompare(right.userId))
+    .map((member) =>
+      change.kind === 'cancelled'
+        ? notice(
+            member,
+            'meeting.cancelled',
+            'A committee meeting was cancelled',
+            `The meeting on ${change.when} will not go ahead. Open BlakPath to see it.`,
+            'meeting',
+            change.meetingId,
+          )
+        : notice(
+            member,
+            'meeting.changed',
+            'A committee meeting has changed',
+            `It is now on ${change.when}${place}. Open BlakPath to see it.`,
+            'meeting',
+            change.meetingId,
+          ),
+    );
+}
+
 /**
  * Who should hear about this event, and the exact in-app / email copy.
  * Returns an empty list when nobody who can read the case should be told.

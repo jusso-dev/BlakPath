@@ -1,6 +1,7 @@
 'use client';
 
 import { CheckCheck, Circle, Inbox, LoaderCircle } from 'lucide-react';
+import Link from 'next/link';
 import { useCallback, useEffect, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
@@ -10,8 +11,8 @@ export interface NotificationItem {
   type: string;
   title: string;
   body: string | null;
-  resourceType: string | null;
-  resourceId: string | null;
+  /** The page it is about, if there is one. */
+  href: string | null;
   readAt: string | null;
   createdAt: string;
 }
@@ -24,6 +25,8 @@ interface NotificationPayload {
 export interface NotificationListProps {
   compact?: boolean;
   onUnreadCountChange?: (count: number) => void;
+  /** Someone followed a notice to its page. */
+  onFollow?: () => void;
 }
 
 function displayDate(value: string): string {
@@ -44,6 +47,7 @@ function displayDate(value: string): string {
 export function NotificationList({
   compact = false,
   onUnreadCountChange,
+  onFollow,
 }: NotificationListProps) {
   const [payload, setPayload] = useState<NotificationPayload | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -80,14 +84,16 @@ export function NotificationList({
       if (!response.ok) throw new Error('Unable to update notification.');
       const { marked } = (await response.json()) as { marked: number };
       if (marked === 0) return;
+      // Outside the update below, which never runs once following a notice has
+      // closed the panel this list was in.
+      const unreadCount = Math.max(0, (payload?.unreadCount ?? 0) - 1);
+      onUnreadCountChange?.(unreadCount);
       setPayload((current) => {
         if (!current) return current;
         const now = new Date().toISOString();
         const notifications = current.notifications.map((notification) =>
           notification.id === id ? { ...notification, readAt: now } : notification,
         );
-        const unreadCount = Math.max(0, current.unreadCount - 1);
-        onUnreadCountChange?.(unreadCount);
         return { notifications, unreadCount };
       });
     } catch {
@@ -187,7 +193,20 @@ export function NotificationList({
                         isUnread ? 'font-semibold' : 'font-medium',
                       )}
                     >
-                      {notification.title}
+                      {notification.href ? (
+                        <Link
+                          href={notification.href}
+                          className="underline underline-offset-4"
+                          onClick={() => {
+                            if (isUnread) void markOneRead(notification.id);
+                            onFollow?.();
+                          }}
+                        >
+                          {notification.title}
+                        </Link>
+                      ) : (
+                        notification.title
+                      )}
                     </p>
                     {notification.body ? (
                       <p className="text-muted-foreground mt-0.5 text-sm">

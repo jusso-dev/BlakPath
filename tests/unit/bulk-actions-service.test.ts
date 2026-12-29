@@ -238,9 +238,10 @@ describe('meeting agenda ownership and bulkAddAgendaItems', () => {
     // 1. loadMeeting -> scheduled meeting
     // 2. ownedApps -> APP_1 & APP_2
     // 3. existing agenda items -> APP_2 already on agenda
-    // 4. last agenda position -> [{ position: 2 }]
-    // 5. insert agenda items -> [APP_1 row]
-    // 6. best-effort transitionApplication(APP_1) -> loadApplicationClaimOn sees draft (throws ApplicationWorkflowError, swallowed)
+    // 4. hold the meeting -> still going ahead
+    // 5. last agenda position -> [{ position: 2 }]
+    // 6. insert agenda items -> [APP_1 row]
+    // 7. scheduling APP_1: hold the meeting, then the case, which is a draft and is left alone
     script.results.push(
       [
         {
@@ -256,17 +257,11 @@ describe('meeting agenda ownership and bulkAddAgendaItems', () => {
         { id: APP_2, organisationId: ORG_ID, status: 'in_committee' },
       ],
       [{ applicationId: APP_2 }],
+      [{ status: 'scheduled' }],
       [{ position: 2 }],
       [{ id: 'item-1', meetingId: MEETING_ID, applicationId: APP_1, position: 3 }],
-      [
-        {
-          id: APP_1,
-          organisationId: ORG_ID,
-          applicantUserId: USER_ID,
-          status: 'draft',
-          versionText: '2026-10-01 00:00:00+00',
-        },
-      ],
+      [{ status: 'scheduled' }],
+      [{ status: 'draft' }],
     );
 
     const result = await runWithTenantContext(
@@ -308,23 +303,19 @@ describe('meeting agenda ownership and bulkAddAgendaItems', () => {
         { id: APP_2, organisationId: ORG_ID, status: 'ready_for_committee' },
       ],
       [],
+      [{ status: 'scheduled' }],
       [],
       [
         { id: 'item-1', meetingId: MEETING_ID, applicationId: APP_1, position: 0 },
         { id: 'item-2', meetingId: MEETING_ID, applicationId: APP_2, position: 1 },
       ],
       // APP_1 transition read throws an unexpected error (caught & recorded in schedulingPending)
+      [{ status: 'scheduled' }],
+      [{ status: 'ready_for_committee' }],
       [{ id: APP_1, organisationId: '00000000-0000-4000-8000-000000000999' }],
-      // APP_2 transition read sees draft (handled cleanly, proves loop continued after APP_1 threw)
-      [
-        {
-          id: APP_2,
-          organisationId: ORG_ID,
-          applicantUserId: USER_ID,
-          status: 'draft',
-          versionText: '2026-10-01 00:00:00+00',
-        },
-      ],
+      // APP_2 has gone back to draft (left alone, proves loop continued after APP_1 threw)
+      [{ status: 'scheduled' }],
+      [{ status: 'draft' }],
     );
 
     const first = await runWithTenantContext(
@@ -348,10 +339,13 @@ describe('meeting agenda ownership and bulkAddAgendaItems', () => {
       [meetingRow],
       [{ id: APP_1, organisationId: ORG_ID, status: 'ready_for_committee' }],
       [{ applicationId: APP_1 }],
-      // transitionApplication(APP_1, 'schedule_committee'):
-      // 1. loadApplicationClaimOn -> ready_for_committee
-      // 2. update applications -> in_committee
-      // 3. insert applicationStatusHistory -> [{ id: 'hist-1' }]
+      // Scheduling APP_1:
+      // 1. hold the meeting, then the case
+      // 2. loadApplicationClaimOn -> ready_for_committee
+      // 3. update applications -> in_committee
+      // 4. insert applicationStatusHistory -> [{ id: 'hist-1' }]
+      [{ status: 'scheduled' }],
+      [{ status: 'ready_for_committee' }],
       [
         {
           id: APP_1,

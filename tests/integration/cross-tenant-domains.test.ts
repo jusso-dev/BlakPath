@@ -236,6 +236,7 @@ const RECORDS = [
   'finalisedReview',
   'reviewComment',
   'meeting',
+  'spareMeeting',
   'agendaItem',
   'sittingAgendaItem',
   'attendance',
@@ -651,6 +652,12 @@ async function seedTenant(label: 'a' | 'b'): Promise<Tenant> {
     title: `Meeting ${canary}`,
     scheduledStart: fromNow(48),
     minutes: `Minutes ${canary}`,
+  });
+  await db.insert(s.meetings).values({
+    ...own,
+    id: ids.spareMeeting,
+    title: `Spare meeting ${canary}`,
+    scheduledStart: fromNow(72),
   });
   await db.insert(s.meetingAgendaItems).values([
     {
@@ -1429,6 +1436,10 @@ const CASES: readonly TenantCase[] = [
     run: (t) => domain('meetings/service').listAttendance(t.meeting),
   },
   {
+    fn: 'meetings/service.listMeetingRoster',
+    run: (t) => domain('meetings/service').listMeetingRoster(t.meeting),
+  },
+  {
     fn: 'meetings/service.listMeetingConflicts',
     run: (t) => domain('meetings/service').listMeetingConflicts(t.meeting),
   },
@@ -1517,6 +1528,15 @@ const CASES: readonly TenantCase[] = [
     run: (t) => domain('meetings/service').attestQuorum(t.meeting, { present: true }),
   },
   {
+    fn: 'meetings/service.updateMeeting',
+    run: (t) =>
+      domain('meetings/service').updateMeeting(t.spareMeeting, { title: 'Fixture' }),
+  },
+  {
+    fn: 'meetings/service.cancelMeeting',
+    run: (t) => domain('meetings/service').cancelMeeting(t.spareMeeting),
+  },
+  {
     fn: 'meetings/service.recordMinutes',
     run: (t) =>
       domain('meetings/service').recordMinutes(t.meeting, { minutes: 'Fixture minutes' }),
@@ -1525,10 +1545,6 @@ const CASES: readonly TenantCase[] = [
     fn: 'meetings/service.removeAgendaItem',
     run: (t) => domain('meetings/service').removeAgendaItem(t.agendaItem),
     control: 'writes',
-  },
-  {
-    fn: 'meetings/service.cancelMeeting',
-    run: (t) => domain('meetings/service').cancelMeeting(t.meeting),
   },
 
   // Certificates
@@ -2344,10 +2360,6 @@ const TENANT_WIDE_READS: ReadonlyArray<{
     run: () => domain('meetings/service').exportMeetingsIcs(new Date()),
   },
   {
-    fn: 'meetings/service.listMeetingRoster',
-    run: () => domain('meetings/service').listMeetingRoster(),
-  },
-  {
     fn: 'memberships/service.listManagedMembers',
     run: () => domain('memberships/service').listManagedMembers(),
   },
@@ -2531,7 +2543,7 @@ const TENANT_WIDE_WRITES: ReadonlyArray<{
 ];
 
 /** Raise these with new cases. A lower number means coverage was lost. */
-const EXPECTED_COVERAGE = { withForeignIds: 148, reads: 43, writes: 9, total: 198 };
+const EXPECTED_COVERAGE = { withForeignIds: 150, reads: 42, writes: 9, total: 199 };
 
 /* ---------------------------------------------------------------------------
  * Harness

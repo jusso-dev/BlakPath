@@ -26,6 +26,7 @@ import { currentScope, scopeFor } from '@/db/tenant-db';
 import { expectRow } from '@/db/expect-row';
 import { auditReason } from '@/domains/audit/hash';
 import { recordAudit } from '@/domains/audit/service';
+import { isActiveStaff } from '@/domains/memberships/staff';
 import { ConcurrencyConflictError } from '@/lib/concurrency/error';
 import { logger } from '@/lib/observability/logger';
 import { requireTenantContext } from '@/lib/tenancy/context';
@@ -79,7 +80,7 @@ export interface CalendarStaffOption {
   email: string;
 }
 
-/** Active organisation members available to invite to a calendar event. */
+/** Active staff available to invite to a calendar event. Never lists applicants. */
 export async function listCalendarStaffOptions(): Promise<CalendarStaffOption[]> {
   const ctx = requireTenantContext();
   requirePermission(subjectFromContext(ctx), 'calendar:update-any');
@@ -92,7 +93,7 @@ export async function listCalendarStaffOptions(): Promise<CalendarStaffOption[]>
     })
     .from(memberships)
     .innerJoin(users, eq(users.id, memberships.userId))
-    .where(scope.where(memberships.organisationId, eq(memberships.status, 'active')))
+    .where(scope.where(memberships.organisationId, isActiveStaff()))
     .orderBy(asc(users.name), asc(users.id));
 }
 
