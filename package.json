@@ -108,7 +108,7 @@
     "lucide-react": "^0.454.0",
     "nanoid": "^6.0.2",
     "next": "16.5.3",
-    "nodemailer": "^10.6.0",
+    "nodemailer": "^11.2.1",
     "pdf-lib": "^1.17.1",
     "pino": "^9.5.0",
     "postgres": "^4.1.1",

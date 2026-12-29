@@ -120,8 +120,8 @@ importers:
         specifier: 16.5.3
         version: 16.5.3(@opentelemetry/api@1.10.0)(@playwright/test@1.66.1)(@types/node@24.19.2)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       nodemailer:
-        specifier: ^10.6.0
-        version: 10.6.0
+        specifier: ^11.2.1
+        version: 11.2.1
       pdf-lib:
         specifier: ^1.17.1
         version: 1.17.1
@@ -4844,8 +4844,8 @@ packages:
     resolution: {integrity: sha512-cStaBkGexA4a3nKGgUOEwSMTmRkRtj6KQGFAPpa/erYWTA72Hkc63mAP1pAC+TA96cdXdGbX5mKDojzdqRR1Kg==}
     engines: {node: '>=18'}
 
-  nodemailer@10.6.0:
-    resolution: {integrity: sha512-jWanL7D9GD3jvUDYKmoC5rWTiG8MnBgnN2yV68bgMKip1zUJhiSTyz7Eg+18y8sk5OvdVDzws5nZK5arSI4f5Q==}
+  nodemailer@11.2.1:
+    resolution: {integrity: sha512-bjW3l134tbQcvQ0Bdg82Mk7j3iFabm1RIG4TMlL4E/T8cdytAixG5g4z4CnnXaBmqQinqGIVOV5me/md0Hm8Jw==}
     engines: {node: '>=20.0.0'}
 
   object-assign@4.1.1:
@@ -10687,7 +10687,7 @@ snapshots:
 
   node-releases@2.0.71: {}
 
-  nodemailer@10.6.0: {}
+  nodemailer@11.2.1: {}
 
   object-assign@4.1.1: {}
 
