@@ -7,8 +7,7 @@ import type { TenantContext } from '@/lib/tenancy/context';
  * Once a person has settled something, a later or simultaneous request must not
  * replace their answer or move its date. Skipped unless RUN_INTEGRATION=true.
  */
-const integration =
-  process.env.RUN_INTEGRATION === 'true' ? describe.sequential : describe.skip;
+const integration = process.env.RUN_INTEGRATION === 'true' ? describe : describe.skip;
 
 const CHANGED = { status: 'rejected', reason: { code: 'CONCURRENCY_CONFLICT' } };
 

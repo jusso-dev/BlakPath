@@ -9,8 +9,7 @@ import type { TenantContext } from '@/lib/tenancy/context';
  * undo a later decision, and an organisation always keeps an administrator.
  * Skipped unless RUN_INTEGRATION=true.
  */
-const integration =
-  process.env.RUN_INTEGRATION === 'true' ? describe.sequential : describe.skip;
+const integration = process.env.RUN_INTEGRATION === 'true' ? describe : describe.skip;
 
 vi.mock('@/lib/email/queue', async (importOriginal) => ({
   ...(await importOriginal<object>()),

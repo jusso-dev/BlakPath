@@ -18,8 +18,7 @@ import { SYSTEM_ROLE_SLUGS, type SystemRoleSlug } from '@/lib/permissions/roles'
  * Session cookies are not signed: requireSession is stubbed, and tenant
  * resolution still reads membership and role grants from the database.
  */
-const integration =
-  process.env.RUN_INTEGRATION === 'true' ? describe.sequential : describe.skip;
+const integration = process.env.RUN_INTEGRATION === 'true' ? describe : describe.skip;
 
 const FAKE_ID = '00000000-0000-4000-8000-000000000099';
 

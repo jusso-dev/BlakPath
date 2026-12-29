@@ -6,8 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
  * custody mode. Key calls use the local provider (no KMS in CI). Gated like the
  * other integration suites.
  */
-const integration =
-  process.env.RUN_INTEGRATION === 'true' ? describe.sequential : describe.skip;
+const integration = process.env.RUN_INTEGRATION === 'true' ? describe : describe.skip;
 
 async function loadRuntime() {
   const [client, schema, tenancy, keys] = await Promise.all([

@@ -7,8 +7,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
  * applying seals and re-counts, and an edit made during a batch survives.
  * Skipped unless RUN_INTEGRATION=true.
  */
-const integration =
-  process.env.RUN_INTEGRATION === 'true' ? describe.sequential : describe.skip;
+const integration = process.env.RUN_INTEGRATION === 'true' ? describe : describe.skip;
 
 async function loadRuntime() {
   const [client, schema, operator, fields, keys] = await Promise.all([

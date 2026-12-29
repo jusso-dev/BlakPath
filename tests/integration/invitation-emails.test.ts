@@ -8,8 +8,7 @@ import * as queue from './helpers/fake-queue';
  * Staff and form invitations reach the person even when the queue or the email
  * provider was down as they were sent. Skipped unless RUN_INTEGRATION=true.
  */
-const integration =
-  process.env.RUN_INTEGRATION === 'true' ? describe.sequential : describe.skip;
+const integration = process.env.RUN_INTEGRATION === 'true' ? describe : describe.skip;
 
 vi.mock('@/lib/queues', async (importOriginal) => ({
   ...(await importOriginal<object>()),

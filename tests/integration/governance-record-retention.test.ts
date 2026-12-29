@@ -7,8 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
  * conflict declaration or a consent record. Skipped unless RUN_INTEGRATION=true
  * and a migrated Postgres is available at DATABASE_URL.
  */
-const integration =
-  process.env.RUN_INTEGRATION === 'true' ? describe.sequential : describe.skip;
+const integration = process.env.RUN_INTEGRATION === 'true' ? describe : describe.skip;
 
 const FOREIGN_KEY_VIOLATIONS = new Set(['23001', '23503']);
 

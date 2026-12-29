@@ -7,8 +7,7 @@ import type { ObjectKeyUsage } from '@/lib/storage/object-key-usage';
  * The key usage report against real rows. Storage answers are scripted: local
  * storage has no KMS keys. Skipped unless RUN_INTEGRATION=true.
  */
-const integration =
-  process.env.RUN_INTEGRATION === 'true' ? describe.sequential : describe.skip;
+const integration = process.env.RUN_INTEGRATION === 'true' ? describe : describe.skip;
 
 const storage = vi.hoisted(() => ({
   objectKeyUsage: vi.fn(),

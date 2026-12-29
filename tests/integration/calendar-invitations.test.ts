@@ -8,8 +8,7 @@ import * as queue from './helpers/fake-queue';
  * Emailing the guests of a calendar event on real Postgres. Skipped unless
  * RUN_INTEGRATION=true.
  */
-const integration =
-  process.env.RUN_INTEGRATION === 'true' ? describe.sequential : describe.skip;
+const integration = process.env.RUN_INTEGRATION === 'true' ? describe : describe.skip;
 
 vi.mock('@/lib/queues', async (importOriginal) => ({
   ...(await importOriginal<object>()),

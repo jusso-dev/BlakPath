@@ -9,8 +9,7 @@ import type { TenantContext } from '@/lib/tenancy/context';
  * must be bound to the opened values, or the public holder check can never
  * match them. Skipped unless RUN_INTEGRATION=true with a migrated Postgres.
  */
-const integration =
-  process.env.RUN_INTEGRATION === 'true' ? describe.sequential : describe.skip;
+const integration = process.env.RUN_INTEGRATION === 'true' ? describe : describe.skip;
 
 // Rendering uploads the PDF; the binding does not depend on object storage.
 vi.mock('@/lib/storage/s3', async (importOriginal) => ({

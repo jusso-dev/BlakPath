@@ -8,8 +8,7 @@ import * as queue from './helpers/fake-queue';
  * must open afterwards, with nothing left on the old key. Skipped unless
  * RUN_INTEGRATION=true.
  */
-const integration =
-  process.env.RUN_INTEGRATION === 'true' ? describe.sequential : describe.skip;
+const integration = process.env.RUN_INTEGRATION === 'true' ? describe : describe.skip;
 
 // Local storage cannot re-encrypt under a KMS key, so the copy call is recorded.
 const copyObjectUnderKey = vi.hoisted(() =>

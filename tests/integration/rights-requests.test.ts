@@ -10,8 +10,7 @@ import type { TenantContext } from '@/lib/tenancy/context';
  * columns. Skipped unless RUN_INTEGRATION=true and DATABASE_URL points at a
  * migrated database.
  */
-const integration =
-  process.env.RUN_INTEGRATION === 'true' ? describe.sequential : describe.skip;
+const integration = process.env.RUN_INTEGRATION === 'true' ? describe : describe.skip;
 
 const CANARY = {
   requesterName: 'Rights Canary Name',

@@ -9,8 +9,7 @@ import type { TenantContext } from '@/lib/tenancy/context';
  * download. Storage is an in-memory map and the virus scanner is scripted.
  * Skipped unless RUN_INTEGRATION=true.
  */
-const integration =
-  process.env.RUN_INTEGRATION === 'true' ? describe.sequential : describe.skip;
+const integration = process.env.RUN_INTEGRATION === 'true' ? describe : describe.skip;
 
 const scanner = vi.hoisted(() => ({
   scanStream: vi.fn(),

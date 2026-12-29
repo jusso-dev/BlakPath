@@ -6,8 +6,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
  * stored `signing_keys` public halves across an alias rotation — `/verify`
  * must make zero KMS calls. KMS itself is an in-memory fake; Postgres is real.
  */
-const integration =
-  process.env.RUN_INTEGRATION === 'true' ? describe.sequential : describe.skip;
+const integration = process.env.RUN_INTEGRATION === 'true' ? describe : describe.skip;
 
 const ALIAS = 'alias/blakpath-coa-signing';
 const ARN_PREFIX = 'arn:aws:kms:ap-southeast-2:123456789012:key/';

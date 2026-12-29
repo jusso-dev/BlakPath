@@ -7,8 +7,7 @@ import type { TenantContext } from '@/lib/tenancy/context';
  * Disposable migrated Postgres. Skipped unless RUN_INTEGRATION=true (CI sets it
  * after `pnpm db:migrate`).
  */
-const integration =
-  process.env.RUN_INTEGRATION === 'true' ? describe.sequential : describe.skip;
+const integration = process.env.RUN_INTEGRATION === 'true' ? describe : describe.skip;
 
 async function loadRuntime() {
   const [client, schema, tenancy, calendar, certificates, tenantJob] = await Promise.all([
