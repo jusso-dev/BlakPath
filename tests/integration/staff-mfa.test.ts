@@ -7,8 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
  * Covers no factor, an unconfirmed TOTP row, a confirmed TOTP row, a passkey,
  * and an applicant-only membership.
  */
-const integration =
-  process.env.RUN_INTEGRATION === 'true' ? describe.sequential : describe.skip;
+const integration = process.env.RUN_INTEGRATION === 'true' ? describe : describe.skip;
 
 async function loadRuntime() {
   const [client, schema, tenancy, policy] = await Promise.all([

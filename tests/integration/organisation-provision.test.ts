@@ -6,8 +6,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
  * stubbed; the tenant key uses the local provider (no KMS in CI). Gated like
  * the other integration suites.
  */
-const integration =
-  process.env.RUN_INTEGRATION === 'true' ? describe.sequential : describe.skip;
+const integration = process.env.RUN_INTEGRATION === 'true' ? describe : describe.skip;
 
 const mail = vi.hoisted(() => ({
   sent: [] as Array<{ to: string; subject: string; text: string }>,

@@ -6,8 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
  * They stay skipped during the ordinary unit-only loop and run in CI after the
  * development bootstrap has been seeded.
  */
-const integration =
-  process.env.RUN_INTEGRATION === 'true' ? describe.sequential : describe.skip;
+const integration = process.env.RUN_INTEGRATION === 'true' ? describe : describe.skip;
 
 async function loadRuntime() {
   const [

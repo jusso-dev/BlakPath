@@ -8,8 +8,7 @@ import type { TenantContext } from '@/lib/tenancy/context';
  * were sealed when written or later by the backfill. Skipped unless
  * RUN_INTEGRATION=true.
  */
-const integration =
-  process.env.RUN_INTEGRATION === 'true' ? describe.sequential : describe.skip;
+const integration = process.env.RUN_INTEGRATION === 'true' ? describe : describe.skip;
 
 const NEXT_ARN =
   'arn:aws:kms:ap-southeast-2:333333333333:key/cccccccc-dddd-4eee-8fff-000000000002';

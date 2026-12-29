@@ -10,8 +10,7 @@ import * as queue from './helpers/fake-queue';
  * Delivery is sealed into `correspondence_messages` exactly as in production;
  * only the BullMQ enqueue is replaced so the test does not hold a Redis queue.
  */
-const integration =
-  process.env.RUN_INTEGRATION === 'true' ? describe.sequential : describe.skip;
+const integration = process.env.RUN_INTEGRATION === 'true' ? describe : describe.skip;
 
 vi.mock('@/lib/queues', async (importOriginal) => ({
   ...(await importOriginal<object>()),

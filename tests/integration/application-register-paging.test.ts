@@ -6,8 +6,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
  * (but not a microsecond) must each appear exactly once, in order, and only
  * for the caller's organisation. Skipped unless RUN_INTEGRATION=true.
  */
-const integration =
-  process.env.RUN_INTEGRATION === 'true' ? describe.sequential : describe.skip;
+const integration = process.env.RUN_INTEGRATION === 'true' ? describe : describe.skip;
 
 async function loadRuntime() {
   const [client, schema, tenancy, applications, organisationKeys] = await Promise.all([

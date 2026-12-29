@@ -25,7 +25,7 @@ import type { TenantContext } from '@/lib/tenancy/context';
  * RUN_INTEGRATION=true. Object storage is not needed.
  */
 const enabled = process.env.RUN_INTEGRATION === 'true';
-const integration = enabled ? describe.sequential : describe.skip;
+const integration = enabled ? describe : describe.skip;
 
 /* ---------------------------------------------------------------------------
  * Domain modules in scope

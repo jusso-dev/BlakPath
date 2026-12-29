@@ -8,8 +8,7 @@ import { DecisionWorkflowError } from '@/domains/decisions/errors';
  * Database proof for issue #102. Skipped unless RUN_INTEGRATION=true and a
  * migrated Postgres is available at DATABASE_URL.
  */
-const integration =
-  process.env.RUN_INTEGRATION === 'true' ? describe.sequential : describe.skip;
+const integration = process.env.RUN_INTEGRATION === 'true' ? describe : describe.skip;
 
 async function loadRuntime() {
   const [client, schema, tenancy, applications, decisions, certificates] =

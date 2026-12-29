@@ -7,8 +7,7 @@ import type { TenantContext } from '@/lib/tenancy/context';
  * Votes and review comments stop when the record is finalised, even when both
  * happen at the same moment. Skipped unless RUN_INTEGRATION=true.
  */
-const integration =
-  process.env.RUN_INTEGRATION === 'true' ? describe.sequential : describe.skip;
+const integration = process.env.RUN_INTEGRATION === 'true' ? describe : describe.skip;
 
 const CHANGED = { code: 'CONCURRENCY_CONFLICT', status: 409 };
 

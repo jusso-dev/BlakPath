@@ -8,8 +8,7 @@ import { encryptFieldV1 } from '../helpers/legacy-envelope';
  * that the backfill clears a seeded plaintext dataset. Skipped unless
  * RUN_INTEGRATION=true and a migrated database is available.
  */
-const integration =
-  process.env.RUN_INTEGRATION === 'true' ? describe.sequential : describe.skip;
+const integration = process.env.RUN_INTEGRATION === 'true' ? describe : describe.skip;
 
 const CANARY = {
   applicantName: 'Canary Applicant Name',
