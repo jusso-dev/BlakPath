@@ -4,6 +4,8 @@
  */
 export class TenantKeyUnavailableError extends Error {
   readonly code = 'TENANT_KEY_UNAVAILABLE' as const;
+  /** Preserved across the Next.js production RSC error boundary for `error.tsx`. */
+  readonly digest = 'TENANT_KEY_UNAVAILABLE' as const;
   readonly organisationId: string;
   readonly httpStatus: 423 | 503;
 

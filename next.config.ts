@@ -35,6 +35,8 @@ const nextConfig: NextConfig = {
     '*': ['./certs/rds-global-bundle.pem'],
     '/api/certificates': ['./src/domains/certificates/fonts/**/*'],
     '/api/certificates/route': ['./src/domains/certificates/fonts/**/*'],
+    '/api/certificates/[id]/reissue': ['./src/domains/certificates/fonts/**/*'],
+    '/api/certificates/[id]/reissue/route': ['./src/domains/certificates/fonts/**/*'],
     '/api/applications/[id]/correspondence/[correspondenceId]/send': [
       './src/domains/certificates/fonts/**/*',
     ],

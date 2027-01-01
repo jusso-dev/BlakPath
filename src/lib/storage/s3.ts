@@ -150,7 +150,7 @@ export function objectKey(organisationId: string, ...parts: string[]): string {
   if (!organisationId) throw new Error('objectKey requires an organisationId');
   const segments = [organisationId, ...parts];
   for (const seg of segments) {
-    if (!seg || !KEY_SEGMENT.test(seg)) {
+    if (!seg || seg === '.' || seg === '..' || !KEY_SEGMENT.test(seg)) {
       throw new Error(`Unsafe object key segment: ${JSON.stringify(seg)}`);
     }
   }
@@ -176,7 +176,12 @@ export function isMissingObject(err: unknown): boolean {
 
 /** Assert a key belongs to the given tenant before signing/moving it. */
 function assertOwnedKey(organisationId: string, key: string): void {
-  if (!key.startsWith(`${organisationId}/`)) {
+  const segments = key.split('/');
+  if (
+    segments.length < 2 ||
+    segments[0] !== organisationId ||
+    segments.some((seg) => !seg || seg === '.' || seg === '..')
+  ) {
     throw new Error('Object key is not namespaced to the active organisation');
   }
 }
@@ -263,6 +268,7 @@ export async function presignDownload(params: {
     Bucket: EVIDENCE_BUCKET,
     Key: params.key,
     ResponseContentDisposition: `${disposition}; filename="${safeName}"`,
+    ResponseCacheControl: 'no-store',
     ...(disposition === 'inline' ? { ResponseContentType: 'application/pdf' } : {}),
   });
   const url = await getSignedUrl(s3, command, { expiresIn: PRESIGN_TTL_SECONDS });
@@ -318,7 +324,10 @@ export async function headObject(params: {
   contentType: string | undefined;
   etag: string | undefined;
 }> {
-  if (params.organisationId) await requireActiveTenantKey(params.organisationId);
+  if (params.organisationId) {
+    assertOwnedKey(params.organisationId, params.key);
+    await requireActiveTenantKey(params.organisationId);
+  }
   const result = await s3.send(
     new HeadObjectCommand({ Bucket: params.bucket, Key: params.key }),
   );
@@ -342,7 +351,10 @@ export async function getObjectStream(params: {
   ifMatch?: string;
   organisationId?: string;
 }): Promise<Readable> {
-  if (params.organisationId) await requireActiveTenantKey(params.organisationId);
+  if (params.organisationId) {
+    assertOwnedKey(params.organisationId, params.key);
+    await requireActiveTenantKey(params.organisationId);
+  }
   const result = await s3.send(
     new GetObjectCommand({
       Bucket: params.bucket,
@@ -368,7 +380,10 @@ export async function getObjectBytes(params: {
   key: string;
   organisationId?: string;
 }): Promise<Buffer> {
-  if (params.organisationId) await requireActiveTenantKey(params.organisationId);
+  if (params.organisationId) {
+    assertOwnedKey(params.organisationId, params.key);
+    await requireActiveTenantKey(params.organisationId);
+  }
   const result = await s3.send(
     new GetObjectCommand({ Bucket: params.bucket, Key: params.key }),
   );
@@ -393,13 +408,20 @@ export async function putObjectBytes(params: {
   contentType: string;
   organisationId?: string;
 }): Promise<void> {
-  const encryption = params.organisationId
-    ? tenantSseEnabled()
-      ? tenantObjectSse(await requireActiveTenantKey(params.organisationId))
-      : undefined
-    : env.S3_ENDPOINT
-      ? undefined
-      : legacyEncryption();
+  let encryption:
+    | {
+        ServerSideEncryption: ServerSideEncryption;
+        SSEKMSKeyId?: string;
+        BucketKeyEnabled?: boolean;
+      }
+    | undefined;
+  if (params.organisationId) {
+    assertOwnedKey(params.organisationId, params.key);
+    const kmsKeyArn = await requireActiveTenantKey(params.organisationId);
+    encryption = tenantSseEnabled() ? tenantObjectSse(kmsKeyArn) : undefined;
+  } else {
+    encryption = env.S3_ENDPOINT ? undefined : legacyEncryption();
+  }
   await s3.send(
     new PutObjectCommand({
       Bucket: params.bucket,
@@ -466,6 +488,7 @@ export async function headTenantObject(params: {
   kmsKeyId: string | null;
   bucketKeyEnabled: boolean | null;
 }> {
+  assertOwnedKey(params.organisationId, params.key);
   await requireActiveTenantKey(params.organisationId);
   const head = await s3.send(
     new HeadObjectCommand({ Bucket: params.bucket, Key: params.key }),
@@ -601,16 +624,19 @@ async function listVersionIds(
 
 /** Reachability probe for readiness checks — verifies the evidence bucket. */
 export async function checkS3(timeoutMs = 2_000): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     await Promise.race([
       s3.send(new HeadBucketCommand({ Bucket: EVIDENCE_BUCKET })),
-      new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('s3 head timeout')), timeoutMs),
-      ),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('s3 head timeout')), timeoutMs);
+      }),
     ]);
     return true;
   } catch (err) {
     logger.warn({ err }, 'S3 reachability check failed');
     return false;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }

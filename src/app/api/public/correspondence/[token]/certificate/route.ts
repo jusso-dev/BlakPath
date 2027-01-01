@@ -26,11 +26,19 @@ export async function GET(
   try {
     const url = await getPublicCertificateDownloadUrl(token);
     if (!url) {
-      return NextResponse.json({ error: 'Not found' }, { status: 404 });
+      return NextResponse.json(
+        { error: 'Not found' },
+        { status: 404, headers: { 'Cache-Control': 'no-store' } },
+      );
     }
-    return NextResponse.redirect(url);
+    const response = NextResponse.redirect(url);
+    response.headers.set('Cache-Control', 'no-store');
+    return response;
   } catch (error) {
     logger.error({ err: sanitiseError(error) }, 'public certificate download failed');
-    return NextResponse.json({ error: 'Not found' }, { status: 404 });
+    return NextResponse.json(
+      { error: 'Not found' },
+      { status: 404, headers: { 'Cache-Control': 'no-store' } },
+    );
   }
 }

@@ -14,7 +14,9 @@ export const GET = tenantHandler(async function GET(
   const { id } = await params;
   const { url } = await withRequestTenant(() => getExportDownloadUrl(id));
   if (request.headers.get('accept')?.includes('application/json')) {
-    return NextResponse.json({ url });
+    return NextResponse.json({ url }, { headers: { 'Cache-Control': 'no-store' } });
   }
-  return NextResponse.redirect(url);
+  const response = NextResponse.redirect(url);
+  response.headers.set('Cache-Control', 'no-store');
+  return response;
 });
