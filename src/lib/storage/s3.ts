@@ -268,6 +268,7 @@ export async function presignDownload(params: {
     Bucket: EVIDENCE_BUCKET,
     Key: params.key,
     ResponseContentDisposition: `${disposition}; filename="${safeName}"`,
+    ResponseCacheControl: 'no-store',
     ...(disposition === 'inline' ? { ResponseContentType: 'application/pdf' } : {}),
   });
   const url = await getSignedUrl(s3, command, { expiresIn: PRESIGN_TTL_SECONDS });

@@ -109,4 +109,15 @@ describe('presignUpload', () => {
       }),
     ).rejects.toBeInstanceOf(TenantKeyUnavailableError);
   });
+
+  it('signs response-cache-control=no-store on presigned downloads', async () => {
+    const { presignDownload } = await freshStorage();
+    const { url } = await presignDownload({
+      organisationId: 'org-1',
+      key: 'org-1/certificates/cert-1.pdf',
+      fileName: 'certificate.pdf',
+      disposition: 'inline',
+    });
+    expect(new URL(url).searchParams.get('response-cache-control')).toBe('no-store');
+  });
 });
