@@ -53,4 +53,60 @@ describe('presignUpload', () => {
       }),
     ).rejects.toThrow(/namespaced/);
   });
+
+  it('rejects dot and dot-dot path traversal segments in objectKey and tenant object helpers', async () => {
+    const { objectKey, presignUpload, headObject, getObjectBytes, putObjectBytes } =
+      await freshStorage();
+
+    expect(() => objectKey('org-1', '..', 'org-2', 'file.pdf')).toThrow(/Unsafe/);
+    expect(() => objectKey('org-1', '.', 'file.pdf')).toThrow(/Unsafe/);
+    expect(() => objectKey('..', 'org-2', 'file.pdf')).toThrow(/Unsafe/);
+
+    const traversalKey = 'org-1/../org-2/applications/app-1/evidence/ev-1';
+    await expect(
+      presignUpload({
+        organisationId: 'org-1',
+        key: traversalKey,
+        contentType: 'application/pdf',
+        contentLength: 10,
+      }),
+    ).rejects.toThrow(/namespaced/);
+    await expect(
+      headObject({ bucket: 'evidence', key: traversalKey, organisationId: 'org-1' }),
+    ).rejects.toThrow(/namespaced/);
+    await expect(
+      getObjectBytes({ bucket: 'evidence', key: traversalKey, organisationId: 'org-1' }),
+    ).rejects.toThrow(/namespaced/);
+    await expect(
+      putObjectBytes({
+        bucket: 'evidence',
+        key: traversalKey,
+        body: Buffer.from('x'),
+        contentType: 'application/pdf',
+        organisationId: 'org-1',
+      }),
+    ).rejects.toThrow(/namespaced/);
+  });
+
+  it('fails closed in putObjectBytes when the tenant key is disabled even on a local endpoint', async () => {
+    const { getOrganisationKey } = await import('@/domains/organisation-keys');
+    const { TenantKeyUnavailableError } = await import('@/lib/encryption/errors');
+    vi.mocked(getOrganisationKey).mockResolvedValueOnce({
+      organisationId: 'org-1',
+      kmsKeyArn:
+        'arn:aws:kms:ap-southeast-2:111111111111:key/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+      status: 'disabled',
+    } as never);
+
+    const { putObjectBytes } = await freshStorage();
+    await expect(
+      putObjectBytes({
+        bucket: 'evidence',
+        key: 'org-1/certificates/cert-1.pdf',
+        body: Buffer.from('%PDF-1.4'),
+        contentType: 'application/pdf',
+        organisationId: 'org-1',
+      }),
+    ).rejects.toBeInstanceOf(TenantKeyUnavailableError);
+  });
 });

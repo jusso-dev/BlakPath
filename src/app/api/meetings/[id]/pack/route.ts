@@ -17,5 +17,5 @@ export const GET = tenantHandler(async function GET(
   await requireRecentAuth(STEP_UP_ROUTES['GET /api/meetings/[id]/pack']);
   const { id } = await params;
   const pack = await withRequestTenant(() => getMeetingPack(id));
-  return NextResponse.json({ pack });
+  return NextResponse.json({ pack }, { headers: { 'Cache-Control': 'no-store' } });
 });

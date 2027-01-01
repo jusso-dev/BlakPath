@@ -12,7 +12,13 @@ export const GET = tenantHandler(async function GET(
   const { id } = await params;
   const download = await withRequestTenant(() => getDownloadUrl(id));
   if (request.headers.get('accept')?.includes('application/json')) {
-    return Response.json({ url: download.url });
+    return Response.json(
+      { url: download.url },
+      { headers: { 'Cache-Control': 'no-store' } },
+    );
   }
-  return Response.redirect(download.url, 302);
+  return new Response(null, {
+    status: 302,
+    headers: { Location: download.url, 'Cache-Control': 'no-store' },
+  });
 });
