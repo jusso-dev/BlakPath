@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, isNull } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import { uuidv7 } from 'uuidv7';
 import { z } from 'zod';
 import { db } from '@/db/client';
 import {
+  applications,
   certificates,
   correspondenceItems,
   correspondenceMessages,
@@ -37,6 +38,7 @@ import {
 } from '@/lib/permissions/check';
 import { AuthorizationError } from '@/lib/permissions/errors';
 import { requireTenantContext } from '@/lib/tenancy/context';
+import { isOrganisationOperational } from '@/lib/tenancy/organisation-status';
 import {
   deleteObject,
   EVIDENCE_BUCKET,
@@ -241,7 +243,13 @@ async function loadDecision(
       applicationId: decisions.applicationId,
     })
     .from(decisions)
-    .where(scope.where(decisions.organisationId, eq(decisions.id, decisionId)))
+    .where(
+      scope.where(
+        decisions.organisationId,
+        eq(decisions.id, decisionId),
+        isNull(decisions.deletedAt),
+      ),
+    )
     .limit(1);
   const row = scope.assertOwned(rows[0]);
   if (!row || row.applicationId !== applicationId) {
@@ -299,7 +307,13 @@ async function loadCertificate(
       applicationId: certificates.applicationId,
     })
     .from(certificates)
-    .where(scope.where(certificates.organisationId, eq(certificates.id, certificateId)))
+    .where(
+      scope.where(
+        certificates.organisationId,
+        eq(certificates.id, certificateId),
+        isNull(certificates.deletedAt),
+      ),
+    )
     .limit(1);
   const row = scope.assertOwned(rows[0]);
   if (!row || row.applicationId !== applicationId) {
@@ -1067,12 +1081,28 @@ export async function getLetterDownloadUrl(
 async function loadByToken(token: string): Promise<CorrespondenceItemRow | null> {
   if (!token || token.length < 20 || token.length > 80) return null;
   const rows = await db
-    .select()
+    .select({
+      item: correspondenceItems,
+      organisationStatus: organisations.status,
+      applicationDeletedAt: applications.deletedAt,
+    })
     .from(correspondenceItems)
+    .innerJoin(organisations, eq(correspondenceItems.organisationId, organisations.id))
+    .innerJoin(
+      applications,
+      and(
+        eq(correspondenceItems.applicationId, applications.id),
+        eq(applications.organisationId, correspondenceItems.organisationId),
+      ),
+    )
     .where(eq(correspondenceItems.portalTokenHash, hashToken(token)))
     .limit(1);
-  const stored = rows[0];
-  if (!stored || stored.status !== 'sent' || !stored.portalExpiresAt) return null;
+  const found = rows[0];
+  if (!found) return null;
+  if (!isOrganisationOperational(found.organisationStatus)) return null;
+  if (found.applicationDeletedAt !== null) return null;
+  const stored = found.item;
+  if (stored.status !== 'sent' || !stored.portalExpiresAt) return null;
   if (stored.portalExpiresAt.getTime() <= Date.now()) return null;
   if (!stored.renderedSubject || !stored.renderedBody) return null;
   // No session here: the row's own organisation key opens it. A disabled key
@@ -1100,6 +1130,7 @@ export async function getPublicCorrespondence(
         and(
           eq(certificates.organisationId, row.organisationId),
           eq(certificates.id, row.certificateId),
+          isNull(certificates.deletedAt),
         ),
       )
       .limit(1);
@@ -1147,6 +1178,7 @@ export async function getPublicCertificateDownloadUrl(
       and(
         eq(certificates.organisationId, row.organisationId),
         eq(certificates.id, row.certificateId),
+        isNull(certificates.deletedAt),
       ),
     )
     .limit(1);

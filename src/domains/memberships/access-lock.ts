@@ -71,7 +71,7 @@ export async function withdrawPendingInvitations(
   if (!person) return;
   const withdrawn = await tx
     .update(membershipInvitations)
-    .set({ status: 'revoked', revokedAt: new Date() })
+    .set({ status: 'revoked', revokedAt: new Date(), tokenSeal: null })
     .where(
       and(
         eq(membershipInvitations.organisationId, organisationId),

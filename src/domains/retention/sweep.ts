@@ -181,6 +181,11 @@ function noOpenRightsRequest(organisationId: string, caseId: SQL): SQL {
   )`;
 }
 
+/** Effective case link for a form response (direct response link or parent form link). */
+function formResponseApplicationIdSql(): SQL {
+  return sql`coalesce(${formResponses.applicationId}, (select ${forms.applicationId} from ${forms} where ${forms.id} = ${formResponses.formId}))`;
+}
+
 /** A hold on the row, or on a child the application cascade would touch. */
 function applicationNotHeld(organisationId: string): SQL {
   return sql`not exists (
@@ -199,9 +204,13 @@ function applicationNotHeld(organisationId: string): SQL {
         or (${legalHolds.resourceType} = 'form_response'
           and ${legalHolds.resourceId} in (
             select ${formResponses.id}::text from ${formResponses}
-            inner join ${forms} on ${forms.id} = ${formResponses.formId}
-            where ${forms.applicationId} = ${applications.id}
-              and ${forms.organisationId} = ${organisationId}
+            left join ${forms} on ${forms.id} = ${formResponses.formId}
+            where ${formResponses.organisationId} = ${organisationId}
+              and (
+                ${formResponses.applicationId} = ${applications.id}
+                or (${forms.applicationId} = ${applications.id}
+                  and ${forms.organisationId} = ${organisationId})
+              )
           ))
       )
   ) and ${noOpenRightsRequest(organisationId, sql`${applications.id}`)}`;
@@ -222,6 +231,7 @@ function evidenceNotHeld(organisationId: string): SQL {
 }
 
 function formResponseNotHeld(organisationId: string): SQL {
+  const parentAppId = formResponseApplicationIdSql();
   return sql`not exists (
     select 1 from ${legalHolds}
     where ${legalHolds.organisationId} = ${organisationId}
@@ -230,16 +240,9 @@ function formResponseNotHeld(organisationId: string): SQL {
         (${legalHolds.resourceType} = 'form_response'
           and ${legalHolds.resourceId} = ${formResponses.id}::text)
         or (${legalHolds.resourceType} = 'application'
-          and ${legalHolds.resourceId} in (
-            select ${forms.applicationId}::text from ${forms}
-            where ${forms.id} = ${formResponses.formId}
-              and ${forms.applicationId} is not null
-          ))
+          and ${legalHolds.resourceId} = (${parentAppId})::text)
       )
-  ) and ${noOpenRightsRequest(
-    organisationId,
-    sql`(select ${forms.applicationId} from ${forms} where ${forms.id} = ${formResponses.formId})`,
-  )}`;
+  ) and ${noOpenRightsRequest(organisationId, parentAppId)}`;
 }
 
 function issuedCertificateExists(
@@ -313,15 +316,15 @@ function parentApplicationIsOfficial(
 }
 
 function formParentIsOfficial(qx: Scope['db'], organisationId: string): SQL {
+  const parentAppId = formResponseApplicationIdSql();
   return exists(
     qx
       .select({ one: sql`1` })
-      .from(forms)
-      .innerJoin(applications, eq(applications.id, forms.applicationId))
+      .from(applications)
       .where(
         and(
-          eq(forms.organisationId, organisationId),
-          eq(forms.id, formResponses.formId),
+          eq(applications.organisationId, organisationId),
+          sql`${applications.id} = ${parentAppId}`,
           or(
             eq(applications.status, 'decided'),
             finalisedDecisionExists(qx, organisationId, applications.id),
@@ -817,29 +820,30 @@ async function anonymiseApplication(
       ),
     );
   const formIds = await idsFor(tx, organisationId, applicationId, 'forms');
-  if (formIds.length > 0) {
-    const responses = await tx
-      .select({ id: formResponses.id })
-      .from(formResponses)
-      .where(
-        and(
-          eq(formResponses.organisationId, organisationId),
-          inArray(formResponses.formId, formIds),
-        ),
-      );
-    for (const response of responses) {
-      await anonymiseFormResponseRow(tx, organisationId, response.id, now);
-    }
-    await tx
-      .update(formInvitations)
-      .set({ recipientName: null, recipientEmail: null })
-      .where(
-        and(
-          eq(formInvitations.organisationId, organisationId),
-          inArray(formInvitations.formId, formIds),
-        ),
-      );
+  const linkedResponses = await tx
+    .select({ id: formResponses.id, invitationId: formResponses.invitationId })
+    .from(formResponses)
+    .where(
+      and(
+        eq(formResponses.organisationId, organisationId),
+        formIds.length > 0
+          ? or(
+              eq(formResponses.applicationId, applicationId),
+              inArray(formResponses.formId, formIds),
+            )
+          : eq(formResponses.applicationId, applicationId),
+      ),
+    );
+  for (const response of linkedResponses) {
+    await anonymiseFormResponseRow(tx, organisationId, response.id, now);
   }
+  const linkedInvitationIds = linkedResponses
+    .map((r) => r.invitationId)
+    .filter((id): id is string => id !== null);
+  await clearFormInvitationData(tx, organisationId, {
+    formIds,
+    invitationIds: linkedInvitationIds,
+  });
 
   const [app] = await tx
     .select({ clientId: applications.clientId })
@@ -907,6 +911,48 @@ async function anonymiseApplication(
     );
 }
 
+/**
+ * Strip recipient details, saved draft answers, and sealed bearer tokens from
+ * form invitations, and revoke any still-open links so they cannot be resumed.
+ */
+async function clearFormInvitationData(
+  tx: Tx,
+  organisationId: string,
+  targets: { formIds?: readonly string[]; invitationIds?: readonly string[] },
+): Promise<void> {
+  const predicates: SQL[] = [];
+  if (targets.formIds && targets.formIds.length > 0) {
+    predicates.push(inArray(formInvitations.formId, [...targets.formIds]));
+  }
+  if (targets.invitationIds && targets.invitationIds.length > 0) {
+    predicates.push(inArray(formInvitations.id, [...targets.invitationIds]));
+  }
+  if (predicates.length === 0) return;
+  const scopeFilter =
+    predicates.length === 1 ? predicates[0]! : (or(...predicates) as SQL);
+  await tx
+    .update(formInvitations)
+    .set({
+      recipientName: null,
+      recipientEmail: null,
+      draftAnswers: null,
+      draftSavedAt: null,
+      draftExpiresAt: null,
+      tokenSeal: null,
+    })
+    .where(and(eq(formInvitations.organisationId, organisationId), scopeFilter));
+  await tx
+    .update(formInvitations)
+    .set({ status: 'revoked' })
+    .where(
+      and(
+        eq(formInvitations.organisationId, organisationId),
+        scopeFilter,
+        inArray(formInvitations.status, ['pending', 'opened']),
+      ),
+    );
+}
+
 async function anonymiseFormResponseRow(
   tx: Tx,
   organisationId: string,
@@ -917,7 +963,7 @@ async function anonymiseFormResponseRow(
     answers: {},
     respondentEmail: null,
   });
-  await tx
+  const updated = await tx
     .update(formResponses)
     .set({
       answers: sealed.answers,
@@ -931,7 +977,14 @@ async function anonymiseFormResponseRow(
         eq(formResponses.organisationId, organisationId),
         eq(formResponses.id, formResponseId),
       ),
-    );
+    )
+    .returning({ invitationId: formResponses.invitationId });
+  const invitationId = updated[0]?.invitationId;
+  if (invitationId) {
+    await clearFormInvitationData(tx, organisationId, {
+      invitationIds: [invitationId],
+    });
+  }
 }
 
 async function tombstoneApplication(
@@ -1029,26 +1082,25 @@ async function tombstoneApplication(
       ),
     );
   const formIds = await idsFor(tx, organisationId, applicationId, 'forms');
-  if (formIds.length > 0) {
-    await tx
-      .update(formResponses)
-      .set(stamp)
-      .where(
-        and(
-          eq(formResponses.organisationId, organisationId),
+  const responseFilter =
+    formIds.length > 0
+      ? or(
+          eq(formResponses.applicationId, applicationId),
           inArray(formResponses.formId, formIds),
-        ),
-      );
-    await tx
-      .update(formInvitations)
-      .set({ recipientName: null, recipientEmail: null })
-      .where(
-        and(
-          eq(formInvitations.organisationId, organisationId),
-          inArray(formInvitations.formId, formIds),
-        ),
-      );
-  }
+        )
+      : eq(formResponses.applicationId, applicationId);
+  const tombstonedResponses = await tx
+    .update(formResponses)
+    .set(stamp)
+    .where(and(eq(formResponses.organisationId, organisationId), responseFilter))
+    .returning({ invitationId: formResponses.invitationId });
+  const linkedInvitationIds = tombstonedResponses
+    .map((r) => r.invitationId)
+    .filter((id): id is string => id !== null);
+  await clearFormInvitationData(tx, organisationId, {
+    formIds,
+    invitationIds: linkedInvitationIds,
+  });
   // A purged case's letter links stop resolving now, not after the grace period.
   await tx
     .update(correspondenceItems)
@@ -1076,15 +1128,31 @@ async function hardDeleteApplication(
   applicationId: string,
 ): Promise<void> {
   const formIds = await idsFor(tx, organisationId, applicationId, 'forms');
-  if (formIds.length > 0) {
+  const responseFilter =
+    formIds.length > 0
+      ? or(
+          eq(formResponses.applicationId, applicationId),
+          inArray(formResponses.formId, formIds),
+        )
+      : eq(formResponses.applicationId, applicationId);
+  const deletedResponses = await tx
+    .delete(formResponses)
+    .where(and(eq(formResponses.organisationId, organisationId), responseFilter))
+    .returning({ invitationId: formResponses.invitationId });
+  const linkedInvitationIds = deletedResponses
+    .map((r) => r.invitationId)
+    .filter((id): id is string => id !== null);
+  if (linkedInvitationIds.length > 0) {
     await tx
-      .delete(formResponses)
+      .delete(formInvitations)
       .where(
         and(
-          eq(formResponses.organisationId, organisationId),
-          inArray(formResponses.formId, formIds),
+          eq(formInvitations.organisationId, organisationId),
+          inArray(formInvitations.id, linkedInvitationIds),
         ),
       );
+  }
+  if (formIds.length > 0) {
     await tx
       .delete(formInvitations)
       .where(
@@ -1556,36 +1624,120 @@ async function stillUnprotected(
   return rows.length > 0;
 }
 
+type DisposalMode =
+  | { readonly kind: 'anonymise' }
+  | { readonly kind: 'purge' }
+  | { readonly kind: 'hard_delete'; readonly graceCutoff: Date };
+
+function matchesMode(
+  row: { deletedAt: Date | null; anonymisedAt: Date | null } | undefined,
+  mode: DisposalMode,
+): boolean {
+  if (!row) return false;
+  if (mode.kind === 'anonymise') {
+    return row.deletedAt === null && row.anonymisedAt === null;
+  }
+  if (mode.kind === 'purge') {
+    return row.deletedAt === null;
+  }
+  return row.deletedAt !== null && asDate(row.deletedAt) < mode.graceCutoff;
+}
+
+/**
+ * Lock the target row FOR UPDATE and confirm it has not already been
+ * anonymised, tombstoned, or hard-deleted by another run since selection.
+ */
+async function recordStillEligible(
+  tx: Tx,
+  organisationId: string,
+  resourceType: SweepResourceType,
+  id: string,
+  mode: DisposalMode,
+): Promise<boolean> {
+  if (resourceType === 'application') {
+    const [row] = await tx
+      .select({
+        deletedAt: applications.deletedAt,
+        anonymisedAt: applications.anonymisedAt,
+      })
+      .from(applications)
+      .where(
+        and(eq(applications.organisationId, organisationId), eq(applications.id, id)),
+      )
+      .for('update')
+      .limit(1);
+    return matchesMode(row, mode);
+  }
+  if (resourceType === 'evidence') {
+    const [row] = await tx
+      .select({ deletedAt: evidence.deletedAt, anonymisedAt: evidence.anonymisedAt })
+      .from(evidence)
+      .where(and(eq(evidence.organisationId, organisationId), eq(evidence.id, id)))
+      .for('update')
+      .limit(1);
+    return matchesMode(row, mode);
+  }
+  const [row] = await tx
+    .select({
+      deletedAt: formResponses.deletedAt,
+      anonymisedAt: formResponses.anonymisedAt,
+    })
+    .from(formResponses)
+    .where(
+      and(eq(formResponses.organisationId, organisationId), eq(formResponses.id, id)),
+    )
+    .for('update')
+    .limit(1);
+  return matchesMode(row, mode);
+}
+
 /**
  * Dispose of one record in one transaction, under the disposal lock.
  *
  * Selection only finds candidates; a record can gain a hold, an open rights
- * request or official status before its turn. All three are checked again here,
- * and nothing can add a hold or a request until the files and rows are gone.
+ * request, official status, a parent-case link, updated storage keys, or be
+ * disposed by a concurrent run before its turn. All of those are reloaded and
+ * re-checked here under the lock before any file or row is mutated.
  * Files go first: a failed delete rolls back before any marker is written, so
  * the next sweep retries.
  */
-async function disposeUnderLock(
+async function disposeUnderLock<
+  TLoaded extends { readonly applicationId: string | null },
+>(
   scope: Scope,
   organisationId: string,
   record: {
     resourceType: SweepResourceType;
     id: string;
-    applicationId: string | null;
+    mode: DisposalMode;
   },
   authorityVerified: boolean,
-  dispose: (tx: Tx, hold: DisposalHold) => Promise<void>,
+  loadInTx: (tx: Tx) => Promise<TLoaded | null>,
+  dispose: (tx: Tx, hold: DisposalHold, loaded: TLoaded) => Promise<void>,
 ): Promise<'actioned' | 'skipped'> {
   return withDisposalLock(scope.db, organisationId, async (tx, hold) => {
     if (
-      await disposalBlocked(tx, organisationId, record.applicationId, authorityVerified)
+      !(await recordStillEligible(
+        tx,
+        organisationId,
+        record.resourceType,
+        record.id,
+        record.mode,
+      ))
+    ) {
+      return 'skipped';
+    }
+    const loaded = await loadInTx(tx);
+    if (!loaded) return 'skipped';
+    if (
+      await disposalBlocked(tx, organisationId, loaded.applicationId, authorityVerified)
     ) {
       return 'skipped';
     }
     if (!(await stillUnprotected(tx, organisationId, record.resourceType, record.id))) {
       return 'skipped';
     }
-    await dispose(tx, hold);
+    await dispose(tx, hold, loaded);
     return 'actioned';
   });
 }
@@ -1603,8 +1755,13 @@ async function disposeApplication(
   return disposeUnderLock(
     scope,
     organisationId,
-    { resourceType: 'application', id: applicationId, applicationId },
+    {
+      resourceType: 'application',
+      id: applicationId,
+      mode: { kind: policy.action === 'anonymise' ? 'anonymise' : 'purge' },
+    },
     authorityVerified,
+    async () => ({ applicationId }),
     async (tx, hold) => {
       await deleteTargets(
         hold,
@@ -1718,7 +1875,14 @@ export async function processRetentionSweep(input: SweepInput): Promise<void> {
                 row.id,
                 'hard_delete',
                 (audit) =>
-                  hardDeleteOneApplication(scope, input, row.id, authority, audit),
+                  hardDeleteOneApplication(
+                    scope,
+                    input,
+                    row.id,
+                    graceCutoff,
+                    authority,
+                    audit,
+                  ),
               ),
           )
         : NO_WORK;
@@ -1783,7 +1947,15 @@ export async function processRetentionSweep(input: SweepInput): Promise<void> {
                 'evidence',
                 row.id,
                 'hard_delete',
-                (audit) => hardDeleteOneEvidence(scope, input, row.id, authority, audit),
+                (audit) =>
+                  hardDeleteOneEvidence(
+                    scope,
+                    input,
+                    row.id,
+                    graceCutoff,
+                    authority,
+                    audit,
+                  ),
               ),
           )
         : NO_WORK;
@@ -1843,7 +2015,14 @@ export async function processRetentionSweep(input: SweepInput): Promise<void> {
                 row.id,
                 'hard_delete',
                 (audit) =>
-                  hardDeleteOneFormResponse(scope, input, row.id, authority, audit),
+                  hardDeleteOneFormResponse(
+                    scope,
+                    input,
+                    row.id,
+                    graceCutoff,
+                    authority,
+                    audit,
+                  ),
               ),
           )
         : NO_WORK;
@@ -1883,6 +2062,7 @@ async function hardDeleteOneApplication(
   scope: Scope,
   input: SweepInput,
   applicationId: string,
+  graceCutoff: Date,
   authorityVerified: boolean,
   audit: AuditInTx,
 ): Promise<'actioned' | 'skipped'> {
@@ -1890,8 +2070,13 @@ async function hardDeleteOneApplication(
   return disposeUnderLock(
     scope,
     organisationId,
-    { resourceType: 'application', id: applicationId, applicationId },
+    {
+      resourceType: 'application',
+      id: applicationId,
+      mode: { kind: 'hard_delete', graceCutoff },
+    },
     authorityVerified,
+    async () => ({ applicationId }),
     async (tx, hold) => {
       await deleteTargets(
         hold,
@@ -1904,11 +2089,11 @@ async function hardDeleteOneApplication(
 }
 
 async function evidenceObjects(
-  scope: Scope,
+  tx: Tx,
   organisationId: string,
   evidenceId: string,
 ): Promise<{ applicationId: string | null; targets: ObjectTarget[] } | null> {
-  const [row] = await scope.db
+  const [row] = await tx
     .select({
       applicationId: evidence.applicationId,
       quarantineKey: evidence.quarantineKey,
@@ -1934,14 +2119,17 @@ async function disposeEvidence(
   now: Date,
   audit: AuditInTx,
 ): Promise<'actioned' | 'skipped'> {
-  const row = await evidenceObjects(scope, input.organisationId, evidenceId);
-  if (!row) return 'skipped';
   return disposeUnderLock(
     scope,
     input.organisationId,
-    { resourceType: 'evidence', id: evidenceId, applicationId: row.applicationId },
+    {
+      resourceType: 'evidence',
+      id: evidenceId,
+      mode: { kind: policy.action === 'anonymise' ? 'anonymise' : 'purge' },
+    },
     authorityVerified,
-    async (tx, hold) => {
+    (tx) => evidenceObjects(tx, input.organisationId, evidenceId),
+    async (tx, hold, row) => {
       await deleteTargets(hold, row.targets);
       if (policy.action === 'anonymise') {
         await tx
@@ -1981,17 +2169,21 @@ async function hardDeleteOneEvidence(
   scope: Scope,
   input: SweepInput,
   evidenceId: string,
+  graceCutoff: Date,
   authorityVerified: boolean,
   audit: AuditInTx,
 ): Promise<'actioned' | 'skipped'> {
-  const row = await evidenceObjects(scope, input.organisationId, evidenceId);
-  if (!row) return 'skipped';
   return disposeUnderLock(
     scope,
     input.organisationId,
-    { resourceType: 'evidence', id: evidenceId, applicationId: row.applicationId },
+    {
+      resourceType: 'evidence',
+      id: evidenceId,
+      mode: { kind: 'hard_delete', graceCutoff },
+    },
     authorityVerified,
-    async (tx, hold) => {
+    (tx) => evidenceObjects(tx, input.organisationId, evidenceId),
+    async (tx, hold, row) => {
       await deleteTargets(hold, row.targets);
       await tx
         .delete(evidence)
@@ -2007,12 +2199,15 @@ async function hardDeleteOneEvidence(
 }
 
 async function formApplicationId(
-  scope: Scope,
+  tx: Tx,
   organisationId: string,
   formResponseId: string,
-): Promise<string | null> {
-  const [row] = await scope.db
-    .select({ applicationId: forms.applicationId })
+): Promise<{ applicationId: string | null } | null> {
+  const [row] = await tx
+    .select({
+      responseApplicationId: formResponses.applicationId,
+      formApplicationId: forms.applicationId,
+    })
     .from(formResponses)
     .innerJoin(forms, eq(forms.id, formResponses.formId))
     .where(
@@ -2022,7 +2217,8 @@ async function formApplicationId(
       ),
     )
     .limit(1);
-  return row?.applicationId ?? null;
+  if (!row) return null;
+  return { applicationId: row.responseApplicationId ?? row.formApplicationId ?? null };
 }
 
 async function disposeFormResponse(
@@ -2035,17 +2231,21 @@ async function disposeFormResponse(
   audit: AuditInTx,
 ): Promise<'actioned' | 'skipped'> {
   const organisationId = input.organisationId;
-  const applicationId = await formApplicationId(scope, organisationId, formResponseId);
   return disposeUnderLock(
     scope,
     organisationId,
-    { resourceType: 'form_response', id: formResponseId, applicationId },
+    {
+      resourceType: 'form_response',
+      id: formResponseId,
+      mode: { kind: policy.action === 'anonymise' ? 'anonymise' : 'purge' },
+    },
     authorityVerified,
+    (tx) => formApplicationId(tx, organisationId, formResponseId),
     async (tx) => {
       if (policy.action === 'anonymise') {
         await anonymiseFormResponseRow(tx, organisationId, formResponseId, now);
       } else {
-        await tx
+        const updated = await tx
           .update(formResponses)
           .set({ deletedAt: now })
           .where(
@@ -2053,7 +2253,14 @@ async function disposeFormResponse(
               eq(formResponses.organisationId, organisationId),
               eq(formResponses.id, formResponseId),
             ),
-          );
+          )
+          .returning({ invitationId: formResponses.invitationId });
+        const invitationId = updated[0]?.invitationId;
+        if (invitationId) {
+          await clearFormInvitationData(tx, organisationId, {
+            invitationIds: [invitationId],
+          });
+        }
         await registerDestruction(
           tx,
           policy,
@@ -2072,25 +2279,42 @@ async function hardDeleteOneFormResponse(
   scope: Scope,
   input: SweepInput,
   formResponseId: string,
+  graceCutoff: Date,
   authorityVerified: boolean,
   audit: AuditInTx,
 ): Promise<'actioned' | 'skipped'> {
   const organisationId = input.organisationId;
-  const applicationId = await formApplicationId(scope, organisationId, formResponseId);
   return disposeUnderLock(
     scope,
     organisationId,
-    { resourceType: 'form_response', id: formResponseId, applicationId },
+    {
+      resourceType: 'form_response',
+      id: formResponseId,
+      mode: { kind: 'hard_delete', graceCutoff },
+    },
     authorityVerified,
+    (tx) => formApplicationId(tx, organisationId, formResponseId),
     async (tx) => {
-      await tx
+      const deleted = await tx
         .delete(formResponses)
         .where(
           and(
             eq(formResponses.organisationId, organisationId),
             eq(formResponses.id, formResponseId),
           ),
-        );
+        )
+        .returning({ invitationId: formResponses.invitationId });
+      const invitationId = deleted[0]?.invitationId;
+      if (invitationId) {
+        await tx
+          .delete(formInvitations)
+          .where(
+            and(
+              eq(formInvitations.organisationId, organisationId),
+              eq(formInvitations.id, invitationId),
+            ),
+          );
+      }
       await audit(tx);
     },
   );

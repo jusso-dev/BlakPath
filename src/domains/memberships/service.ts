@@ -32,6 +32,7 @@ import { requirePermission, subjectFromContext } from '@/lib/permissions/check';
 import { isRoleAssignableToOrganisation } from '@/lib/permissions/roles';
 import { AuthorizationError, isAuthorizationError } from '@/lib/permissions/errors';
 import { requireTenantContext } from '@/lib/tenancy/context';
+import { isOrganisationOperational } from '@/lib/tenancy/organisation-status';
 import {
   isOnlyActiveAdministrator,
   lockMembershipAccess,
@@ -40,6 +41,11 @@ import {
 } from './access-lock';
 
 const INVITATION_LIFETIME_MS = 14 * 24 * 60 * 60 * 1000;
+const uuidSchema = z.uuid();
+
+function isUuid(value: string): boolean {
+  return uuidSchema.safeParse(value).success;
+}
 
 const ARGON2_OPTIONS = {
   algorithm: 2,
@@ -177,7 +183,7 @@ async function recordDenied(
   await recordAudit({
     action,
     resourceType: 'membership',
-    resourceId,
+    resourceId: resourceId && isUuid(resourceId) ? resourceId : null,
     result: 'denied',
     reason: error.code,
   });
@@ -199,6 +205,7 @@ function maskEmail(email: string): string {
 async function loadAssignableRole(
   roleId: string,
 ): Promise<AssignableRole & { slug: string }> {
+  if (!isUuid(roleId)) throw new AuthorizationError('POLICY_DENIED');
   const scope = currentScope();
   const [role] = await db
     .select({
@@ -372,6 +379,7 @@ export async function clearEmailSuppression(target: {
 }): Promise<boolean> {
   try {
     assertManage();
+    if (!isUuid(target.id)) throw new AuthorizationError('POLICY_DENIED');
     const scope = currentScope();
     const rows =
       target.kind === 'membership'
@@ -383,6 +391,7 @@ export async function clearEmailSuppression(target: {
               and(
                 eq(memberships.id, target.id),
                 eq(memberships.organisationId, scope.organisationId),
+                ne(memberships.status, 'revoked'),
               ),
             )
             .limit(1)
@@ -393,6 +402,7 @@ export async function clearEmailSuppression(target: {
               and(
                 eq(membershipInvitations.id, target.id),
                 eq(membershipInvitations.organisationId, scope.organisationId),
+                eq(membershipInvitations.status, 'pending'),
               ),
             )
             .limit(1);
@@ -530,6 +540,7 @@ export async function createMembershipInvitation(input: {
     // otherwise the invitation carries no team.
     let teamId: string | null = null;
     if (input.teamId) {
+      if (!isUuid(input.teamId)) throw new AuthorizationError('POLICY_DENIED');
       const [team] = await db
         .select({ id: teams.id })
         .from(teams)
@@ -567,7 +578,7 @@ export async function createMembershipInvitation(input: {
       const expiresAt = new Date(now.getTime() + INVITATION_LIFETIME_MS);
       await tx
         .update(membershipInvitations)
-        .set({ status: 'revoked', revokedAt: now })
+        .set({ status: 'revoked', revokedAt: now, tokenSeal: null })
         .where(
           and(
             eq(membershipInvitations.organisationId, scope.organisationId),
@@ -635,6 +646,7 @@ export async function resendMembershipInvitation(id: string): Promise<{
   const ctx = requireTenantContext();
   try {
     requirePermission(subjectFromContext(ctx), 'membership:manage');
+    if (!isUuid(id)) throw new AuthorizationError('POLICY_DENIED');
     const scope = currentScope();
     const [current] = await db
       .select({
@@ -730,11 +742,12 @@ export async function revokeMembershipInvitation(id: string): Promise<void> {
   const ctx = requireTenantContext();
   try {
     requirePermission(subjectFromContext(ctx), 'membership:manage');
+    if (!isUuid(id)) throw new AuthorizationError('POLICY_DENIED');
     const scope = currentScope();
     await db.transaction(async (tx) => {
       const updated = await tx
         .update(membershipInvitations)
-        .set({ status: 'revoked', revokedAt: new Date() })
+        .set({ status: 'revoked', revokedAt: new Date(), tokenSeal: null })
         .where(
           and(
             eq(membershipInvitations.id, id),
@@ -766,6 +779,7 @@ async function resolvePendingInvitation(token: string) {
       id: membershipInvitations.id,
       organisationId: membershipInvitations.organisationId,
       organisationName: organisations.legalName,
+      organisationStatus: organisations.status,
       email: membershipInvitations.email,
       roleId: membershipInvitations.roleId,
       roleName: roles.name,
@@ -778,13 +792,17 @@ async function resolvePendingInvitation(token: string) {
     .innerJoin(roles, eq(membershipInvitations.roleId, roles.id))
     .where(eq(membershipInvitations.tokenHash, hashToken(token)))
     .limit(1);
-  if (!invitation || invitation.status !== 'pending') {
+  if (
+    !invitation ||
+    invitation.status !== 'pending' ||
+    !isOrganisationOperational(invitation.organisationStatus)
+  ) {
     throw new AuthorizationError('POLICY_DENIED');
   }
   if (invitation.expiresAt.getTime() < Date.now()) {
     await db
       .update(membershipInvitations)
-      .set({ status: 'expired' })
+      .set({ status: 'expired', tokenSeal: null })
       .where(
         and(
           eq(membershipInvitations.id, invitation.id),
@@ -838,12 +856,21 @@ export async function acceptMembershipInvitation(input: {
   try {
     await db.transaction(async (tx) => {
       await lockMembershipAccess(tx, invitation.organisationId);
+      const [org] = await tx
+        .select({ status: organisations.status })
+        .from(organisations)
+        .where(eq(organisations.id, invitation.organisationId))
+        .limit(1);
+      if (!isOrganisationOperational(org?.status)) {
+        throw new AuthorizationError('POLICY_DENIED');
+      }
       const accepted = await tx
         .update(membershipInvitations)
         .set({
           status: 'accepted',
           acceptedByUserId: input.userId,
           acceptedAt: new Date(),
+          tokenSeal: null,
         })
         .where(
           and(
@@ -974,6 +1001,7 @@ export async function changeMemberRole(id: string, roleId: string): Promise<void
   const ctx = requireTenantContext();
   try {
     requirePermission(subjectFromContext(ctx), 'membership:manage');
+    if (!isUuid(id)) throw new AuthorizationError('POLICY_DENIED');
     const scope = currentScope();
     const role = await loadAssignableRole(roleId);
     await db.transaction(async (tx) => {
@@ -1041,6 +1069,7 @@ export async function changeMemberStatus(
         : ('membership.revoked' as const);
   try {
     requirePermission(subjectFromContext(ctx), 'membership:manage');
+    if (!isUuid(id)) throw new AuthorizationError('POLICY_DENIED');
     const scope = currentScope();
     await db.transaction(async (tx) => {
       await lockMembershipAccess(tx, scope.organisationId);
