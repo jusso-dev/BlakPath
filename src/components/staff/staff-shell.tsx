@@ -12,12 +12,14 @@ import {
   Settings,
   UserCog,
   Users,
+  type LucideIcon,
 } from 'lucide-react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { useState } from 'react';
 import { SignOutButton } from '@/components/auth/sign-out-button';
 import { NotificationBell } from '@/components/notifications/notification-bell';
+import type { MenuLink } from '@/lib/navigation/staff-tools';
 import { cn } from '@/lib/utils';
 
 export interface StaffOrganisation {
@@ -26,16 +28,16 @@ export interface StaffOrganisation {
   slug: string;
 }
 
-const navigation = [
-  { href: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
-  { href: '/applications', label: 'Applications', icon: FolderOpen },
-  { href: '/clients', label: 'Clients', icon: Users },
-  { href: '/board', label: 'Board', icon: Columns3 },
-  { href: '/meetings', label: 'Meetings', icon: CalendarDays },
-  { href: '/forms', label: 'Forms', icon: ClipboardList },
-  { href: '/settings/teams', label: 'Teams', icon: UserCog },
-  { href: '/settings/security', label: 'Settings', icon: Settings },
-] as const;
+/** Pictures for the menu. What is in it depends on the person's role. */
+const ICONS: Record<string, LucideIcon> = {
+  '/dashboard': LayoutDashboard,
+  '/applications': FolderOpen,
+  '/clients': Users,
+  '/board': Columns3,
+  '/meetings': CalendarDays,
+  '/forms': ClipboardList,
+  '/settings/teams': UserCog,
+};
 
 function isCurrentPath(pathname: string, href: string): boolean {
   return pathname === href || (href !== '/dashboard' && pathname.startsWith(`${href}/`));
@@ -45,7 +47,7 @@ function ToolLinks({
   tools,
   pathname,
 }: {
-  tools: readonly { href: string; label: string }[];
+  tools: readonly MenuLink[];
   pathname: string;
 }) {
   return tools.map((item) => {
@@ -75,11 +77,11 @@ function ToolLinks({
 export function StaffShell({
   organisations,
   activeOrganisationId,
-  tools,
+  menu: { primary, tools },
 }: {
   organisations: readonly StaffOrganisation[];
   activeOrganisationId: string;
-  tools: readonly { href: string; label: string }[];
+  menu: { primary: readonly MenuLink[]; tools: readonly MenuLink[] };
 }) {
   const pathname = usePathname();
   const [switching, setSwitching] = useState(false);
@@ -185,8 +187,8 @@ export function StaffShell({
           aria-label="Primary navigation"
           className="-mx-1 flex gap-1 overflow-x-auto pb-2 md:mx-0"
         >
-          {navigation.map((item) => {
-            const Icon = item.icon;
+          {primary.map((item) => {
+            const Icon = ICONS[item.href] ?? Settings;
             const currentPath = isCurrentPath(pathname, item.href);
             return (
               <Link

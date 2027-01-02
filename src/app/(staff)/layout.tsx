@@ -15,7 +15,7 @@ import { getOrganisationKey } from '@/domains/organisation-keys';
 import { env } from '@/lib/env';
 import { clientIp } from '@/lib/http/client-ip';
 import { withRequestTenant } from '@/lib/http/tenant-route';
-import { visibleStaffTools } from '@/lib/navigation/staff-tools';
+import { staffMenu } from '@/lib/navigation/staff-tools';
 import { loadStaffShell } from '@/lib/tenancy/staff-shell';
 
 /**
@@ -52,13 +52,11 @@ export default async function StaffLayout({ children }: { children: ReactNode })
   const key = await getOrganisationKey(activeOrganisationId);
   const locked = key && key.status !== 'active' ? key.status : null;
 
-  let tools: { href: string; label: string }[] = [];
+  let menu = staffMenu(new Set());
   try {
-    tools = await withRequestTenant((ctx) =>
-      visibleStaffTools(ctx.permissions).map(({ href, label }) => ({ href, label })),
-    );
+    menu = await withRequestTenant((ctx) => staffMenu(ctx.permissions));
   } catch {
-    tools = [];
+    // Only the link everyone has.
   }
 
   return (
@@ -66,7 +64,7 @@ export default async function StaffLayout({ children }: { children: ReactNode })
       <StaffShell
         organisations={organisations}
         activeOrganisationId={activeOrganisationId}
-        tools={tools}
+        menu={menu}
       />
       <main id="main-content" tabIndex={-1} className="flex-1">
         {locked ? <TenantKeyUnavailable status={locked} /> : children}

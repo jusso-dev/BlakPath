@@ -363,8 +363,11 @@ export function ApplicationRegister({
           <p className="text-muted-foreground text-sm font-medium">Case register</p>
           <h1 className="mt-1 text-3xl font-semibold tracking-tight">Applications</h1>
           <p className="text-muted-foreground mt-2 max-w-2xl">
-            Find an existing matter or start a new record. BlakPath records the work your
-            organisation does, it never makes a determination about a person.
+            {canCreate
+              ? 'Find an existing matter or start a new record.'
+              : 'Find an existing matter.'}{' '}
+            BlakPath records the work your organisation does, it never makes a
+            determination about a person.
           </p>
         </div>
         {canCreate ? (
@@ -679,7 +682,9 @@ export function ApplicationRegister({
             <CardContent className="text-muted-foreground py-8 text-sm">
               {hasFilters
                 ? 'No applications match this search.'
-                : 'No applications yet. Start a new application when someone has asked your organisation for support.'}
+                : canCreate
+                  ? 'No applications yet. Start a new application when someone has asked your organisation for support.'
+                  : 'There are no applications for you to see yet. They appear here when someone gives you one.'}
             </CardContent>
           </Card>
         ) : (

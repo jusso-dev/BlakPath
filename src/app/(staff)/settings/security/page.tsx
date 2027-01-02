@@ -3,6 +3,8 @@ import Link from 'next/link';
 
 import { SecuritySettings } from '@/components/auth/security-settings';
 import { Button } from '@/components/ui/button';
+import { withRequestTenant } from '@/lib/http/tenant-route';
+import { SETTINGS_LINKS, visibleLinks } from '@/lib/navigation/staff-tools';
 
 /**
  * Account security settings (RSC wrapper).
@@ -16,7 +18,12 @@ export const metadata: Metadata = {
   title: 'Account security — BlakPath',
 };
 
-export default function SecuritySettingsPage() {
+export default async function SecuritySettingsPage() {
+  // Your own security needs no permission, so the page still shows without these.
+  const links = await withRequestTenant((ctx) =>
+    visibleLinks(SETTINGS_LINKS, ctx.permissions),
+  ).catch(() => []);
+
   return (
     <section aria-labelledby="security-heading" className="mt-6 max-w-2xl">
       <h1 id="security-heading" className="text-2xl font-semibold tracking-tight">
@@ -25,23 +32,15 @@ export default function SecuritySettingsPage() {
       <p className="text-muted-foreground mt-2">
         Add extra protection to your account with two-step verification and passkeys.
       </p>
-      <div className="mt-4 flex flex-wrap gap-2">
-        <Button asChild variant="outline" size="sm">
-          <Link href="/settings/people">Manage people and access</Link>
-        </Button>
-        <Button asChild variant="outline" size="sm">
-          <Link href="/settings/organisation">Organisation settings</Link>
-        </Button>
-        <Button asChild variant="outline" size="sm">
-          <Link href="/settings/encryption-keys">Encryption keys</Link>
-        </Button>
-        <Button asChild variant="outline" size="sm">
-          <Link href="/settings/correspondence">Letter templates</Link>
-        </Button>
-        <Button asChild variant="outline" size="sm">
-          <Link href="/settings/certificate">Certificate template</Link>
-        </Button>
-      </div>
+      {links.length > 0 ? (
+        <div className="mt-4 flex flex-wrap gap-2">
+          {links.map(({ href, label }) => (
+            <Button key={href} asChild variant="outline" size="sm">
+              <Link href={href}>{label}</Link>
+            </Button>
+          ))}
+        </div>
+      ) : null}
       <div className="mt-8">
         <SecuritySettings />
       </div>

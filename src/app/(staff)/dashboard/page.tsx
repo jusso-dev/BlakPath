@@ -1,7 +1,8 @@
-import { ForbiddenNotice } from '@/components/errors/forbidden-notice';
+import { redirect } from 'next/navigation';
 import { StatDashboard } from '@/components/dashboard/stat-dashboard';
 import { handlePageError } from '@/lib/http/page-errors';
 import { withRequestTenant } from '@/lib/http/tenant-route';
+import { staffHome } from '@/lib/navigation/staff-tools';
 import { getOrganisationStats } from '@/domains/dashboard';
 import type {
   ApplicationActivityPoint,
@@ -14,8 +15,8 @@ import type {
  *
  * Loads the tenant's pipeline stats inside a DB-verified tenant context and
  * renders the reorderable widget grid. An expired session or missing
- * organisation redirects; a role without the reporting permission sees a 403
- * state; anything else surfaces as the 500 error page.
+ * organisation redirects; a role without the reporting permission goes to the
+ * first page in their menu; anything else surfaces as the 500 error page.
  */
 export default async function DashboardPage() {
   let data: {
@@ -27,13 +28,9 @@ export default async function DashboardPage() {
     data = await withRequestTenant(() => getOrganisationStats());
   } catch (error) {
     await handlePageError(error);
-    return (
-      <ForbiddenNotice
-        title="You do not have access to the organisation dashboard"
-        backHref="/applications"
-        backLabel="Go to applications"
-      />
-    );
+    // Everyone lands here after signing in, and not every role has these figures.
+    // Send them to the first page they do have, not to an error.
+    redirect(await withRequestTenant((ctx) => staffHome(ctx.permissions)));
   }
 
   return (
