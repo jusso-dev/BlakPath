@@ -78,12 +78,13 @@ describe('application workflow — transitions', () => {
     expect(isTerminal(status)).toBe(true);
   });
 
-  it('returns a case that lost its sitting, but never offers that as a choice', () => {
+  it('excludes system-driven transitions from directly selectable availableActions', () => {
     expect(nextStatus('unschedule_committee', 'in_committee')).toBe(
       'ready_for_committee',
     );
     expect(canTransition('unschedule_committee', 'decided')).toBe(false);
-    expect(availableActions('in_committee')).toEqual(['record_decision', 'withdraw']);
+    expect(nextStatus('record_decision', 'in_committee')).toBe('decided');
+    expect(availableActions('in_committee')).toEqual(['withdraw']);
   });
 
   it('supports the request/provide evidence loop', () => {

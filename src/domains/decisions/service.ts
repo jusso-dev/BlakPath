@@ -64,6 +64,9 @@ import { resolveMeetingLink } from './meeting-link';
 export type DecisionRow = typeof decisions.$inferSelect;
 export type DecisionVoteRow = typeof decisionVotes.$inferSelect;
 
+const DECISION_UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 async function loadDecision(id: string): Promise<DecisionRow | null> {
   const loaded = await loadDecisionClaim(id);
   return loaded?.row ?? null;
@@ -72,6 +75,7 @@ async function loadDecision(id: string): Promise<DecisionRow | null> {
 async function loadDecisionClaim(
   id: string,
 ): Promise<{ row: DecisionRow; versionText: string } | null> {
+  if (!DECISION_UUID_PATTERN.test(id)) return null;
   const scope = currentScope();
   const rows = await scope.db
     .select(versionedSelection(decisions))
@@ -115,6 +119,7 @@ export async function actorConflictedOnApplication(
   applicationId: string,
 ): Promise<boolean> {
   const ctx = requireTenantContext();
+  if (!DECISION_UUID_PATTERN.test(applicationId)) return false;
   const ids = await conflictedUserIds(applicationId);
   return ids.has(ctx.userId);
 }

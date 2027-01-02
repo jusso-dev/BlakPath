@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { and, desc, eq, isNull, ne } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, ne } from 'drizzle-orm';
 import {
   beforeConditionalWrite,
   nextRowVersion,
@@ -10,10 +10,11 @@ import {
 import { ConcurrencyConflictError } from '@/lib/concurrency/error';
 import { customAlphabet } from 'nanoid';
 import { uuidv7 } from 'uuidv7';
-import { db } from '@/db/client';
+import { db, type Database } from '@/db/client';
 import {
   applications,
   certificates,
+  conflictDeclarations,
   decisions,
   meetings,
   organisations,
@@ -27,6 +28,7 @@ import { getApplication } from '@/domains/applications';
 import { emitWebhookEventSafe } from '@/domains/webhooks';
 import { requireTenantContext } from '@/lib/tenancy/context';
 import {
+  assertNotConflicted,
   requireAll,
   requireAny,
   requirePermission,
@@ -42,6 +44,7 @@ import {
   presignDownload,
   putObjectBytes,
 } from '@/lib/storage/s3';
+import { certificateReferenceYear, formatCertificateIsoDate } from './dates';
 import {
   createHolderBinding,
   dateOfBirthFromIntake,
@@ -87,6 +90,11 @@ import {
  */
 
 export type CertificateRow = typeof certificates.$inferSelect;
+type DecisionRow = typeof decisions.$inferSelect;
+type CertificateTx = Parameters<Parameters<Database['transaction']>[0]>[0];
+
+const CERTIFICATE_UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** Read-capable roles for viewing/downloading certificates. */
 const CERTIFICATE_READ = [
@@ -136,6 +144,7 @@ async function loadCertificate(id: string): Promise<CertificateRow | null> {
 async function loadCertificateClaim(
   id: string,
 ): Promise<{ row: CertificateRow; versionText: string } | null> {
+  if (!CERTIFICATE_UUID_PATTERN.test(id)) return null;
   const scope = currentScope();
   const rows = await scope.db
     .select(versionedSelection(certificates))
@@ -153,6 +162,195 @@ async function loadCertificateClaim(
   const split = takeVersionText(owned);
   if (!split) return null;
   return { row: split.record as CertificateRow, versionText: split.versionText };
+}
+
+/**
+ * Enforce conflict-of-interest guard on certificate actions. An actor with an
+ * active declared or recused conflict on the application cannot generate, sign,
+ * re-issue, or revoke its certificate. Refusals are recorded in the audit log.
+ */
+async function assertActorNotConflicted(
+  applicationId: string,
+  actorUserId: string,
+  auditAction:
+    | 'certificate.generated'
+    | 'certificate.signed'
+    | 'certificate.reissued'
+    | 'certificate.revoked',
+  resourceId: string | null,
+): Promise<void> {
+  const scope = currentScope();
+  const rows = await scope.db
+    .select({ userId: conflictDeclarations.declaredByUserId })
+    .from(conflictDeclarations)
+    .where(
+      scope.where(
+        conflictDeclarations.organisationId,
+        eq(conflictDeclarations.applicationId, applicationId),
+        inArray(conflictDeclarations.status, ['declared', 'recused']),
+      ),
+    );
+  try {
+    assertNotConflicted(actorUserId, new Set(rows.map((row) => row.userId)));
+  } catch (error) {
+    if (error instanceof AuthorizationError && error.code === 'CONFLICT_OF_INTEREST') {
+      await recordAudit({
+        action: auditAction,
+        resourceType: 'certificate',
+        resourceId,
+        result: 'denied',
+        reason: 'certificate.conflict_of_interest',
+      });
+    }
+    throw error;
+  }
+}
+
+/**
+ * Verify that `decisionId` is live, finalised with outcome `confirmed`, the
+ * latest finalised decision for its case (not superseded after a reopen), and
+ * that its application is live and in `decided` status.
+ */
+async function loadVerifiedDecisionAndApplication(
+  decisionId: string,
+  expectedApplicationId?: string,
+): Promise<{
+  decision: DecisionRow;
+  application: { applicantName: string; intake: unknown; status: string };
+}> {
+  const scope = currentScope();
+  const decisionRows = await scope.db
+    .select()
+    .from(decisions)
+    .where(
+      scope.where(
+        decisions.organisationId,
+        eq(decisions.id, decisionId),
+        isNull(decisions.deletedAt),
+      ),
+    )
+    .limit(1);
+  const decision = decisionRows[0];
+  if (
+    !decision ||
+    (expectedApplicationId && decision.applicationId !== expectedApplicationId)
+  ) {
+    throw new AuthorizationError('POLICY_DENIED');
+  }
+  if (
+    !eligibleDecision({ status: decision.status, finalOutcome: decision.finalOutcome })
+  ) {
+    throw new AuthorizationError(
+      'POLICY_DENIED',
+      'A certificate can only be generated from a finalised, confirmed decision.',
+    );
+  }
+
+  const latestFinalised = await scope.db
+    .select({ id: decisions.id })
+    .from(decisions)
+    .where(
+      scope.where(
+        decisions.organisationId,
+        eq(decisions.applicationId, decision.applicationId),
+        eq(decisions.status, 'finalised'),
+        isNull(decisions.deletedAt),
+      ),
+    )
+    .orderBy(desc(decisions.finalisedAt), desc(decisions.id))
+    .limit(1);
+  if (latestFinalised[0] && latestFinalised[0].id !== decision.id) {
+    throw new AuthorizationError(
+      'POLICY_DENIED',
+      'This decision has been superseded by a newer committee decision.',
+    );
+  }
+
+  const appRows = await scope.db
+    .select({
+      applicantName: applications.applicantName,
+      intake: applications.intake,
+      status: applications.status,
+    })
+    .from(applications)
+    .where(
+      scope.where(
+        applications.organisationId,
+        eq(applications.id, decision.applicationId),
+        isNull(applications.deletedAt),
+      ),
+    )
+    .limit(1);
+  const application = appRows[0];
+  if (!application) throw new AuthorizationError('POLICY_DENIED');
+  if (!caseDecidedForCertificate(application.status)) {
+    throw new AuthorizationError(
+      'POLICY_DENIED',
+      'A certificate can only be generated after the case is decided.',
+    );
+  }
+
+  return { decision, application };
+}
+
+/**
+ * Re-check inside a write transaction (holding a shared row lock on the case)
+ * so a concurrent reopen, withdrawal, soft-delete, or superseding decision
+ * cannot slip past the pre-check while a certificate is generated, signed, or
+ * re-issued.
+ */
+async function assertApplicationStillDecidedOn(
+  tx: CertificateTx,
+  applicationId: string,
+  decisionId: string,
+): Promise<void> {
+  const scope = currentScope();
+  const rows = await tx
+    .select({ status: applications.status })
+    .from(applications)
+    .where(
+      scope.where(
+        applications.organisationId,
+        eq(applications.id, applicationId),
+        isNull(applications.deletedAt),
+      ),
+    )
+    .for('share');
+  const row = rows[0];
+  if (!row || !caseDecidedForCertificate(row.status)) {
+    throw new AuthorizationError(
+      'POLICY_DENIED',
+      'A certificate can only be generated after the case is decided.',
+    );
+  }
+  const latest = await tx
+    .select({
+      id: decisions.id,
+      status: decisions.status,
+      finalOutcome: decisions.finalOutcome,
+    })
+    .from(decisions)
+    .where(
+      scope.where(
+        decisions.organisationId,
+        eq(decisions.applicationId, applicationId),
+        eq(decisions.status, 'finalised'),
+        isNull(decisions.deletedAt),
+      ),
+    )
+    .orderBy(desc(decisions.finalisedAt), desc(decisions.id))
+    .limit(1);
+  const current = latest[0];
+  if (
+    !current ||
+    current.id !== decisionId ||
+    !eligibleDecision({ status: current.status, finalOutcome: current.finalOutcome })
+  ) {
+    throw new AuthorizationError(
+      'POLICY_DENIED',
+      'This decision has been superseded by a newer committee decision.',
+    );
+  }
 }
 
 /**
@@ -207,7 +405,7 @@ async function renderDraftPdf(input: {
       )
       .limit(1);
     const start = meetingRows[0]?.scheduledStart;
-    meetingOn = start ? start.toISOString().slice(0, 10) : null;
+    meetingOn = start ? formatCertificateIsoDate(start) : null;
   }
 
   let logoPng: Uint8Array | null = null;
@@ -235,7 +433,7 @@ async function renderDraftPdf(input: {
     signatoryName: template.signatoryName,
     signatoryRole: template.signatoryRole,
     meetingOn,
-    resolutionOn: input.finalisedAt ? input.finalisedAt.toISOString().slice(0, 10) : null,
+    resolutionOn: input.finalisedAt ? formatCertificateIsoDate(input.finalisedAt) : null,
     logoPng,
     logoJpeg,
   });
@@ -269,49 +467,15 @@ export async function generateCertificate(
   const input = generateCertificateSchema.parse(rawInput);
   const scope = currentScope();
 
-  const decisionRows = await scope.db
-    .select()
-    .from(decisions)
-    .where(
-      scope.where(
-        decisions.organisationId,
-        eq(decisions.id, input.decisionId),
-        isNull(decisions.deletedAt),
-      ),
-    )
-    .limit(1);
-  const decision = decisionRows[0];
-  if (!decision) throw new AuthorizationError('POLICY_DENIED');
-  if (
-    !eligibleDecision({ status: decision.status, finalOutcome: decision.finalOutcome })
-  ) {
-    throw new AuthorizationError(
-      'POLICY_DENIED',
-      'A certificate can only be generated from a finalised, confirmed decision.',
-    );
-  }
-
-  const appRows = await scope.db
-    .select({
-      applicantName: applications.applicantName,
-      intake: applications.intake,
-      status: applications.status,
-    })
-    .from(applications)
-    .where(
-      scope.where(
-        applications.organisationId,
-        eq(applications.id, decision.applicationId),
-      ),
-    )
-    .limit(1);
-  const application = expectRow(appRows[0], 'application');
-  if (!caseDecidedForCertificate(application.status)) {
-    throw new AuthorizationError(
-      'POLICY_DENIED',
-      'A certificate can only be generated after the case is decided.',
-    );
-  }
+  const { decision, application } = await loadVerifiedDecisionAndApplication(
+    input.decisionId,
+  );
+  await assertActorNotConflicted(
+    decision.applicationId,
+    ctx.userId,
+    'certificate.generated',
+    null,
+  );
 
   const liveRows = await scope.db
     .select({ id: certificates.id })
@@ -337,20 +501,21 @@ export async function generateCertificate(
 
   const id = uuidv7();
   const now = new Date();
-  const reference = makeCertificateReference(id, now.getUTCFullYear());
+  const reference = makeCertificateReference(id, certificateReferenceYear(now));
   const verificationCode = codeGen();
   const rendered = await renderDraftPdf({
     certificateId: id,
     applicantName,
     reference,
     verificationCode,
-    issuedOn: now.toISOString().slice(0, 10),
+    issuedOn: formatCertificateIsoDate(now),
     meetingId: decision.meetingId,
     finalisedAt: decision.finalisedAt,
   });
 
   try {
     return await scope.db.transaction(async (tx) => {
+      await assertApplicationStillDecidedOn(tx, decision.applicationId, decision.id);
       const inserted = await tx
         .insert(certificates)
         .values(
@@ -590,13 +755,19 @@ export async function signCertificate(id: string): Promise<CertificateRow> {
     throw new AuthorizationError('POLICY_DENIED', 'This certificate cannot be signed.');
   }
 
+  const { decision } = await loadVerifiedDecisionAndApplication(
+    existing.decisionId,
+    existing.applicationId,
+  );
+  await assertActorNotConflicted(
+    existing.applicationId,
+    ctx.userId,
+    'certificate.signed',
+    id,
+  );
+
   const scope = currentScope();
   const signedAt = new Date();
-  const [decision] = await scope.db
-    .select({ outcome: decisions.finalOutcome })
-    .from(decisions)
-    .where(scope.where(decisions.organisationId, eq(decisions.id, existing.decisionId)))
-    .limit(1);
   const binding = await holderBindingForSign(existing);
   const canonical = canonicalCoaPayloadV2({
     v: 2,
@@ -605,7 +776,7 @@ export async function signCertificate(id: string): Promise<CertificateRow> {
     reference: existing.reference,
     applicationId: existing.applicationId,
     decisionId: existing.decisionId,
-    outcome: decision?.outcome ?? 'unknown',
+    outcome: decision.finalOutcome ?? 'confirmed',
     verificationCode: existing.verificationCode,
     signedAt: signedAt.toISOString(),
     holderNameHash: binding.nameHash,
@@ -618,6 +789,11 @@ export async function signCertificate(id: string): Promise<CertificateRow> {
   if (seal.publicKey) await recordSigningKey(seal.publicKey);
   await beforeConditionalWrite();
   const row = await scope.db.transaction(async (tx) => {
+    await assertApplicationStillDecidedOn(
+      tx,
+      existing.applicationId,
+      existing.decisionId,
+    );
     const updated = await tx
       .update(certificates)
       .set({
@@ -708,44 +884,16 @@ export async function reissueCertificate(id: string): Promise<CertificateRow> {
   }
 
   const scope = currentScope();
-  const decisionRows = await scope.db
-    .select()
-    .from(decisions)
-    .where(
-      scope.where(
-        decisions.organisationId,
-        eq(decisions.id, existing.decisionId),
-        isNull(decisions.deletedAt),
-      ),
-    )
-    .limit(1);
-  const decision = decisionRows[0];
-  if (!decision) throw new AuthorizationError('POLICY_DENIED');
-  if (
-    !eligibleDecision({ status: decision.status, finalOutcome: decision.finalOutcome })
-  ) {
-    throw new AuthorizationError(
-      'POLICY_DENIED',
-      'A certificate can only be generated from a finalised, confirmed decision.',
-    );
-  }
-
-  const appRows = await scope.db
-    .select({
-      applicantName: applications.applicantName,
-      intake: applications.intake,
-    })
-    .from(applications)
-    .where(
-      scope.where(
-        applications.organisationId,
-        eq(applications.id, existing.applicationId),
-        isNull(applications.deletedAt),
-      ),
-    )
-    .limit(1);
-  const application = appRows[0];
-  if (!application) throw new AuthorizationError('POLICY_DENIED');
+  const { decision, application } = await loadVerifiedDecisionAndApplication(
+    existing.decisionId,
+    existing.applicationId,
+  );
+  await assertActorNotConflicted(
+    existing.applicationId,
+    ctx.userId,
+    'certificate.reissued',
+    id,
+  );
   const holderDetails = await openHolderDetails(
     scope.organisationId,
     existing.applicationId,
@@ -756,14 +904,14 @@ export async function reissueCertificate(id: string): Promise<CertificateRow> {
 
   const newId = uuidv7();
   const now = new Date();
-  const reference = makeCertificateReference(newId, now.getUTCFullYear());
+  const reference = makeCertificateReference(newId, certificateReferenceYear(now));
   const verificationCode = codeGen();
   const rendered = await renderDraftPdf({
     certificateId: newId,
     applicantName,
     reference,
     verificationCode,
-    issuedOn: now.toISOString().slice(0, 10),
+    issuedOn: formatCertificateIsoDate(now),
     meetingId: decision.meetingId,
     finalisedAt: decision.finalisedAt,
   });
@@ -772,6 +920,11 @@ export async function reissueCertificate(id: string): Promise<CertificateRow> {
   let result: { revoked: CertificateRow; replacement: CertificateRow };
   try {
     result = await scope.db.transaction(async (tx) => {
+      await assertApplicationStillDecidedOn(
+        tx,
+        existing.applicationId,
+        existing.decisionId,
+      );
       // Revoke first: the live-per-decision index is checked per statement. The
       // link to the replacement follows its insert, because that foreign key is
       // checked per statement too.
@@ -917,6 +1070,12 @@ export async function revokeCertificate(
       'Only a signed certificate can be revoked.',
     );
   }
+  await assertActorNotConflicted(
+    existing.applicationId,
+    ctx.userId,
+    'certificate.revoked',
+    id,
+  );
 
   const scope = currentScope();
   await beforeConditionalWrite();
@@ -1060,6 +1219,12 @@ export async function findDecisionOutcome(
   organisationId: string,
   decisionId: string,
 ): Promise<string | null> {
+  if (
+    !CERTIFICATE_UUID_PATTERN.test(organisationId) ||
+    !CERTIFICATE_UUID_PATTERN.test(decisionId)
+  ) {
+    return null;
+  }
   const rows = await db
     .select({ outcome: decisions.finalOutcome })
     .from(decisions)
@@ -1314,7 +1479,7 @@ export async function verifyCertificate(
       organisationName: org?.tradingName ?? org?.legalName ?? 'Unknown organisation',
       status: cert.status,
       superseded: cert.status === 'revoked' && cert.supersededByCertificateId != null,
-      signedOn: cert.signedAt ? cert.signedAt.toISOString().slice(0, 10) : null,
+      signedOn: cert.signedAt ? formatCertificateIsoDate(cert.signedAt) : null,
       signatureValid: seal.signatureValid,
       payloadIntact: seal.payloadIntact,
       holderBound: cert.payloadVersion === '2',

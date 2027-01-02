@@ -31,6 +31,7 @@ import { recordAudit } from '@/domains/audit/service';
 import { isActiveStaff } from '@/domains/memberships/staff';
 import { requireTenantContext } from '@/lib/tenancy/context';
 import {
+  assertDifferentActor,
   hasAny,
   hasPermission,
   requireAny,
@@ -1056,13 +1057,48 @@ export async function declareConflict(
   return expectRow(opened, 'conflict declaration');
 }
 
-/** Clear a previously declared conflict (agenda managers). */
+/** Clear a previously declared conflict (agenda managers, different actor). */
 export async function clearConflict(conflictId: string): Promise<ConflictRow> {
   const ctx = requireTenantContext();
   requirePermission(subjectFromContext(ctx), 'meeting:agenda-manage');
   if (!isUuid(conflictId)) throw new AuthorizationError('POLICY_DENIED');
 
   const scope = currentScope();
+  const existingRows = await scope.db
+    .select()
+    .from(conflictDeclarations)
+    .where(
+      scope.where(
+        conflictDeclarations.organisationId,
+        eq(conflictDeclarations.id, conflictId),
+      ),
+    )
+    .limit(1);
+  const existing = scope.assertOwned(existingRows[0]);
+  if (!existing) throw new AuthorizationError('POLICY_DENIED');
+
+  // Already cleared: keep who cleared it, and when, without writing again.
+  if (existing.status === 'cleared') {
+    const [opened] = await openConflictRows(scope.organisationId, [existing]);
+    return expectRow(opened, 'conflict declaration');
+  }
+
+  // Separation of duties: an actor cannot clear their own declared conflict.
+  try {
+    assertDifferentActor(ctx.userId, existing.declaredByUserId);
+  } catch (error) {
+    if (error instanceof AuthorizationError && error.code === 'SEPARATION_OF_DUTIES') {
+      await recordAudit({
+        action: 'conflict.cleared',
+        resourceType: 'conflict',
+        resourceId: conflictId,
+        result: 'denied',
+        reason: 'conflict.separation_of_duties',
+      });
+    }
+    throw error;
+  }
+
   const cleared = await scope.db.transaction(async (tx) => {
     const updated = await tx
       .update(conflictDeclarations)
@@ -1077,7 +1113,7 @@ export async function clearConflict(conflictId: string): Promise<ConflictRow> {
       .returning();
     const row = updated[0];
     if (!row) {
-      // Already cleared: keep who cleared it, and when.
+      // Concurrently cleared by another actor: keep who first cleared it.
       const [earlier] = await tx
         .select()
         .from(conflictDeclarations)

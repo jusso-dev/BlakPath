@@ -470,24 +470,30 @@ export function MeetingWorkspace({
                               {conflict.reason ? `: ${conflict.reason}` : ''}
                             </span>
                             {permissions.agenda && conflict.status === 'declared' ? (
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="outline"
-                                className="print:hidden"
-                                disabled={!hydrated || busy !== null}
-                                onClick={() =>
-                                  void send(
-                                    `clear:${conflict.id}`,
-                                    `/api/conflicts/${conflict.id}/clear`,
-                                    'POST',
-                                    {},
-                                    'Conflict cleared.',
-                                  )
-                                }
-                              >
-                                Clear conflict
-                              </Button>
+                              conflict.declaredByUserId === currentUserId ? (
+                                <span className="text-muted-foreground text-xs print:hidden">
+                                  Another committee member must clear this conflict.
+                                </span>
+                              ) : (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  className="print:hidden"
+                                  disabled={!hydrated || busy !== null}
+                                  onClick={() =>
+                                    void send(
+                                      `clear:${conflict.id}`,
+                                      `/api/conflicts/${conflict.id}/clear`,
+                                      'POST',
+                                      {},
+                                      'Conflict cleared.',
+                                    )
+                                  }
+                                >
+                                  Clear conflict
+                                </Button>
+                              )
                             ) : null}
                           </li>
                         ))}

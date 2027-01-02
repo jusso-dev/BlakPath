@@ -251,9 +251,35 @@ integration('committee record integrity', () => {
         .update(conflictDeclarations)
         .set({ createdAt: new Date(Date.now() + fromNowMs) })
         .where(eq(conflictDeclarations.id, id));
+    const otherUserId = randomUUID();
+    const otherMembershipId = randomUUID();
+    await runtime.db.insert(runtime.schema.users).values({
+      id: otherUserId,
+      name: 'Committee Record Clearer',
+      email: `committee-clearer-${otherUserId.slice(0, 8)}@example.test`,
+      emailVerified: true,
+    });
+    await runtime.db.insert(runtime.schema.memberships).values({
+      id: otherMembershipId,
+      organisationId: context.organisationId,
+      userId: otherUserId,
+      status: 'active',
+    });
+    const otherChair: TenantContext = {
+      ...context,
+      userId: otherUserId,
+      membershipId: otherMembershipId,
+      permissions: new Set(['meeting:agenda-manage']),
+      sessionId: randomUUID(),
+      correlationId: randomUUID(),
+      requestId: randomUUID(),
+    };
+    const asOtherChair = <T>(work: () => Promise<T>): Promise<T> =>
+      runtime.tenancy.runWithTenantContext(otherChair, work);
+
     const conflict = await declare();
     expect(await counted()).toEqual([0, 1]);
-    await asStaff(() => meetings.clearConflict(conflict.id));
+    await asOtherChair(() => meetings.clearConflict(conflict.id));
     expect(await counted()).toEqual([1, 0]);
 
     // Declared again, and still in force when the outcome is recorded.
@@ -261,7 +287,7 @@ integration('committee record integrity', () => {
     await declaredAt(later.id, -60_000);
     await runtime.db.transaction(finaliseDecisionRow);
     expect(await counted()).toEqual([0, 1]);
-    await asStaff(() => meetings.clearConflict(later.id));
+    await asOtherChair(() => meetings.clearConflict(later.id));
     expect(await counted()).toEqual([0, 1]);
 
     // One declared only after the outcome does not change the record.

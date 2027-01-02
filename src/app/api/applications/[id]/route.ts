@@ -42,7 +42,6 @@ const mutationSchema = z.discriminatedUnion('operation', [
       'start_review',
       'ready_for_committee',
       'schedule_committee',
-      'record_decision',
       'withdraw',
       'reopen',
       'close',
