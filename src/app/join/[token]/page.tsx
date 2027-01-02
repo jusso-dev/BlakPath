@@ -20,7 +20,11 @@ export default async function MembershipInvitationPage({
   ]);
 
   return (
-    <main className="bg-surface-muted flex min-h-dvh items-center justify-center px-4 py-12">
+    <main
+      id="main-content"
+      tabIndex={-1}
+      className="bg-surface-muted flex min-h-dvh items-center justify-center px-4 py-12"
+    >
       <div className="w-full max-w-xl">
         <p className="mb-6 text-lg font-semibold tracking-tight">
           <span className="text-primary">Blak</span>Path

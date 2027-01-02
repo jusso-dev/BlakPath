@@ -110,6 +110,7 @@ export default async function MeetingsPage() {
           canCreateEvent={canCreateEvent}
           canUpdateEvent={canUpdateEvent}
           canDeleteEvent={canDeleteEvent}
+          canImportMeetings={canCreateMeeting}
           currentUserId={currentUserId}
           staffOptions={staffOptions}
         />

@@ -1,5 +1,13 @@
 import { z } from 'zod';
 
+// Zod v4 JIT-compiles object schemas with `new Function()`, which triggers
+// strict `script-src` CSP violations when `FormFieldsArraySchema` runs in the
+// browser form builder. Disable JIT compilation in browser bundles before
+// constructing the schemas below.
+if (typeof window !== 'undefined') {
+  z.config({ jitless: true });
+}
+
 /**
  * Custom form field engine.
  *

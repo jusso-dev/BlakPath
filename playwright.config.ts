@@ -1,4 +1,5 @@
 /* eslint-disable no-restricted-properties -- Playwright config runs before app env loading. */
+import { generateKeyPairSync } from 'node:crypto';
 import { defineConfig, devices } from '@playwright/test';
 import { E2E_ORIGIN_VERIFY_SECRET } from './tests/e2e/helpers/origin-verify';
 
@@ -19,6 +20,17 @@ function webServerEnv(): Record<string, string> {
     if (value !== undefined) env[key] = value;
   }
   env.ORIGIN_VERIFY_SECRET = E2E_ORIGIN_VERIFY_SECRET;
+  if (
+    env.NODE_ENV !== 'production' &&
+    !env.COA_SIGNING_KEY_ID &&
+    !env.COA_SIGNING_LOCAL_KEY_PEM
+  ) {
+    const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    env.COA_SIGNING_LOCAL_KEY_PEM = privateKey.export({
+      type: 'pkcs8',
+      format: 'pem',
+    }) as string;
+  }
   return env;
 }
 
