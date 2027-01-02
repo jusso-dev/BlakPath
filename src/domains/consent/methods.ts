@@ -48,6 +48,18 @@ export const COMMON_CONSENT_PURPOSES = [
   'inter-organisation-sharing',
 ] as const;
 
+/** The stored codes in words. Older records may hold a purpose someone typed. */
+const CONSENT_PURPOSE_LABELS: Record<(typeof COMMON_CONSENT_PURPOSES)[number], string> = {
+  'representative-access': 'Let someone act for them',
+  'evidence-handling': 'Handling their evidence',
+  communications: 'Contacting them',
+  'inter-organisation-sharing': 'Sharing with another organisation',
+};
+
+export function consentPurposeLabel(purpose: string): string {
+  return (CONSENT_PURPOSE_LABELS as Record<string, string>)[purpose] ?? purpose;
+}
+
 export function consentMethodLabel(method: string | null | undefined): string {
   if (!method) return CONSENT_METHOD_LABELS.staff_recorded;
   return CONSENT_METHOD_LABELS[method as ConsentMethod] ?? method;

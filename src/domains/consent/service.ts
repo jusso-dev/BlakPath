@@ -1,23 +1,30 @@
 import { createHash } from 'node:crypto';
-import { and, asc, eq, gt, inArray, isNull, ne, or, sql } from 'drizzle-orm';
+import { and, asc, eq, exists, gt, inArray, isNull, ne, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { uuidv7 } from 'uuidv7';
 import {
   applications,
   clients,
   consentRecords,
+  membershipRoles,
   memberships,
   organisationSettings,
   representativeAuthorisations,
+  roles,
+  teamMemberships,
   users,
 } from '@/db/schema';
 import { currentScope } from '@/db/tenant-db';
 import { expectRow } from '@/db/expect-row';
 import { recordAudit } from '@/domains/audit/service';
+import { listClientOptions } from '@/domains/teams/service';
 import { requireTenantContext, type TenantContext } from '@/lib/tenancy/context';
-import { requireAny, subjectFromContext } from '@/lib/permissions/check';
+import { hasAny, requireAny, subjectFromContext } from '@/lib/permissions/check';
 import { AuthorizationError } from '@/lib/permissions/errors';
-import { isApplicantOnlyRoleSet } from '@/lib/permissions/roles';
+import {
+  APPLICANT_PORTAL_ROLE_SLUGS,
+  isApplicantOnlyRoleSet,
+} from '@/lib/permissions/roles';
 import {
   openConsentRows,
   sealConsentText,
@@ -171,6 +178,106 @@ export async function assertKnownAccount(userId: string): Promise<void> {
     )
     .limit(1);
   if (!known) throw new AuthorizationError('POLICY_DENIED');
+}
+
+export interface ConsentAccount {
+  id: string;
+  name: string;
+  /** Only when someone else on the list has the same name. */
+  email: string | null;
+}
+
+export interface ConsentPeople {
+  accounts: ConsentAccount[];
+  clients: Array<{ id: string; displayName: string }>;
+}
+
+/**
+ * People a member of staff can choose by name when recording a consent or a
+ * representative. Someone who reads every case, or assigns them, sees everyone
+ * with an applicant account. Anyone else sees the applicants on their own cases,
+ * and people registered as representatives if they do intake. Staff are left out
+ * unless they have a case of their own.
+ */
+export async function listConsentPeople(): Promise<ConsentPeople> {
+  const ctx = requireTenantContext();
+  const subject = subjectFromContext(ctx);
+  requireAny(subject, CONSENT_READ_PERMISSIONS);
+  if (isApplicantOnlyRoleSet(ctx.roles)) throw new AuthorizationError('POLICY_DENIED');
+
+  const scope = currentScope();
+  const withRole = (slugs: readonly string[]) =>
+    exists(
+      scope.db
+        .select({ one: memberships.id })
+        .from(memberships)
+        .innerJoin(membershipRoles, eq(membershipRoles.membershipId, memberships.id))
+        .innerJoin(roles, eq(roles.id, membershipRoles.roleId))
+        .where(
+          scope.where(
+            memberships.organisationId,
+            eq(memberships.userId, users.id),
+            inArray(roles.slug, [...slugs]),
+          ),
+        ),
+    );
+  const everyone = hasAny(subject, ['application:read-any', 'application:assign']);
+  const onCase = exists(
+    scope.db
+      .select({ one: applications.id })
+      .from(applications)
+      .leftJoin(
+        clients,
+        and(
+          eq(clients.id, applications.clientId),
+          eq(clients.organisationId, applications.organisationId),
+          isNull(clients.deletedAt),
+        ),
+      )
+      .leftJoin(
+        teamMemberships,
+        and(
+          eq(teamMemberships.teamId, clients.assignedTeamId),
+          eq(teamMemberships.organisationId, clients.organisationId),
+          eq(teamMemberships.userId, subject.userId),
+        ),
+      )
+      .where(
+        scope.where(
+          applications.organisationId,
+          eq(applications.applicantUserId, users.id),
+          isNull(applications.deletedAt),
+          everyone
+            ? undefined
+            : or(
+                eq(applications.currentAssigneeUserId, subject.userId),
+                eq(teamMemberships.userId, subject.userId),
+              ),
+        ),
+      ),
+  );
+  const listed = everyone
+    ? or(onCase, withRole(APPLICANT_PORTAL_ROLE_SLUGS))
+    : hasAny(subject, ['application:update-intake'])
+      ? or(onCase, withRole(['applicant-representative']))
+      : onCase;
+  const rows = await scope.db
+    .select({ id: users.id, name: users.name, email: users.email })
+    .from(users)
+    .where(listed)
+    .orderBy(asc(users.name), asc(users.id));
+
+  const times = new Map<string, number>();
+  for (const { name } of rows) times.set(name, (times.get(name) ?? 0) + 1);
+  return {
+    accounts: rows.map((row) => ({
+      ...row,
+      email: (times.get(row.name) ?? 0) > 1 ? row.email : null,
+    })),
+    clients: hasAny(subject, ['client:read-any', 'client:read-assigned'])
+      ? await listClientOptions()
+      : [],
+  };
 }
 
 async function assertTenantClient(clientId: string): Promise<void> {

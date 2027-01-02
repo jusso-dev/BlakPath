@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   BOARD_COLUMNS,
   BOARD_PRIORITIES,
+  dropCard,
   isDoneColumn,
   positionBetween,
 } from '@/domains/tasks/board';
@@ -32,6 +33,33 @@ describe('positionBetween', () => {
   it('returns 0 when neither neighbour is given', () => {
     expect(positionBetween()).toBe(0);
     expect(positionBetween(undefined, undefined)).toBe(0);
+  });
+});
+
+describe('dropCard', () => {
+  const card = (id: string, status: 'todo' | 'done' = 'todo') => ({ id, status });
+  const board = [card('a'), card('b'), card('c'), card('x', 'done'), card('y', 'done')];
+  const drop = (id: string, status: 'todo' | 'done', over?: string) => {
+    const result = dropCard(board, id, status, over);
+    return [
+      result?.cards.filter((entry) => entry.status === status).map(({ id }) => id),
+      result?.beforeId,
+      result?.afterId,
+    ];
+  };
+
+  it('saves the place it shows, whichever way the card moved', () => {
+    expect(drop('a', 'todo', 'b')).toEqual([['b', 'a', 'c'], 'b', 'c']);
+    expect(drop('a', 'todo', 'c')).toEqual([['b', 'c', 'a'], 'c', undefined]);
+    expect(drop('c', 'todo', 'a')).toEqual([['c', 'a', 'b'], undefined, 'a']);
+  });
+
+  it('takes the place of a card in another column, or goes to the bottom', () => {
+    expect(drop('a', 'done', 'y')).toEqual([['x', 'a', 'y'], 'x', 'y']);
+    expect(drop('a', 'done')).toEqual([['x', 'y', 'a'], 'y', undefined]);
+    expect(drop('a', 'todo')).toEqual([['b', 'c', 'a'], 'c', undefined]);
+    expect(dropCard(board, 'gone', 'done')).toBeNull();
+    expect(dropCard(board, 'a', 'done')?.cards).toHaveLength(board.length);
   });
 });
 
@@ -100,6 +128,11 @@ describe('updateTaskSchema', () => {
 
   it('rejects an empty object (at least one field required)', () => {
     expect(updateTaskSchema.safeParse({}).success).toBe(false);
+    expect(updateTaskSchema.safeParse({ expected: { title: 'x' } }).success).toBe(false);
+  });
+
+  it('takes the due date off with null, instead of reading it as 1970', () => {
+    expect(updateTaskSchema.parse({ dueAt: null })).toEqual({ dueAt: null });
   });
 });
 

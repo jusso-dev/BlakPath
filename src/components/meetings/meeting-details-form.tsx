@@ -3,6 +3,7 @@
 import { useRouter } from 'next/navigation';
 import { useState, type FormEvent } from 'react';
 import { SavedElsewhere } from '@/components/concurrency/saved-elsewhere';
+import { useFieldEdits } from '@/components/concurrency/use-field-edits';
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -51,32 +52,20 @@ export function MeetingDetailsForm({
   onDone: (message: string | null) => void;
 }) {
   const router = useRouter();
-  /** The meeting as it was when this person began. */
-  const [base, setBase] = useState(saved);
+  const { base, refused, overtaken, seen, ...edits } = useFieldEdits(saved, FIELDS);
   const [title, setTitle] = useState(saved.title);
   const [start, setStart] = useState(toLocalDateTimeInput(saved.scheduledStart));
   const [end, setEnd] = useState(toLocalDateTimeInput(saved.scheduledEnd));
   const [location, setLocation] = useState(saved.location ?? '');
-  /** Fields in saves that were refused. */
-  const [attempted, setAttempted] = useState<readonly Field[]>([]);
-  const [refused, setRefused] = useState(false);
-  /** The saved copy the last save was checked against. */
-  const [against, setAgainst] = useState(saved);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  /** The page now holds a newer copy than the one that was refused. */
-  const overtaken = refused && FIELDS.some((field) => saved[field] !== against[field]);
-
   function restart() {
-    setBase(saved);
-    setAgainst(saved);
+    edits.restart();
     setTitle(saved.title);
     setStart(toLocalDateTimeInput(saved.scheduledStart));
     setEnd(toLocalDateTimeInput(saved.scheduledEnd));
     setLocation(saved.location ?? '');
-    setAttempted([]);
-    setRefused(false);
     setError(null);
   }
 
@@ -86,17 +75,14 @@ export function MeetingDetailsForm({
     const date = new Date(typed);
     return Number.isNaN(date.getTime()) ? null : date.toISOString();
   }
-  const values: Record<Field, string | null> = {
+  const values = {
     title: title.trim(),
-    scheduledStart: time(start, base.scheduledStart),
+    // An empty start is stopped by the box itself, and refused by the server.
+    scheduledStart: time(start, base.scheduledStart) ?? '',
     scheduledEnd: time(end, base.scheduledEnd),
     location: location.trim() || null,
   };
-  const changes = FIELDS.filter(
-    (field) =>
-      (values[field] !== base[field] || attempted.includes(field)) &&
-      !(overtaken && values[field] === saved[field]),
-  );
+  const changes = edits.changesIn(values);
 
   async function onSubmit(event: FormEvent) {
     event.preventDefault();
@@ -104,7 +90,6 @@ export function MeetingDetailsForm({
       onDone(null);
       return;
     }
-    const seen = overtaken ? saved : against;
     // The start and end say together when it is, so check both.
     const checked = new Set(changes);
     if (checked.has('scheduledStart') || checked.has('scheduledEnd')) {
@@ -128,9 +113,7 @@ export function MeetingDetailsForm({
       }
       const body = (await response.json().catch(() => null)) as { code?: string } | null;
       if (body?.code === 'CONCURRENCY_CONFLICT') {
-        setAgainst(seen);
-        setAttempted((fields) => [...fields, ...changes]);
-        setRefused(true);
+        edits.refuse(changes);
         router.refresh();
         return;
       }

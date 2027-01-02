@@ -1,6 +1,7 @@
 import { and, desc, eq, gt, isNull, ne, or } from 'drizzle-orm';
+import { alias } from 'drizzle-orm/pg-core';
 import { z, ZodError } from 'zod';
-import { consentRecords, representativeAuthorisations } from '@/db/schema';
+import { consentRecords, representativeAuthorisations, users } from '@/db/schema';
 import { currentScope } from '@/db/tenant-db';
 import { expectRow } from '@/db/expect-row';
 import { recordAudit } from '@/domains/audit/service';
@@ -378,14 +379,32 @@ export async function revokeRepresentativeAccess(id: string): Promise<Representa
   });
 }
 
+/** An authorisation with the names of both people, so nobody approves an id. */
+export interface NamedRepresentative extends RepresentativeRow {
+  subjectName: string;
+  representativeName: string;
+}
+
 /** List representative authorisations in the active organisation. */
-export async function listRepresentativeAuthorisations(): Promise<RepresentativeRow[]> {
+export async function listRepresentativeAuthorisations(): Promise<NamedRepresentative[]> {
   const ctx = requireTenantContext();
   requireAny(subjectFromContext(ctx), REPRESENTATIVE_LIST_PERMISSIONS);
   const scope = currentScope();
-  return scope.db
-    .select()
+  const subjects = alias(users, 'subjects');
+  const representatives = alias(users, 'representatives');
+  const rows = await scope.db
+    .select({
+      row: representativeAuthorisations,
+      subjectName: subjects.name,
+      representativeName: representatives.name,
+    })
     .from(representativeAuthorisations)
+    .innerJoin(subjects, eq(subjects.id, representativeAuthorisations.subjectUserId))
+    .innerJoin(
+      representatives,
+      eq(representatives.id, representativeAuthorisations.representativeUserId),
+    )
     .where(scope.where(representativeAuthorisations.organisationId))
     .orderBy(desc(representativeAuthorisations.createdAt));
+  return rows.map(({ row, ...names }) => ({ ...row, ...names }));
 }

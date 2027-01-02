@@ -1,13 +1,23 @@
-import { and, asc, eq, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
-import { applications, memberships, tasks, users } from '@/db/schema';
+import {
+  applications,
+  membershipRoles,
+  memberships,
+  rolePermissions,
+  tasks,
+  users,
+} from '@/db/schema';
 import { currentScope } from '@/db/tenant-db';
 import { expectRow } from '@/db/expect-row';
 import { recordAudit } from '@/domains/audit/service';
+import { notifyTaskAssigned } from '@/domains/notifications/dispatch';
+import { ConcurrencyConflictError } from '@/lib/concurrency/error';
 import { requireTenantContext } from '@/lib/tenancy/context';
 import { requireAny, subjectFromContext } from '@/lib/permissions/check';
 import { AuthorizationError } from '@/lib/permissions/errors';
 import { positionBetween, type BoardColumn } from './board';
+import { TASK_READ, TASK_WRITE } from './permissions';
 import {
   assignTaskSchema,
   createTaskSchema,
@@ -33,29 +43,30 @@ import {
  */
 
 export type TaskRow = typeof tasks.$inferSelect;
+type Tx = Parameters<
+  Parameters<ReturnType<typeof currentScope>['db']['transaction']>[0]
+>[0];
 
-/** Capabilities that permit reading the board. */
-const TASK_READ = ['application:read-assigned', 'application:read-any'] as const;
-
-/** Capabilities that permit changing the board. */
-const TASK_WRITE = ['application:read-any', 'application:assign'] as const;
 const uuidSchema = z.uuid();
 
 function isUuid(value: string): boolean {
   return uuidSchema.safeParse(value).success;
 }
 
-/** Assignee must be an active member of the active tenant. */
-async function assertActiveMember(userId: string): Promise<void> {
+/** Assignee must be an active member of the active tenant who can open the board. */
+async function assertCanHoldTask(userId: string): Promise<void> {
   const scope = currentScope();
   const [member] = await scope.db
     .select({ id: memberships.id })
     .from(memberships)
+    .innerJoin(membershipRoles, eq(membershipRoles.membershipId, memberships.id))
+    .innerJoin(rolePermissions, eq(rolePermissions.roleId, membershipRoles.roleId))
     .where(
       scope.where(
         memberships.organisationId,
         eq(memberships.userId, userId),
         eq(memberships.status, 'active'),
+        inArray(rolePermissions.permissionKey, [...TASK_READ]),
       ),
     )
     .limit(1);
@@ -101,12 +112,14 @@ export async function listTasks(): Promise<TaskRow[]> {
     .select()
     .from(tasks)
     .where(scope.where(tasks.organisationId, isNull(tasks.deletedAt)))
-    .orderBy(asc(tasks.status), asc(tasks.position));
+    .orderBy(asc(tasks.status), asc(tasks.position), asc(tasks.id));
 }
 
 /** A board task enriched with its assignee's display name (for the UI). */
 export interface BoardTaskView extends TaskRow {
   assigneeName: string | null;
+  /** Someone holds it who is no longer an active member. */
+  assigneeLeft: boolean;
 }
 
 /**
@@ -119,7 +132,11 @@ export async function listBoardTasks(): Promise<BoardTaskView[]> {
 
   const scope = currentScope();
   const rows = await scope.db
-    .select({ task: tasks, assigneeName: users.name })
+    .select({
+      task: tasks,
+      assigneeName: users.name,
+      assigneeStatus: memberships.status,
+    })
     .from(tasks)
     .leftJoin(
       memberships,
@@ -130,9 +147,55 @@ export async function listBoardTasks(): Promise<BoardTaskView[]> {
     )
     .leftJoin(users, eq(memberships.userId, users.id))
     .where(scope.where(tasks.organisationId, isNull(tasks.deletedAt)))
-    .orderBy(asc(tasks.status), asc(tasks.position));
+    .orderBy(asc(tasks.status), asc(tasks.position), asc(tasks.id));
 
-  return rows.map((r) => ({ ...r.task, assigneeName: r.assigneeName ?? null }));
+  return rows.map((r) => ({
+    ...r.task,
+    assigneeName: r.assigneeName ?? null,
+    assigneeLeft: r.task.assigneeUserId !== null && r.assigneeStatus !== 'active',
+  }));
+}
+
+export interface TaskAssignee {
+  userId: string;
+  name: string;
+}
+
+/** People a task can be given to: active members who can open the board. */
+export async function listTaskAssignees(): Promise<TaskAssignee[]> {
+  const ctx = requireTenantContext();
+  requireAny(subjectFromContext(ctx), TASK_WRITE);
+
+  const scope = currentScope();
+  return scope.db
+    .selectDistinct({ userId: users.id, name: users.name })
+    .from(memberships)
+    .innerJoin(users, eq(users.id, memberships.userId))
+    .innerJoin(membershipRoles, eq(membershipRoles.membershipId, memberships.id))
+    .innerJoin(rolePermissions, eq(rolePermissions.roleId, membershipRoles.roleId))
+    .where(
+      scope.where(
+        memberships.organisationId,
+        eq(memberships.status, 'active'),
+        inArray(rolePermissions.permissionKey, [...TASK_READ]),
+      ),
+    )
+    .orderBy(asc(users.name), asc(users.id));
+}
+
+/** Tell someone a task is now theirs, unless they took it themselves. */
+async function tellAssignee(task: TaskRow, previous: string | null): Promise<void> {
+  const ctx = requireTenantContext();
+  const { assigneeUserId } = task;
+  if (!assigneeUserId || assigneeUserId === previous || assigneeUserId === ctx.userId) {
+    return;
+  }
+  await notifyTaskAssigned({
+    organisationId: ctx.organisationId,
+    correlationId: ctx.correlationId,
+    taskId: task.id,
+    assigneeUserId,
+  });
 }
 
 /** The next free position at the bottom of a column (max + 1, or 0 if empty). */
@@ -159,7 +222,7 @@ export async function createTask(rawInput: CreateTaskInput): Promise<TaskRow> {
 
   const input = createTaskSchema.parse(rawInput);
   if (input.assigneeUserId && input.assigneeUserId !== ctx.userId) {
-    await assertActiveMember(input.assigneeUserId);
+    await assertCanHoldTask(input.assigneeUserId);
   }
   if (input.applicationId) {
     await assertTenantApplication(input.applicationId);
@@ -168,7 +231,7 @@ export async function createTask(rawInput: CreateTaskInput): Promise<TaskRow> {
   const position = await nextPositionInColumn(status);
 
   const scope = currentScope();
-  return scope.db.transaction(async (tx) => {
+  const task = await scope.db.transaction(async (tx) => {
     const inserted = await tx
       .insert(tasks)
       .values(
@@ -204,9 +267,26 @@ export async function createTask(rawInput: CreateTaskInput): Promise<TaskRow> {
 
     return row;
   });
+  await tellAssignee(task, null);
+  return task;
 }
 
-/** Edit a task's fields. */
+/** Lock a live task until the transaction ends, so edits to it take turns. */
+async function lockTask(tx: Tx, id: string): Promise<TaskRow> {
+  const scope = currentScope();
+  const [row] = await tx
+    .select()
+    .from(tasks)
+    .where(scope.where(tasks.organisationId, eq(tasks.id, id), isNull(tasks.deletedAt)))
+    .for('update');
+  if (!row) throw new AuthorizationError('POLICY_DENIED');
+  return row;
+}
+
+/**
+ * Edit a task's fields. Refused when someone else changed the same field since the
+ * person opened it. Whoever it is given to is told.
+ */
 export async function updateTask(
   id: string,
   rawInput: UpdateTaskInput,
@@ -214,23 +294,36 @@ export async function updateTask(
   const ctx = requireTenantContext();
   requireAny(subjectFromContext(ctx), TASK_WRITE);
 
-  const input = updateTaskSchema.parse(rawInput);
+  const { expected = {}, ...input } = updateTaskSchema.parse(rawInput);
   const existing = await loadTask(id);
   if (!existing) throw new AuthorizationError('POLICY_DENIED');
   if (input.assigneeUserId && input.assigneeUserId !== ctx.userId) {
-    await assertActiveMember(input.assigneeUserId);
+    await assertCanHoldTask(input.assigneeUserId);
   }
   if (input.applicationId) {
     await assertTenantApplication(input.applicationId);
   }
 
   const scope = currentScope();
-  return scope.db.transaction(async (tx) => {
+  const { task, previous } = await scope.db.transaction(async (tx) => {
+    const current = await lockTask(tx, id);
+    const same = (a: unknown, b: unknown) =>
+      a instanceof Date && b instanceof Date ? a.getTime() === b.getTime() : a === b;
+    const seen = Object.entries(expected) as Array<[keyof typeof expected, unknown]>;
+    if (
+      seen.some(([field, value]) => value !== undefined && !same(value, current[field]))
+    ) {
+      throw new ConcurrencyConflictError(
+        'Someone else changed this task after you opened it.',
+      );
+    }
     const updated = await tx
       .update(tasks)
       .set({
         ...(input.title !== undefined ? { title: input.title } : {}),
-        ...(input.description !== undefined ? { description: input.description } : {}),
+        ...(input.description !== undefined
+          ? { description: input.description || null }
+          : {}),
         ...(input.priority !== undefined ? { priority: input.priority } : {}),
         ...(input.assigneeUserId !== undefined
           ? { assigneeUserId: input.assigneeUserId }
@@ -250,13 +343,18 @@ export async function updateTask(
         resourceType: 'task',
         resourceId: id,
         result: 'success',
-        after: { data: { title: row.title }, allow: ['title'] },
+        after: {
+          data: { title: row.title, assigneeUserId: row.assigneeUserId },
+          allow: ['title', 'assigneeUserId'],
+        },
       },
       tx,
     );
 
-    return row;
+    return { task: row, previous: current.assigneeUserId };
   });
+  await tellAssignee(task, previous);
+  return task;
 }
 
 /** Assign a task to someone, or clear the assignee with `null`. */
@@ -271,11 +369,12 @@ export async function assignTask(
   const existing = await loadTask(id);
   if (!existing) throw new AuthorizationError('POLICY_DENIED');
   if (input.assigneeUserId && input.assigneeUserId !== ctx.userId) {
-    await assertActiveMember(input.assigneeUserId);
+    await assertCanHoldTask(input.assigneeUserId);
   }
 
   const scope = currentScope();
-  return scope.db.transaction(async (tx) => {
+  const { task, previous } = await scope.db.transaction(async (tx) => {
+    const current = await lockTask(tx, id);
     const updated = await tx
       .update(tasks)
       .set({ assigneeUserId: input.assigneeUserId })
@@ -297,8 +396,10 @@ export async function assignTask(
       tx,
     );
 
-    return row;
+    return { task: row, previous: current.assigneeUserId };
   });
+  await tellAssignee(task, previous);
+  return task;
 }
 
 /** Read one live task's position within the tenant, or undefined. */
@@ -340,6 +441,7 @@ export async function moveTask(id: string, rawInput: MoveTaskInput): Promise<Tas
 
   const scope = currentScope();
   return scope.db.transaction(async (tx) => {
+    await lockTask(tx, id);
     const updated = await tx
       .update(tasks)
       .set({ status: input.status, position })
@@ -372,6 +474,7 @@ export async function completeTask(id: string): Promise<TaskRow> {
 
   const scope = currentScope();
   return scope.db.transaction(async (tx) => {
+    await lockTask(tx, id);
     const updated = await tx
       .update(tasks)
       .set({ status: 'done' })
@@ -403,6 +506,7 @@ export async function deleteTask(id: string): Promise<void> {
 
   const scope = currentScope();
   await scope.db.transaction(async (tx) => {
+    await lockTask(tx, id);
     await tx
       .update(tasks)
       .set({ deletedAt: new Date() })

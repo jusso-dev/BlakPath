@@ -48,13 +48,23 @@ describe('ConsentsPanel (Consent Ledger v2)', () => {
         ),
       );
 
-    const { container } = render(<ConsentsPanel canWrite />);
+    const { container } = render(
+      <ConsentsPanel
+        canWrite
+        people={{ accounts: [], clients: [{ id: clientId, displayName: 'Kylie' }] }}
+      />,
+    );
 
-    fireEvent.click(screen.getByLabelText(/Client record ID \(no portal account\)/i));
-    fireEvent.change(screen.getByLabelText(/Client record ID of the person/i), {
-      target: { value: clientId },
+    const save = screen.getByRole<HTMLButtonElement>('button', {
+      name: 'Record consent',
     });
-    fireEvent.change(screen.getByLabelText(/^Purpose/i), {
+    expect(save.disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText(/^Person/), {
+      target: { value: `client:${clientId}` },
+    });
+    expect(save.textContent).toBe('Record consent for Kylie');
+    expect(screen.getByText('This will not back a representative')).toBeTruthy();
+    fireEvent.change(screen.getByLabelText(/^What they agreed to/), {
       target: { value: 'evidence-handling' },
     });
     fireEvent.change(screen.getByLabelText('How consent was given'), {
@@ -67,9 +77,10 @@ describe('ConsentsPanel (Consent Ledger v2)', () => {
       target: { value: 'legal_guardian' },
     });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Record consent' }));
+    fireEvent.click(save);
 
-    expect(await screen.findByText('Consent recorded.')).toBeTruthy();
+    expect(await screen.findByText('Consent recorded for Kylie.')).toBeTruthy();
+    expect(screen.getByText(/^Handling their evidence · Granted/)).toBeTruthy();
     expect(screen.getByText(/Wording v2026-12/)).toBeTruthy();
     expect(screen.getByText(/Given by Aunty May \(Legal guardian\)/)).toBeTruthy();
     expect(fetchMock).toHaveBeenNthCalledWith(
