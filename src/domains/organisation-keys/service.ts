@@ -1,4 +1,4 @@
-import { and, eq, isNull, ne } from 'drizzle-orm';
+import { and, eq, inArray, isNull, ne } from 'drizzle-orm';
 import { db, type Database } from '@/db/client';
 import { organisationKeyRewraps, organisationKeys } from '@/db/schema';
 import { recordPlatformAudit, type AuditTransaction } from '@/domains/audit';
@@ -41,6 +41,18 @@ export class OrganisationKeyInputError extends Error {
   constructor() {
     super('Invalid request');
     this.name = 'OrganisationKeyInputError';
+  }
+}
+
+/** Refusal to overwrite an already-validated or live key via onboarding POST. */
+export class OrganisationKeyAlreadyActiveError extends Error {
+  readonly status = 409;
+
+  constructor() {
+    super(
+      'An encryption key is already registered for this organisation. Use key replacement to move to a new key.',
+    );
+    this.name = 'OrganisationKeyAlreadyActiveError';
   }
 }
 
@@ -364,27 +376,66 @@ export async function setOrganisationKeyStatus(
 }
 
 /**
+ * Atomically restore an `unavailable` key back to `active`. Returns false
+ * without modifying the row when the key is no longer `unavailable` (for
+ * example if a custodian changed it to `disabled` or `pending_deletion` while
+ * a health probe was in flight).
+ */
+export async function restoreUnavailableOrganisationKey(
+  organisationId: string,
+  database: Database = db,
+): Promise<boolean> {
+  return database.transaction(async (tx) => {
+    const updated = await tx
+      .update(organisationKeys)
+      .set({ status: 'active' })
+      .where(
+        and(
+          eq(organisationKeys.organisationId, organisationId),
+          eq(organisationKeys.status, 'unavailable'),
+        ),
+      )
+      .returning();
+    const row = updated[0];
+    if (!row) return false;
+    await recordPlatformAudit(
+      {
+        action: 'key.status_changed',
+        resourceType: 'organisation_key',
+        resourceId: row.id,
+        result: 'success',
+        after: { data: auditSnapshot(row), allow: AUDIT_ALLOW },
+      },
+      tx,
+    );
+    return true;
+  });
+}
+
+/**
  * KMS AccessDenied / DisabledException / KMSInvalidStateException path.
- * Idempotent: a second failure does not append another platform event.
+ * Only transitions `active` -> `unavailable` so deliberate human custody
+ * states (`disabled`, `pending_deletion`) and `pending_validation` are never
+ * overwritten. Idempotent: a second failure does not append another event.
  */
 export async function markOrganisationKeyUnavailable(
   organisationId: string,
   kmsError: string,
   database: Database = db,
 ): Promise<void> {
-  await database.transaction(async (tx) => {
+  const transitioned = await database.transaction(async (tx) => {
     const updated = await tx
       .update(organisationKeys)
       .set({ status: 'unavailable' })
       .where(
         and(
           eq(organisationKeys.organisationId, organisationId),
-          ne(organisationKeys.status, 'unavailable'),
+          eq(organisationKeys.status, 'active'),
         ),
       )
       .returning();
     const row = updated[0];
-    if (!row) return;
+    if (!row) return false;
     await recordPlatformAudit(
       {
         action: 'key.unavailable',
@@ -399,14 +450,38 @@ export async function markOrganisationKeyUnavailable(
       },
       tx,
     );
+    return true;
   });
+  if (transitioned) sharedDekCache().evictOrganisation(organisationId);
 }
 
 export type { KeyValidationFailureCode } from '@/lib/encryption/key-handshake';
 
 /**
- * Point an existing row at a new ARN and clear the previous handshake.
- * First registration goes through `registerOrganisationKey`.
+ * True when an existing row belongs to an incomplete initial onboarding (never
+ * validated, not undergoing replacement, and not in a human custody state).
+ * Includes legacy never-validated `unavailable` rows so they can self-repair
+ * via a corrected-ARN submission without exposing any live or custody-locked key.
+ */
+export function isUnvalidatedOnboardingKey(
+  row: Pick<
+    OrganisationKeyRow,
+    'status' | 'validationStatus' | 'validatedAt' | 'previousKmsKeyArn'
+  >,
+): boolean {
+  return (
+    (row.status === 'pending_validation' || row.status === 'unavailable') &&
+    row.validationStatus !== 'passed' &&
+    row.validatedAt === null &&
+    row.previousKmsKeyArn === null
+  );
+}
+
+/**
+ * Point an existing unvalidated onboarding row at a new ARN and clear the
+ * previous failed handshake. Refuses to overwrite a key that has already
+ * passed validation, become live, entered a human custody state, or has a
+ * replacement in progress — those must go through `rotateOrganisationKey`.
  */
 export async function resetOrganisationKeyForValidation(
   input: RegisterOrganisationKeyInput,
@@ -415,6 +490,9 @@ export async function resetOrganisationKeyForValidation(
   assertTenantKeyArn(input.kmsKeyArn);
   const current = await getOrganisationKey(input.organisationId, database);
   if (!current) return registerOrganisationKey(input, database);
+  if (!isUnvalidatedOnboardingKey(current)) {
+    throw new OrganisationKeyAlreadyActiveError();
+  }
   return database.transaction(async (tx) => {
     const updated = await tx
       .update(organisationKeys)
@@ -430,10 +508,18 @@ export async function resetOrganisationKeyForValidation(
         canaryCiphertext: null,
         rotatedAt: new Date(),
       })
-      .where(eq(organisationKeys.organisationId, input.organisationId))
+      .where(
+        and(
+          eq(organisationKeys.organisationId, input.organisationId),
+          inArray(organisationKeys.status, ['pending_validation', 'unavailable']),
+          ne(organisationKeys.validationStatus, 'passed'),
+          isNull(organisationKeys.validatedAt),
+          isNull(organisationKeys.previousKmsKeyArn),
+        ),
+      )
       .returning();
     const row = updated[0];
-    if (!row) throw new Error('Failed to reset organisation key');
+    if (!row) throw new OrganisationKeyAlreadyActiveError();
     await recordPlatformAudit(
       {
         action: 'key.rotated',
@@ -516,7 +602,35 @@ export function toPublicOrganisationKey(row: OrganisationKeyRow): PublicOrganisa
   };
 }
 
-/** Health observation. Audits only when the usable status actually changes. */
+/**
+ * Reconcile an observed KMS state with deliberate human custody states.
+ *
+ * `pending_validation` stays pending until the handshake completes.
+ * `pending_deletion` is sticky until a custodian cancels deletion explicitly.
+ * `disabled` may escalate to `pending_deletion` when KMS reports deletion was
+ * scheduled, but a healthy probe or transient refusal never silently turns a
+ * human-disabled key back to `active` or downgrades it to auto-recoverable
+ * `unavailable`.
+ */
+export function preserveCustodyStatus(
+  current: OrganisationKeyStatus,
+  observed: OrganisationKeyStatus,
+): OrganisationKeyStatus {
+  if (current === 'pending_validation') return 'pending_validation';
+  if (current === 'pending_deletion') return 'pending_deletion';
+  if (current === 'disabled') {
+    return observed === 'pending_deletion' ? 'pending_deletion' : 'disabled';
+  }
+  return observed;
+}
+
+/**
+ * Persist a health observation. Locks the key row and reconciles against the
+ * live status so concurrent human custody states (`disabled`, `pending_deletion`)
+ * or `pending_validation` are never overwritten, and only real status
+ * transitions emit an audit event. Evicts cached DEKs whenever the persisted
+ * status is non-active.
+ */
 export async function saveKeyHealthObservation(
   input: {
     readonly organisationId: string;
@@ -526,25 +640,35 @@ export async function saveKeyHealthObservation(
   },
   database: Database = db,
 ): Promise<void> {
-  await database.transaction(async (tx) => {
+  const finalStatus = await database.transaction(async (tx) => {
+    const locked = await tx
+      .select({ status: organisationKeys.status })
+      .from(organisationKeys)
+      .where(eq(organisationKeys.organisationId, input.organisationId))
+      .for('update')
+      .limit(1);
+    const currentStatus = locked[0]?.status;
+    if (!currentStatus) return null;
+    const nextStatus = preserveCustodyStatus(currentStatus, input.status);
     const updated = await tx
       .update(organisationKeys)
       .set({
-        status: input.status,
+        status: nextStatus,
         lastHealthAt: new Date(),
         lastHealthState: input.healthState,
       })
       .where(eq(organisationKeys.organisationId, input.organisationId))
       .returning();
     const row = updated[0];
-    if (!row || input.previousStatus === input.status) return;
+    if (!row) return null;
+    if (currentStatus === row.status) return row.status;
     await recordPlatformAudit(
       {
-        action: input.status === 'unavailable' ? 'key.unavailable' : 'key.status_changed',
+        action: row.status === 'unavailable' ? 'key.unavailable' : 'key.status_changed',
         resourceType: 'organisation_key',
         resourceId: row.id,
-        result: input.status === 'active' ? 'success' : 'failure',
-        reason: input.status === 'active' ? 'key.health_ok' : 'key.health_degraded',
+        result: row.status === 'active' ? 'success' : 'failure',
+        reason: row.status === 'active' ? 'key.health_ok' : 'key.health_degraded',
         after: {
           data: {
             ...auditSnapshot(row),
@@ -555,7 +679,11 @@ export async function saveKeyHealthObservation(
       },
       tx,
     );
+    return row.status;
   });
+  if (finalStatus && finalStatus !== 'active') {
+    sharedDekCache().evictOrganisation(input.organisationId);
+  }
 }
 
 /**

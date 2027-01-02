@@ -11,7 +11,7 @@ const ACCOUNT = '111122223333';
 const ROLE = 'arn:aws:iam::111122223333:role/blakpath-worker';
 
 describe('client key policy', () => {
-  it('limits the workload role and keeps DescribeKey off the encryption context', () => {
+  it('limits direct calls via aws:PrincipalAccount and scopes S3 SSE-KMS to the tenant prefix', () => {
     const policy = buildClientKeyPolicy({
       organisationId: ORG,
       workloadRoleArns: [ROLE],
@@ -24,14 +24,34 @@ describe('client key policy', () => {
     const describe = policy.Statement.find(
       (statement) => statement.Sid === 'BlakPathDescribe',
     );
+    const objectSse = policy.Statement.find(
+      (statement) => statement.Sid === 'BlakPathObjectSse',
+    );
     expect(crypto?.Action).toEqual([...CLIENT_KEY_CRYPTO_ACTIONS]);
-    expect(crypto?.Condition?.StringEquals['kms:EncryptionContext:org_id']).toBe(ORG);
-    expect(crypto?.Condition?.StringEquals['aws:SourceAccount']).toBe(ACCOUNT);
+    expect(crypto?.Condition?.StringEquals?.['kms:EncryptionContext:org_id']).toBe(ORG);
+    expect(crypto?.Condition?.StringEquals?.['aws:PrincipalAccount']).toBe(ACCOUNT);
+    expect(crypto?.Condition?.StringEquals).not.toHaveProperty('aws:SourceAccount');
     expect(crypto?.Condition?.StringEquals).not.toHaveProperty('kms:ViaService');
+
     expect(describe?.Action).toBe(CLIENT_KEY_DESCRIBE_ACTION);
+    expect(describe?.Condition?.StringEquals?.['aws:PrincipalAccount']).toBe(ACCOUNT);
+    expect(describe?.Condition?.StringEquals).not.toHaveProperty('aws:SourceAccount');
     expect(describe?.Condition?.StringEquals).not.toHaveProperty(
       'kms:EncryptionContext:org_id',
     );
+
+    expect(objectSse?.Action).toEqual([...CLIENT_KEY_CRYPTO_ACTIONS]);
+    expect(objectSse?.Condition?.StringEquals).toEqual({
+      'aws:PrincipalAccount': ACCOUNT,
+      'kms:ViaService': 's3.ap-southeast-2.amazonaws.com',
+    });
+    expect(objectSse?.Condition?.StringLike).toEqual({
+      'kms:EncryptionContext:aws:s3:arn': [
+        `arn:aws:s3:::blakpath-evidence/${ORG}/*`,
+        `arn:aws:s3:::blakpath-quarantine/${ORG}/*`,
+      ],
+    });
+
     const granted = policy.Statement.filter((statement) =>
       statement.Sid.startsWith('BlakPath'),
     ).flatMap((statement) =>
@@ -40,6 +60,44 @@ describe('client key policy', () => {
     expect(granted).not.toContain('kms:*');
     expect(granted).not.toContain('kms:PutKeyPolicy');
     expect(granted).not.toContain('kms:ScheduleKeyDeletion');
+  });
+
+  it('pins BlakPathObjectSse to custom bucket ARNs and rejects wildcards or paths', () => {
+    const policy = buildClientKeyPolicy({
+      organisationId: ORG,
+      workloadRoleArns: [ROLE],
+      blakPathAccountId: ACCOUNT,
+      adminRootArn: `arn:aws:iam::${ACCOUNT}:root`,
+      s3BucketArns: [
+        'arn:aws:s3:::prod-blakpath-evidence',
+        'arn:aws:s3:::prod-blakpath-quarantine',
+      ],
+    });
+    const objectSse = policy.Statement.find(
+      (statement) => statement.Sid === 'BlakPathObjectSse',
+    );
+    expect(objectSse?.Condition?.StringLike).toEqual({
+      'kms:EncryptionContext:aws:s3:arn': [
+        `arn:aws:s3:::prod-blakpath-evidence/${ORG}/*`,
+        `arn:aws:s3:::prod-blakpath-quarantine/${ORG}/*`,
+      ],
+    });
+
+    for (const badArn of [
+      'arn:aws:s3:::*',
+      'arn:aws:s3:::blakpath-*',
+      'arn:aws:s3:::blakpath-evidence/extra',
+    ]) {
+      expect(() =>
+        buildClientKeyPolicy({
+          organisationId: ORG,
+          workloadRoleArns: [ROLE],
+          blakPathAccountId: ACCOUNT,
+          adminRootArn: `arn:aws:iam::${ACCOUNT}:root`,
+          s3BucketArns: [badArn],
+        }),
+      ).toThrow(/Invalid S3 bucket ARN/);
+    }
   });
 });
 
@@ -50,10 +108,13 @@ describe('key templates', () => {
     'kms:Encrypt',
     'kms:DescribeKey',
     'kms:EncryptionContext:org_id',
-    'aws:SourceAccount',
+    'aws:PrincipalAccount',
+    'BlakPathObjectSse',
+    'kms:ViaService',
+    'kms:EncryptionContext:aws:s3:arn',
   ];
 
-  it('ships the same conditions in CloudFormation and Terraform', () => {
+  it('ships the same anchored conditions in CloudFormation and Terraform without aws:SourceAccount', () => {
     const files = [
       'infra/client-kms/cloudformation.yaml',
       'infra/client-kms/main.tf',
@@ -63,6 +124,8 @@ describe('key templates', () => {
     for (const file of files) {
       const text = readFileSync(file, 'utf8');
       for (const token of required) expect(text, file).toContain(token);
+      expect(text, file).not.toContain('aws:SourceAccount');
+      expect(text, file).not.toContain('arn:aws:s3:::*/');
     }
     expect(readFileSync('infra/client-kms/cloudformation.yaml', 'utf8')).toContain(
       'EnableKeyRotation: true',

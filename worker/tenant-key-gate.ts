@@ -1,13 +1,22 @@
 import { DelayedError } from 'bullmq';
 import { TenantKeyUnavailableError } from '@/lib/encryption/errors';
+import { QueueName } from '@/lib/queues';
 
 /**
  * A tenant key that is not active must not burn BullMQ attempts. The worker
  * moves the job to delayed and throws {@link DelayedError}, which BullMQ does
  * not count as a failure. An organisation with no key row is not paused: that
  * is the pre-enrolment state, not a revocation.
+ *
+ * `QueueName.KeyHealth` is exempt because its purpose is to observe and alert
+ * on non-active or recovering tenant keys; gating it would deadlock health
+ * observation whenever a key leaves `active`.
  */
 export const TENANT_KEY_PAUSE_MS = 30_000;
+
+export function shouldApplyTenantKeyGate(queueName: QueueName): boolean {
+  return queueName !== QueueName.KeyHealth;
+}
 
 export type TenantJobKeyStatus =
   | 'active'

@@ -74,6 +74,12 @@ const BY_NAME: Record<string, { status: number; code: string; error: string }> =
     code: 'VALIDATION_ERROR',
     error: 'Invalid request',
   },
+  OrganisationKeyAlreadyActiveError: {
+    status: 409,
+    code: 'KEY_ALREADY_REGISTERED',
+    error:
+      'An encryption key is already registered for this organisation. Use key replacement to move to a new key.',
+  },
   OrganisationActivationError: {
     status: 409,
     code: 'KEY_NOT_VALIDATED',

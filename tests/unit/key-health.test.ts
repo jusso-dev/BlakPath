@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   decideKeyHealth,
+  preserveCustodyStatus,
   runKeyHealthCheck,
   shouldAlertKeyHealth,
   type KeyHealthAlert,
@@ -50,19 +51,31 @@ function deps(
 }
 
 describe('key health', () => {
-  it('maps a disabled key and a decrypt refusal', () => {
+  it('maps a disabled key as recoverable unavailable, pending deletion as sticky, and a decrypt refusal', () => {
     expect(
       decideKeyHealth({
         described: { keyState: 'Disabled', enabled: false },
         decryptFailure: null,
       }),
-    ).toEqual({ status: 'disabled', healthState: 'Disabled' });
+    ).toEqual({ status: 'unavailable', healthState: 'Disabled' });
+    expect(
+      decideKeyHealth({
+        described: { keyState: 'PendingDeletion', enabled: false },
+        decryptFailure: null,
+      }),
+    ).toEqual({ status: 'pending_deletion', healthState: 'PendingDeletion' });
     expect(
       decideKeyHealth({
         described: { keyState: 'Enabled', enabled: true },
         decryptFailure: 'AccessDeniedException',
       }),
     ).toEqual({ status: 'unavailable', healthState: 'AccessDeniedException' });
+    expect(
+      decideKeyHealth({
+        described: { keyState: 'Enabled', enabled: true },
+        decryptFailure: 'DisabledException',
+      }),
+    ).toEqual({ status: 'unavailable', healthState: 'DisabledException' });
   });
 
   it('alerts on a change and stays quiet for the first healthy reading', () => {
@@ -70,6 +83,23 @@ describe('key health', () => {
     expect(shouldAlertKeyHealth('Enabled', 'Enabled')).toBe(false);
     expect(shouldAlertKeyHealth(null, 'Enabled')).toBe(false);
     expect(shouldAlertKeyHealth(null, 'Disabled')).toBe(true);
+  });
+
+  it('preserves human custody states against healthy probes and transient refusals', () => {
+    expect(preserveCustodyStatus('disabled', 'active')).toBe('disabled');
+    expect(preserveCustodyStatus('disabled', 'unavailable')).toBe('disabled');
+    expect(preserveCustodyStatus('disabled', 'pending_deletion')).toBe(
+      'pending_deletion',
+    );
+    expect(preserveCustodyStatus('pending_deletion', 'active')).toBe('pending_deletion');
+    expect(preserveCustodyStatus('pending_deletion', 'disabled')).toBe(
+      'pending_deletion',
+    );
+    expect(preserveCustodyStatus('pending_deletion', 'unavailable')).toBe(
+      'pending_deletion',
+    );
+    expect(preserveCustodyStatus('unavailable', 'active')).toBe('active');
+    expect(preserveCustodyStatus('active', 'disabled')).toBe('disabled');
   });
 
   it('notifies tenant admins and on-call when DescribeKey reports Disabled', async () => {
@@ -92,15 +122,43 @@ describe('key health', () => {
       organisationId: ORG,
       previousState: 'Enabled',
       healthState: 'Disabled',
-      status: 'disabled',
+      status: 'unavailable',
     });
     expect(harness.saves).toEqual([
       expect.objectContaining({
-        status: 'disabled',
+        status: 'unavailable',
         healthState: 'Disabled',
         previousStatus: 'active',
       }),
     ]);
+  });
+
+  it('passes raw decision.status to save so custody preservation runs against the locked row', async () => {
+    for (const custodyStatus of ['disabled', 'pending_deletion'] as const) {
+      const harness = deps(
+        {
+          describeKey: async () => ({ keyState: 'Enabled', enabled: true }),
+          decrypt: vi.fn(async () => Buffer.alloc(32)),
+        },
+        subject({ status: custodyStatus, lastHealthState: 'Disabled' }),
+      );
+      const outcome = await runKeyHealthCheck(harness.deps, {
+        organisationId: ORG,
+        correlationId: `corr-${custodyStatus}`,
+      });
+      expect(outcome).toEqual({ checked: true, alerted: true, healthState: 'Enabled' });
+      // Alert uses preserved status from snapshot while save passes raw observed decision.status
+      // so saveKeyHealthObservation reconciles against the live FOR UPDATE row (avoiding
+      // silently undoing a concurrent operator re-enable during the KMS probe).
+      expect(harness.alerts[0]).toMatchObject({ status: custodyStatus });
+      expect(harness.saves).toEqual([
+        expect.objectContaining({
+          status: 'active',
+          healthState: 'Enabled',
+          previousStatus: custodyStatus,
+        }),
+      ]);
+    }
   });
 
   it('does not notify when the key stays enabled', async () => {

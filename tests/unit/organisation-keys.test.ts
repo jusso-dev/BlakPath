@@ -142,10 +142,39 @@ describe('organisation key changes', () => {
   });
 
   it('audits a health change with a coded reason and a closed key state', async () => {
-    const returning = vi.fn().mockResolvedValue([{ ...row, status: 'disabled' }]);
-    update.mockReturnValue({
-      set: vi.fn().mockReturnValue({ where: vi.fn().mockReturnValue({ returning }) }),
+    const lockRow = (status: 'active' | 'disabled' | 'unavailable') => {
+      select.mockReturnValueOnce({
+        from: () => ({
+          where: () => ({
+            for: () => ({ limit: async () => [{ status }] }),
+          }),
+        }),
+      });
+    };
+    lockRow('active');
+    update.mockReturnValueOnce({
+      set: vi.fn().mockReturnValue({
+        where: vi.fn().mockReturnValue({
+          returning: vi.fn().mockResolvedValue([{ ...row, status: 'disabled' }]),
+        }),
+      }),
     });
+    lockRow('active');
+    update.mockReturnValueOnce({
+      set: vi.fn().mockReturnValue({
+        where: vi.fn().mockReturnValue({
+          returning: vi.fn().mockResolvedValue([{ ...row, status: 'unavailable' }]),
+        }),
+      }),
+    });
+    // A concurrently human-disabled key stays disabled even if a healthy probe saves.
+    lockRow('disabled');
+    const setPreserved = vi.fn().mockReturnValue({
+      where: vi.fn().mockReturnValue({
+        returning: vi.fn().mockResolvedValue([{ ...row, status: 'disabled' }]),
+      }),
+    });
+    update.mockReturnValueOnce({ set: setPreserved });
 
     const { saveKeyHealthObservation } =
       await import('@/domains/organisation-keys/service');
@@ -159,9 +188,18 @@ describe('organisation key changes', () => {
       organisationId: row.organisationId,
       status: 'unavailable',
       healthState: 'socket hang up, retry later',
-      previousStatus: 'disabled',
+      previousStatus: 'active',
+    });
+    await saveKeyHealthObservation({
+      organisationId: row.organisationId,
+      status: 'active',
+      healthState: 'Enabled',
+      previousStatus: 'active',
     });
 
+    expect(setPreserved).toHaveBeenCalledWith(
+      expect.objectContaining({ status: 'disabled', lastHealthState: 'Enabled' }),
+    );
     const events = recordPlatformAudit.mock.calls.map(
       ([event]) => event as { reason: string; after: { data: Record<string, unknown> } },
     );
@@ -254,6 +292,132 @@ describe('organisation key changes', () => {
         resourceType: 'organisation_key_rewrap',
         resourceId: replaced.rewrapId,
       }),
+      expect.anything(),
+    );
+  });
+
+  it('refuses to overwrite a validated or live key via resetOrganisationKeyForValidation', async () => {
+    const { OrganisationKeyAlreadyActiveError, resetOrganisationKeyForValidation } =
+      await import('@/domains/organisation-keys/service');
+    const nextArn =
+      'arn:aws:kms:ap-southeast-2:222222222222:key/cccccccc-1234-4678-9abc-def012345678';
+
+    for (const existing of [
+      {
+        ...row,
+        status: 'active' as const,
+        validationStatus: 'passed' as const,
+        validatedAt: new Date('2026-10-13T00:00:00Z'),
+        previousKmsKeyArn: null,
+      },
+      {
+        ...row,
+        status: 'unavailable' as const,
+        validationStatus: 'passed' as const,
+        validatedAt: new Date('2026-10-13T00:00:00Z'),
+        previousKmsKeyArn: null,
+      },
+      {
+        ...row,
+        status: 'disabled' as const,
+        validationStatus: 'failed' as const,
+        validatedAt: null,
+        previousKmsKeyArn: null,
+      },
+      {
+        ...row,
+        status: 'pending_deletion' as const,
+        validationStatus: 'passed' as const,
+        validatedAt: new Date('2026-10-13T00:00:00Z'),
+        previousKmsKeyArn: null,
+      },
+      {
+        ...row,
+        status: 'pending_validation' as const,
+        validationStatus: 'passed' as const,
+        validatedAt: new Date('2026-10-13T00:00:00Z'),
+        previousKmsKeyArn: null,
+      },
+    ]) {
+      select.mockReturnValueOnce({
+        from: () => ({
+          where: () => ({ limit: async () => [existing] }),
+        }),
+      });
+      await expect(
+        resetOrganisationKeyForValidation({
+          organisationId: row.organisationId,
+          custodyMode: 'client_owned',
+          kmsKeyArn: nextArn,
+        }),
+      ).rejects.toBeInstanceOf(OrganisationKeyAlreadyActiveError);
+    }
+    expect(update).not.toHaveBeenCalled();
+
+    // Retrying an unvalidated onboarding key (pending_validation or legacy unavailable) is allowed.
+    for (const status of ['pending_validation', 'unavailable'] as const) {
+      select.mockReturnValueOnce({
+        from: () => ({
+          where: () => ({
+            limit: async () => [
+              {
+                ...row,
+                status,
+                validationStatus: 'failed',
+                validatedAt: null,
+                previousKmsKeyArn: null,
+              },
+            ],
+          }),
+        }),
+      });
+      update.mockReturnValueOnce({
+        set: () => ({
+          where: () => ({
+            returning: async () => [
+              {
+                ...row,
+                kmsKeyArn: nextArn,
+                keyVersion: 2,
+                status: 'pending_validation',
+                validationStatus: 'pending',
+              },
+            ],
+          }),
+        }),
+      });
+      const reset = await resetOrganisationKeyForValidation({
+        organisationId: row.organisationId,
+        custodyMode: 'client_owned',
+        kmsKeyArn: nextArn,
+      });
+      expect(reset.kmsKeyArn).toBe(nextArn);
+    }
+    expect(update).toHaveBeenCalledTimes(2);
+  });
+
+  it('restores only an unavailable key atomically via restoreUnavailableOrganisationKey', async () => {
+    const { restoreUnavailableOrganisationKey } =
+      await import('@/domains/organisation-keys');
+
+    update.mockReturnValueOnce({
+      set: () => ({ where: () => ({ returning: async () => [] }) }),
+    });
+    await expect(restoreUnavailableOrganisationKey(row.organisationId)).resolves.toBe(
+      false,
+    );
+    expect(recordPlatformAudit).not.toHaveBeenCalled();
+
+    update.mockReturnValueOnce({
+      set: () => ({
+        where: () => ({ returning: async () => [{ ...row, status: 'active' }] }),
+      }),
+    });
+    await expect(restoreUnavailableOrganisationKey(row.organisationId)).resolves.toBe(
+      true,
+    );
+    expect(recordPlatformAudit).toHaveBeenCalledWith(
+      expect.objectContaining({ action: 'key.status_changed', result: 'success' }),
       expect.anything(),
     );
   });

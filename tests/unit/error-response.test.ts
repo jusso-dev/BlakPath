@@ -34,6 +34,7 @@ import {
 import { DecisionWorkflowError } from '@/domains/decisions/errors';
 import {
   OrganisationActivationError,
+  OrganisationKeyAlreadyActiveError,
   OrganisationKeyInputError,
 } from '@/domains/organisation-keys';
 import { WebhookDestinationError } from '@/domains/webhooks/destination';
@@ -162,6 +163,11 @@ describe('errorResponse', () => {
       [new NoActiveOrganisationError(), 409, 'No active organisation'],
       [new WebhookDestinationError(), 400, 'Invalid request'],
       [new OrganisationKeyInputError(), 400, 'Invalid request'],
+      [
+        new OrganisationKeyAlreadyActiveError(),
+        409,
+        'An encryption key is already registered for this organisation. Use key replacement to move to a new key.',
+      ],
       [new OrganisationActivationError(), 409, 'Organisation cannot become active'],
       [
         new DecisionWorkflowError('in_review'),

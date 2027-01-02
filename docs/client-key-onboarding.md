@@ -23,13 +23,17 @@ The key is a symmetric CMK with rotation on. The workload role may call
 only `kms:GenerateDataKey`, `kms:Decrypt`, `kms:Encrypt` and
 `kms:DescribeKey`.
 
-- Crypto calls must send `kms:EncryptionContext:org_id` equal to that
-  organisation, and `aws:SourceAccount` must be the BlakPath account.
+- Direct crypto calls must send `kms:EncryptionContext:org_id` equal to that
+  organisation, and `aws:PrincipalAccount` must be the BlakPath account
+  (direct IAM calls populate `aws:PrincipalAccount`, not `aws:SourceAccount`).
 - `kms:DescribeKey` is separate. It carries no encryption context. Binding
   it to `org_id` would hide key state from the health check.
-- `kms:ViaService` is not set. BlakPath calls KMS itself. A ViaService
-  condition would reject the handshake. It would apply only if some other
-  AWS service called KMS on the client's behalf. This design does not.
+- `BlakPathEnvelope` omits `kms:ViaService` because BlakPath calls KMS
+  directly for envelope encryption and the validation handshake. S3 SSE-KMS
+  (`BucketKeyEnabled: false`) uses a separate `BlakPathObjectSse` statement
+  bound to `aws:PrincipalAccount`, `kms:ViaService: s3.ap-southeast-2.amazonaws.com`,
+  and `kms:EncryptionContext:aws:s3:arn` anchored to the evidence and quarantine
+  bucket ARNs (`arn:aws:s3:::<bucket>/<organisationId>/*`).
 
 ### CloudTrail
 
@@ -55,7 +59,9 @@ An organisation admin signs in again (step-up, five minutes) and calls:
 
 `custodyMode` is `client_owned`, `client_owned_escrow` or
 `blakpath_managed`. The organisation id comes from the session, not the
-body.
+body. Once a key has passed validation (or entered a live or custody-locked
+state), `POST /api/organisation-keys` refuses to overwrite it (`409`); moving
+to a replacement CMK must go through key replacement and re-wrap.
 
 The handshake:
 
@@ -93,7 +99,8 @@ worker also emails on-call. The log signal pages the topic in
 `infra/aws/operational-alerts.example.yaml` once that template is applied.
 
 The first healthy observation after a deploy does not page. A later change
-does, including recovery.
+does, including recovery. Deliberate human custody states (`disabled` and
+`pending_deletion`) are preserved and are not re-activated by a healthy probe.
 
 ## BlakPath-managed key
 
@@ -102,7 +109,7 @@ prints parameters for `infra/aws/tenant-cmk`. It does not call AWS. A
 human applies the template in the BlakPath account, then the org admin
 registers the output ARN with `custodyMode` `blakpath_managed`. The key
 policy matches the client template, with this account as both owner and
-`aws:SourceAccount`.
+`aws:PrincipalAccount`.
 
 Account-wide infrastructure (#62) is separate. This module is only the
 per-tenant CMK.

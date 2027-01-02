@@ -14,6 +14,16 @@ Parameters:
   WorkloadRoleArns:
     Type: CommaDelimitedList
     Description: Web and worker role ARNs allowed to use this key.
+  EvidenceBucketArn:
+    Type: String
+    Default: arn:aws:s3:::blakpath-evidence
+    AllowedPattern: '^arn:aws:s3:::[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+    Description: ARN of BlakPath's evidence S3 bucket.
+  QuarantineBucketArn:
+    Type: String
+    Default: arn:aws:s3:::blakpath-quarantine
+    AllowedPattern: '^arn:aws:s3:::[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+    Description: ARN of BlakPath's quarantine S3 bucket.
 
 Resources:
   TenantKey:
@@ -45,7 +55,7 @@ Resources:
             Condition:
               StringEquals:
                 kms:EncryptionContext:org_id: !Ref OrganisationId
-                aws:SourceAccount: !Ref 'AWS::AccountId'
+                aws:PrincipalAccount: !Ref 'AWS::AccountId'
           - Sid: BlakPathDescribe
             Effect: Allow
             Principal:
@@ -54,7 +64,24 @@ Resources:
             Resource: '*'
             Condition:
               StringEquals:
-                aws:SourceAccount: !Ref 'AWS::AccountId'
+                aws:PrincipalAccount: !Ref 'AWS::AccountId'
+          - Sid: BlakPathObjectSse
+            Effect: Allow
+            Principal:
+              AWS: !Ref WorkloadRoleArns
+            Action:
+              - kms:Decrypt
+              - kms:Encrypt
+              - kms:GenerateDataKey
+            Resource: '*'
+            Condition:
+              StringEquals:
+                aws:PrincipalAccount: !Ref 'AWS::AccountId'
+                kms:ViaService: !Sub 's3.${AWS::Region}.amazonaws.com'
+              StringLike:
+                kms:EncryptionContext:aws:s3:arn:
+                  - !Sub '${EvidenceBucketArn}/${OrganisationId}/*'
+                  - !Sub '${QuarantineBucketArn}/${OrganisationId}/*'
 
   TenantKeyAlias:
     Type: AWS::KMS::Alias

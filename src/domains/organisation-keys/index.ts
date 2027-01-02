@@ -11,10 +11,12 @@ export type {
 export {
   ensureOrganisationKey,
   getOrganisationKey,
+  OrganisationKeyAlreadyActiveError,
   OrganisationKeyInputError,
   markOrganisationKeyUnavailable,
   recordEscrowOptIn,
   registerOrganisationKey,
+  restoreUnavailableOrganisationKey,
   rotateOrganisationKey,
   setOrganisationKeyStatus,
   toPublicOrganisationKey,

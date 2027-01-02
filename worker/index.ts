@@ -26,6 +26,7 @@ import { rememberPausedJob } from './tenant-pause-ledger';
 import {
   applyTenantJobGate,
   pauseOnTenantKeyLoss,
+  shouldApplyTenantKeyGate,
   tenantKeyPauseSignal,
 } from './tenant-key-gate';
 
@@ -104,12 +105,14 @@ const workers: Worker<TenantJob>[] = REGISTERED_QUEUES.map((queueName) => {
         await job.moveToDelayed(timestamp, token);
         if (job.id) rememberPausedJob(job.data.organisationId, `${queueName}:${job.id}`);
       };
-      const row = await getOrganisationKey(job.data.organisationId);
-      const outcome = await applyTenantJobGate({
-        status: row?.status ?? null,
-        moveToDelayed,
-      });
-      if (outcome === 'paused') throw tenantKeyPauseSignal();
+      if (shouldApplyTenantKeyGate(queueName)) {
+        const row = await getOrganisationKey(job.data.organisationId);
+        const outcome = await applyTenantJobGate({
+          status: row?.status ?? null,
+          moveToDelayed,
+        });
+        if (outcome === 'paused') throw tenantKeyPauseSignal();
+      }
       try {
         return await processor(job, childLogger);
       } catch (err) {

@@ -24,10 +24,13 @@ import {
 import {
   getOrganisationKey,
   markOrganisationKeyUnavailable,
+  preserveCustodyStatus,
+  restoreUnavailableOrganisationKey,
   saveKeyHealthObservation,
-  setOrganisationKeyStatus,
   type OrganisationKeyStatus,
 } from './service';
+
+export { preserveCustodyStatus };
 
 const ADMIN_SLUG = 'organisation-admin';
 
@@ -80,7 +83,14 @@ export interface KeyHealthDecision {
   readonly healthState: string;
 }
 
-/** Map DescribeKey, and a canary decrypt when the key still claims to be on. */
+/**
+ * Map DescribeKey, and a canary decrypt when the key still claims to be on.
+ *
+ * KMS `Disabled` / `DisabledException` map to `unavailable` (matching ADR 0001)
+ * so a customer who disables and later re-enables their CMK in AWS KMS can
+ * recover via health checks or "Check and restore access". Deliberate BlakPath
+ * custody locks (`disabled`, `pending_deletion`) are preserved separately.
+ */
 export function decideKeyHealth(input: {
   readonly described: DescribedKey;
   readonly decryptFailure: string | null;
@@ -93,7 +103,7 @@ export function decideKeyHealth(input: {
   }
   if (input.decryptFailure) {
     return {
-      status: input.decryptFailure === 'DisabledException' ? 'disabled' : 'unavailable',
+      status: 'unavailable',
       healthState: input.decryptFailure,
     };
   }
@@ -101,7 +111,6 @@ export function decideKeyHealth(input: {
 }
 
 function statusForKeyState(keyState: string): OrganisationKeyStatus {
-  if (keyState === 'Disabled') return 'disabled';
   if (keyState === 'PendingDeletion' || keyState === 'PendingReplicaDeletion') {
     return 'pending_deletion';
   }
@@ -147,6 +156,7 @@ export async function runKeyHealthCheck(
     decryptFailure = await canaryFailure(deps.probe, subject);
   }
   const decision = decideKeyHealth({ described, decryptFailure });
+  const nextStatus = preserveCustodyStatus(subject.status, decision.status);
   const alerted = shouldAlertKeyHealth(subject.lastHealthState, decision.healthState);
   if (alerted) {
     const alert: KeyHealthAlert = {
@@ -154,7 +164,7 @@ export async function runKeyHealthCheck(
       correlationId: input.correlationId,
       previousState: subject.lastHealthState,
       healthState: decision.healthState,
-      status: decision.status,
+      status: nextStatus,
     };
     await deps.notifyAdmins(alert);
     await deps.notifyOnCall(alert);
@@ -324,9 +334,9 @@ export async function sweepOrganisationKeyHealth(
           'KMS key access refused',
           database,
         );
-        return;
+        return true;
       }
-      await setOrganisationKeyStatus(organisationId, 'active', database);
+      return restoreUnavailableOrganisationKey(organisationId, database);
     },
     evict: (organisationId) => cache.evictOrganisation(organisationId),
     pause: options.pause ?? (async () => {}),

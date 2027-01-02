@@ -24,6 +24,19 @@ variable "workload_role_arns" {
   type = list(string)
 }
 
+variable "s3_bucket_arns" {
+  type        = list(string)
+  default     = ["arn:aws:s3:::blakpath-evidence", "arn:aws:s3:::blakpath-quarantine"]
+  description = "ARNs of BlakPath's evidence and quarantine S3 buckets."
+
+  validation {
+    condition = length(var.s3_bucket_arns) > 0 && alltrue([
+      for arn in var.s3_bucket_arns : can(regex("^arn:aws:s3:::[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$", arn))
+    ])
+    error_message = "Each s3_bucket_arns entry must be an explicit S3 bucket ARN without wildcards or paths."
+  }
+}
+
 data "aws_caller_identity" "current" {}
 
 resource "aws_kms_key" "tenant" {
@@ -51,7 +64,7 @@ resource "aws_kms_key" "tenant" {
         Condition = {
           StringEquals = {
             "kms:EncryptionContext:org_id" = var.organisation_id
-            "aws:SourceAccount"            = data.aws_caller_identity.current.account_id
+            "aws:PrincipalAccount"         = data.aws_caller_identity.current.account_id
           }
         }
       },
@@ -63,7 +76,25 @@ resource "aws_kms_key" "tenant" {
         Resource  = "*"
         Condition = {
           StringEquals = {
-            "aws:SourceAccount" = data.aws_caller_identity.current.account_id
+            "aws:PrincipalAccount" = data.aws_caller_identity.current.account_id
+          }
+        }
+      },
+      {
+        Sid       = "BlakPathObjectSse"
+        Effect    = "Allow"
+        Principal = { AWS = var.workload_role_arns }
+        Action    = ["kms:Decrypt", "kms:Encrypt", "kms:GenerateDataKey"]
+        Resource  = "*"
+        Condition = {
+          StringEquals = {
+            "aws:PrincipalAccount" = data.aws_caller_identity.current.account_id
+            "kms:ViaService"       = "s3.ap-southeast-2.amazonaws.com"
+          }
+          StringLike = {
+            "kms:EncryptionContext:aws:s3:arn" = [
+              for arn in var.s3_bucket_arns : "${arn}/${var.organisation_id}/*"
+            ]
           }
         }
       }

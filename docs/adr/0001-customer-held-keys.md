@@ -141,10 +141,12 @@ CoA signing key (asymmetric KMS, SIGN_VERIFY)
 Symmetric CMK, `ap-southeast-2`, one organisation, one mode, one
 `organisation_keys` row. The client key policy (`infra/client-kms`) allows
 the BlakPath workload roles `kms:GenerateDataKey`, `kms:Decrypt`,
-`kms:Encrypt` and `kms:DescribeKey`. Crypto calls require
-`kms:EncryptionContext:org_id` and `aws:SourceAccount`. `DescribeKey` has no
-encryption context, so it carries only the account condition. The workload
-role is not allowed `kms:DisableKey`, `kms:ScheduleKeyDeletion`,
+`kms:Encrypt` and `kms:DescribeKey`. Direct crypto calls require
+`kms:EncryptionContext:org_id` and `aws:PrincipalAccount`. `DescribeKey` has no
+encryption context, so it carries only the account condition. S3 SSE-KMS uses a
+separate `kms:ViaService` statement scoped to `aws:PrincipalAccount` and this
+organisation's S3 object prefix (`kms:EncryptionContext:aws:s3:arn`). The
+workload role is not allowed `kms:DisableKey`, `kms:ScheduleKeyDeletion`,
 `kms:PutKeyPolicy` or `kms:CreateGrant`.
 
 Revocation is the client's: disable the key, remove BlakPath's statement (or
