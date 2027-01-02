@@ -9,6 +9,8 @@ const deps = vi.hoisted(() => ({
   inFlightScanEvidenceIds: vi.fn(async () => new Set<string>()),
   deleteObject: vi.fn(async () => undefined),
   dlqGetJobs: vi.fn(async (): Promise<unknown[]> => []),
+  onTxCommit: undefined as (() => void) | undefined,
+  failNextCommit: false,
 }));
 
 vi.mock('@/db/tenant-db', async () => {
@@ -16,6 +18,18 @@ vi.mock('@/db/tenant-db', async () => {
   const { ORG_ID: orgId } = await import('./helpers/tenant');
   const tenant = scriptedTenantModule(orgId);
   const scope = tenant.currentScope();
+  const baseTransaction = scope.db.transaction as (
+    fn: (tx: unknown) => Promise<unknown>,
+  ) => Promise<unknown>;
+  scope.db.transaction = async (fn: (tx: unknown) => Promise<unknown>) => {
+    const result = await baseTransaction(fn);
+    if (deps.failNextCommit) {
+      deps.failNextCommit = false;
+      throw new Error('simulated commit failure');
+    }
+    deps.onTxCommit?.();
+    return result;
+  };
   return { ...tenant, scopeFor: () => scope };
 });
 
@@ -75,6 +89,8 @@ beforeEach(() => {
   deps.deleteObject.mockResolvedValue(undefined);
   deps.dlqGetJobs.mockReset();
   deps.dlqGetJobs.mockResolvedValue([]);
+  deps.onTxCommit = undefined;
+  deps.failNextCommit = false;
 });
 
 describe('sweepEvidenceScans hardening', () => {
@@ -151,17 +167,14 @@ describe('sweepEvidenceScans hardening', () => {
   it('commits the pending rejection and audit before deleting the quarantine object', async () => {
     const staleDate = new Date(Date.now() - 48 * 3_600_000);
     const events: string[] = [];
+    const trackedAudit = deps.recordAudit.getMockImplementation();
     deps.recordAudit.mockImplementation(async (input: unknown, tx?: unknown) => {
       events.push('audit');
-      const { action, result } = input as { action: string; result: unknown };
-      script.audits.push({
-        action,
-        result,
-        tx,
-        inTransaction: tx !== undefined,
-      });
-      return undefined;
+      return trackedAudit?.(input, tx);
     });
+    deps.onTxCommit = () => {
+      events.push('commit');
+    };
     deps.deleteObject.mockImplementation(async () => {
       events.push('deleteObject');
     });
@@ -178,11 +191,30 @@ describe('sweepEvidenceScans hardening', () => {
     });
 
     expect(stats).toEqual({ redriven: 0, requeued: 0, expired: 1 });
-    expect(events).toEqual(['audit', 'deleteObject']);
+    expect(events).toEqual(['audit', 'commit', 'deleteObject']);
     expectAuditedInTransaction('evidence.rejected');
     expect(deps.deleteObject).toHaveBeenCalledWith({
       bucket: 'blakpath-quarantine',
       key: `${ORG_ID}/stale-file`,
     });
+  });
+
+  it('does not delete the quarantine object if the rejection transaction fails on commit', async () => {
+    const staleDate = new Date(Date.now() - 48 * 3_600_000);
+    deps.failNextCommit = true;
+    script.results.push(
+      [{ count: 0, oldest: null }], // backlog stats
+      [], // due quarantined
+      [{ id: PENDING_ID, createdAt: staleDate, quarantineKey: `${ORG_ID}/commit-fail` }],
+      [{ id: PENDING_ID }], // callback succeeds, but commit throws
+    );
+
+    await expect(
+      sweepEvidenceScans({
+        organisationId: ORG_ID,
+        correlationId: 'corr-commit-fail',
+      }),
+    ).rejects.toThrow('simulated commit failure');
+    expect(deps.deleteObject).not.toHaveBeenCalled();
   });
 });

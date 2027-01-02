@@ -381,9 +381,11 @@ export async function activateBreakGlass(params: {
   }
 
   // The grant is not usable until `tenantNotifiedAt` is set (see
-  // resolveBreakGlassContext). Setting it and both audit events commit together,
-  // and only if the tenant did not revoke the grant while notifications ran.
-  return db.transaction(async (tx) => {
+  // resolveBreakGlassContext). Setting it and both audit events commit together.
+  // If the tenant revoked the grant while notifications ran, leave
+  // `tenantNotifiedAt` unset, persist the audit events for the completed
+  // transition and notifications, and throw outside the transaction.
+  const notifiedRow = await db.transaction(async (tx) => {
     const notified = await tx
       .update(breakGlassRequests)
       .set({ tenantNotifiedAt: new Date() })
@@ -394,8 +396,7 @@ export async function activateBreakGlass(params: {
         ),
       )
       .returning();
-    const row = notified[0];
-    if (!row) throw new BreakGlassError();
+    const row = notified[0] ?? null;
 
     for (const action of [
       'break_glass.activated',
@@ -405,9 +406,9 @@ export async function activateBreakGlass(params: {
         {
           action,
           resourceType: 'break_glass_request',
-          resourceId: row.id,
+          resourceId: activated.id,
           result: 'success',
-          organisationId: row.organisationId,
+          organisationId: activated.organisationId,
           actorUserId: params.activatingUserId,
           actingRole: 'platform-operator',
           sessionId: null,
@@ -422,6 +423,8 @@ export async function activateBreakGlass(params: {
     }
     return row;
   });
+  if (!notifiedRow) throw new BreakGlassError();
+  return notifiedRow;
 }
 
 /** Grants raised by this operator. No other operator's requests are included. */
