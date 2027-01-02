@@ -27,6 +27,19 @@ variable "blakpath_account_id" {
   description = "Account that runs BlakPath. Checked as aws:PrincipalAccount."
 }
 
+variable "s3_bucket_arns" {
+  type        = list(string)
+  default     = ["arn:aws:s3:::blakpath-evidence", "arn:aws:s3:::blakpath-quarantine"]
+  description = "ARNs of BlakPath's evidence and quarantine S3 buckets."
+
+  validation {
+    condition = length(var.s3_bucket_arns) > 0 && alltrue([
+      for arn in var.s3_bucket_arns : can(regex("^arn:aws:s3:::[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$", arn))
+    ])
+    error_message = "Each s3_bucket_arns entry must be an explicit S3 bucket ARN without wildcards or paths."
+  }
+}
+
 variable "alert_email" {
   type        = string
   default     = ""
@@ -88,7 +101,9 @@ resource "aws_kms_key" "client" {
             "kms:ViaService"       = "s3.ap-southeast-2.amazonaws.com"
           }
           StringLike = {
-            "kms:EncryptionContext:aws:s3:arn" = "arn:aws:s3:::*/${var.organisation_id}/*"
+            "kms:EncryptionContext:aws:s3:arn" = [
+              for arn in var.s3_bucket_arns : "${arn}/${var.organisation_id}/*"
+            ]
           }
         }
       }

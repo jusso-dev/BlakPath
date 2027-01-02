@@ -83,7 +83,14 @@ export interface KeyHealthDecision {
   readonly healthState: string;
 }
 
-/** Map DescribeKey, and a canary decrypt when the key still claims to be on. */
+/**
+ * Map DescribeKey, and a canary decrypt when the key still claims to be on.
+ *
+ * KMS `Disabled` / `DisabledException` map to `unavailable` (matching ADR 0001)
+ * so a customer who disables and later re-enables their CMK in AWS KMS can
+ * recover via health checks or "Check and restore access". Deliberate BlakPath
+ * custody locks (`disabled`, `pending_deletion`) are preserved separately.
+ */
 export function decideKeyHealth(input: {
   readonly described: DescribedKey;
   readonly decryptFailure: string | null;
@@ -96,7 +103,7 @@ export function decideKeyHealth(input: {
   }
   if (input.decryptFailure) {
     return {
-      status: input.decryptFailure === 'DisabledException' ? 'disabled' : 'unavailable',
+      status: 'unavailable',
       healthState: input.decryptFailure,
     };
   }
@@ -104,7 +111,6 @@ export function decideKeyHealth(input: {
 }
 
 function statusForKeyState(keyState: string): OrganisationKeyStatus {
-  if (keyState === 'Disabled') return 'disabled';
   if (keyState === 'PendingDeletion' || keyState === 'PendingReplicaDeletion') {
     return 'pending_deletion';
   }
@@ -165,7 +171,7 @@ export async function runKeyHealthCheck(
   }
   await deps.save({
     organisationId: subject.organisationId,
-    status: nextStatus,
+    status: decision.status,
     healthState: decision.healthState,
     previousStatus: subject.status,
   });

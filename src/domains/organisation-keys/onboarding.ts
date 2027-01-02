@@ -2,6 +2,7 @@ import { requirePermission, subjectFromContext } from '@/lib/permissions/check';
 import { requireTenantContext } from '@/lib/tenancy/context';
 import {
   getOrganisationKey,
+  isUnvalidatedOnboardingKey,
   OrganisationKeyAlreadyActiveError,
   registerOrganisationKey,
   resetOrganisationKeyForValidation,
@@ -40,11 +41,7 @@ export async function submitOrganisationKey(
   requirePermission(subjectFromContext(ctx), 'tenant:configure');
   const existing = await getOrganisationKey(ctx.organisationId);
   if (existing) {
-    if (
-      existing.status !== 'pending_validation' ||
-      existing.validationStatus === 'passed' ||
-      existing.previousKmsKeyArn !== null
-    ) {
+    if (!isUnvalidatedOnboardingKey(existing)) {
       throw new OrganisationKeyAlreadyActiveError();
     }
     await resetOrganisationKeyForValidation({

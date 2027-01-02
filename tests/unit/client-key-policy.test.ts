@@ -46,7 +46,10 @@ describe('client key policy', () => {
       'kms:ViaService': 's3.ap-southeast-2.amazonaws.com',
     });
     expect(objectSse?.Condition?.StringLike).toEqual({
-      'kms:EncryptionContext:aws:s3:arn': `arn:aws:s3:::*/${ORG}/*`,
+      'kms:EncryptionContext:aws:s3:arn': [
+        `arn:aws:s3:::blakpath-evidence/${ORG}/*`,
+        `arn:aws:s3:::blakpath-quarantine/${ORG}/*`,
+      ],
     });
 
     const granted = policy.Statement.filter((statement) =>
@@ -59,15 +62,15 @@ describe('client key policy', () => {
     expect(granted).not.toContain('kms:ScheduleKeyDeletion');
   });
 
-  it('pins BlakPathObjectSse to explicit bucket ARNs when supplied', () => {
+  it('pins BlakPathObjectSse to custom bucket ARNs and rejects wildcards or paths', () => {
     const policy = buildClientKeyPolicy({
       organisationId: ORG,
       workloadRoleArns: [ROLE],
       blakPathAccountId: ACCOUNT,
       adminRootArn: `arn:aws:iam::${ACCOUNT}:root`,
       s3BucketArns: [
-        'arn:aws:s3:::blakpath-evidence',
-        'arn:aws:s3:::blakpath-quarantine',
+        'arn:aws:s3:::prod-blakpath-evidence',
+        'arn:aws:s3:::prod-blakpath-quarantine',
       ],
     });
     const objectSse = policy.Statement.find(
@@ -75,10 +78,26 @@ describe('client key policy', () => {
     );
     expect(objectSse?.Condition?.StringLike).toEqual({
       'kms:EncryptionContext:aws:s3:arn': [
-        `arn:aws:s3:::blakpath-evidence/${ORG}/*`,
-        `arn:aws:s3:::blakpath-quarantine/${ORG}/*`,
+        `arn:aws:s3:::prod-blakpath-evidence/${ORG}/*`,
+        `arn:aws:s3:::prod-blakpath-quarantine/${ORG}/*`,
       ],
     });
+
+    for (const badArn of [
+      'arn:aws:s3:::*',
+      'arn:aws:s3:::blakpath-*',
+      'arn:aws:s3:::blakpath-evidence/extra',
+    ]) {
+      expect(() =>
+        buildClientKeyPolicy({
+          organisationId: ORG,
+          workloadRoleArns: [ROLE],
+          blakPathAccountId: ACCOUNT,
+          adminRootArn: `arn:aws:iam::${ACCOUNT}:root`,
+          s3BucketArns: [badArn],
+        }),
+      ).toThrow(/Invalid S3 bucket ARN/);
+    }
   });
 });
 
@@ -95,7 +114,7 @@ describe('key templates', () => {
     'kms:EncryptionContext:aws:s3:arn',
   ];
 
-  it('ships the same conditions in CloudFormation and Terraform without aws:SourceAccount', () => {
+  it('ships the same anchored conditions in CloudFormation and Terraform without aws:SourceAccount', () => {
     const files = [
       'infra/client-kms/cloudformation.yaml',
       'infra/client-kms/main.tf',
@@ -106,6 +125,7 @@ describe('key templates', () => {
       const text = readFileSync(file, 'utf8');
       for (const token of required) expect(text, file).toContain(token);
       expect(text, file).not.toContain('aws:SourceAccount');
+      expect(text, file).not.toContain('arn:aws:s3:::*/');
     }
     expect(readFileSync('infra/client-kms/cloudformation.yaml', 'utf8')).toContain(
       'EnableKeyRotation: true',

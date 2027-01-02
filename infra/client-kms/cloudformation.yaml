@@ -24,6 +24,16 @@ Parameters:
     Type: String
     AllowedPattern: '^[0-9]{12}$'
     Description: AWS account that runs BlakPath. Checked as aws:PrincipalAccount.
+  EvidenceBucketArn:
+    Type: String
+    Default: arn:aws:s3:::blakpath-evidence
+    AllowedPattern: '^arn:aws:s3:::[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+    Description: ARN of BlakPath's evidence S3 bucket.
+  QuarantineBucketArn:
+    Type: String
+    Default: arn:aws:s3:::blakpath-quarantine
+    AllowedPattern: '^arn:aws:s3:::[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+    Description: ARN of BlakPath's quarantine S3 bucket.
   AlertEmail:
     Type: String
     Default: ''
@@ -86,7 +96,9 @@ Resources:
                 aws:PrincipalAccount: !Ref BlakPathAccountId
                 kms:ViaService: !Sub 's3.${AWS::Region}.amazonaws.com'
               StringLike:
-                kms:EncryptionContext:aws:s3:arn: !Sub 'arn:aws:s3:::*/${OrganisationId}/*'
+                kms:EncryptionContext:aws:s3:arn:
+                  - !Sub '${EvidenceBucketArn}/${OrganisationId}/*'
+                  - !Sub '${QuarantineBucketArn}/${OrganisationId}/*'
 
   ClientKeyAlias:
     Type: AWS::KMS::Alias

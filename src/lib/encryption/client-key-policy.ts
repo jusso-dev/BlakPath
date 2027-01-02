@@ -24,6 +24,13 @@ export const CLIENT_KEY_CRYPTO_ACTIONS = [
 
 export const CLIENT_KEY_DESCRIBE_ACTION = 'kms:DescribeKey';
 
+export const DEFAULT_S3_BUCKET_ARNS = [
+  'arn:aws:s3:::blakpath-evidence',
+  'arn:aws:s3:::blakpath-quarantine',
+] as const;
+
+const S3_BUCKET_ARN_PATTERN = /^arn:aws:s3:::[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
+
 export interface ClientKeyPolicyInput {
   readonly organisationId: string;
   readonly workloadRoleArns: readonly string[];
@@ -32,7 +39,11 @@ export interface ClientKeyPolicyInput {
   readonly adminRootArn: string;
   /** Deployment AWS region used for `kms:ViaService` (defaults to `ap-southeast-2`). */
   readonly region?: string;
-  /** Optional S3 bucket ARNs to further pin `BlakPathObjectSse` beyond the tenant prefix. */
+  /**
+   * S3 bucket ARNs whose `<organisationId>/*` prefix may use this key via
+   * S3 SSE-KMS. Defaults to `DEFAULT_S3_BUCKET_ARNS` (never a wildcard bucket,
+   * because IAM `StringLike` `*` crosses `/` path boundaries).
+   */
   readonly s3BucketArns?: readonly string[];
 }
 
@@ -61,10 +72,16 @@ export function buildClientKeyPolicy(
       ? input.workloadRoleArns[0]!
       : input.workloadRoleArns;
   const region = input.region ?? 'ap-southeast-2';
-  const s3Prefixes =
+  const bucketArns =
     input.s3BucketArns && input.s3BucketArns.length > 0
-      ? input.s3BucketArns.map((arn) => `${arn}/${input.organisationId}/*`)
-      : [`arn:aws:s3:::*/${input.organisationId}/*`];
+      ? input.s3BucketArns
+      : DEFAULT_S3_BUCKET_ARNS;
+  for (const arn of bucketArns) {
+    if (!S3_BUCKET_ARN_PATTERN.test(arn)) {
+      throw new Error(`Invalid S3 bucket ARN for client key policy: ${arn}`);
+    }
+  }
+  const s3Prefixes = bucketArns.map((arn) => `${arn}/${input.organisationId}/*`);
   const s3ArnCondition = s3Prefixes.length === 1 ? s3Prefixes[0]! : s3Prefixes;
 
   return {

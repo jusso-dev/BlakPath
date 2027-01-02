@@ -193,8 +193,10 @@ integration('key custody settings per custody mode', () => {
       failureCode: 'wrong_context_allowed',
       canaryCiphertext: null,
     });
+    // Simulate a legacy pre-fix failed onboarding row left in unavailable status.
+    await runtime.keys.setOrganisationKeyStatus(onboardingOrgId, 'unavailable');
 
-    // Retrying onboarding with a corrected ARN succeeds and activates the key.
+    // Retrying onboarding with a corrected ARN repairs it and activates the key.
     const ctx = adminContext(onboardingOrgId);
     const activated = await runtime.tenancy.runWithTenantContext(ctx, () =>
       runtime.keyOnboarding.submitOrganisationKey({
@@ -341,8 +343,17 @@ integration('key custody settings per custody mode', () => {
       'pending_deletion',
     );
 
-    // Meanwhile an ordinary active -> unavailable -> active round-trip still works.
+    // Meanwhile an ordinary active -> unavailable -> active round-trip still works,
+    // and an in-flight healthy observation with stale previousStatus 'disabled' does
+    // not undo a concurrent operator re-enable.
     await runtime.keys.setOrganisationKeyStatus(custodyOrgId, 'active');
+    await runtime.keyService.saveKeyHealthObservation({
+      organisationId: custodyOrgId,
+      status: 'active',
+      healthState: 'Enabled',
+      previousStatus: 'disabled',
+    });
+    expect((await runtime.keys.getOrganisationKey(custodyOrgId))?.status).toBe('active');
     await runtime.keys.markOrganisationKeyUnavailable(
       custodyOrgId,
       'AccessDeniedException',

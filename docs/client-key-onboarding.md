@@ -32,7 +32,8 @@ only `kms:GenerateDataKey`, `kms:Decrypt`, `kms:Encrypt` and
   directly for envelope encryption and the validation handshake. S3 SSE-KMS
   (`BucketKeyEnabled: false`) uses a separate `BlakPathObjectSse` statement
   bound to `aws:PrincipalAccount`, `kms:ViaService: s3.ap-southeast-2.amazonaws.com`,
-  and `kms:EncryptionContext:aws:s3:arn` matching `arn:aws:s3:::*/<organisationId>/*`.
+  and `kms:EncryptionContext:aws:s3:arn` anchored to the evidence and quarantine
+  bucket ARNs (`arn:aws:s3:::<bucket>/<organisationId>/*`).
 
 ### CloudTrail
 

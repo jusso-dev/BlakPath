@@ -1,4 +1,4 @@
-import { and, eq, isNull, ne } from 'drizzle-orm';
+import { and, eq, inArray, isNull, ne } from 'drizzle-orm';
 import { db, type Database } from '@/db/client';
 import { organisationKeyRewraps, organisationKeys } from '@/db/schema';
 import { recordPlatformAudit, type AuditTransaction } from '@/domains/audit';
@@ -458,6 +458,26 @@ export async function markOrganisationKeyUnavailable(
 export type { KeyValidationFailureCode } from '@/lib/encryption/key-handshake';
 
 /**
+ * True when an existing row belongs to an incomplete initial onboarding (never
+ * validated, not undergoing replacement, and not in a human custody state).
+ * Includes legacy never-validated `unavailable` rows so they can self-repair
+ * via a corrected-ARN submission without exposing any live or custody-locked key.
+ */
+export function isUnvalidatedOnboardingKey(
+  row: Pick<
+    OrganisationKeyRow,
+    'status' | 'validationStatus' | 'validatedAt' | 'previousKmsKeyArn'
+  >,
+): boolean {
+  return (
+    (row.status === 'pending_validation' || row.status === 'unavailable') &&
+    row.validationStatus !== 'passed' &&
+    row.validatedAt === null &&
+    row.previousKmsKeyArn === null
+  );
+}
+
+/**
  * Point an existing unvalidated onboarding row at a new ARN and clear the
  * previous failed handshake. Refuses to overwrite a key that has already
  * passed validation, become live, entered a human custody state, or has a
@@ -470,11 +490,7 @@ export async function resetOrganisationKeyForValidation(
   assertTenantKeyArn(input.kmsKeyArn);
   const current = await getOrganisationKey(input.organisationId, database);
   if (!current) return registerOrganisationKey(input, database);
-  if (
-    current.status !== 'pending_validation' ||
-    current.validationStatus === 'passed' ||
-    current.previousKmsKeyArn !== null
-  ) {
+  if (!isUnvalidatedOnboardingKey(current)) {
     throw new OrganisationKeyAlreadyActiveError();
   }
   return database.transaction(async (tx) => {
@@ -495,8 +511,9 @@ export async function resetOrganisationKeyForValidation(
       .where(
         and(
           eq(organisationKeys.organisationId, input.organisationId),
-          eq(organisationKeys.status, 'pending_validation'),
+          inArray(organisationKeys.status, ['pending_validation', 'unavailable']),
           ne(organisationKeys.validationStatus, 'passed'),
+          isNull(organisationKeys.validatedAt),
           isNull(organisationKeys.previousKmsKeyArn),
         ),
       )

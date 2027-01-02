@@ -307,30 +307,35 @@ describe('organisation key changes', () => {
         ...row,
         status: 'active' as const,
         validationStatus: 'passed' as const,
+        validatedAt: new Date('2026-10-13T00:00:00Z'),
         previousKmsKeyArn: null,
       },
       {
         ...row,
         status: 'unavailable' as const,
         validationStatus: 'passed' as const,
+        validatedAt: new Date('2026-10-13T00:00:00Z'),
         previousKmsKeyArn: null,
       },
       {
         ...row,
         status: 'disabled' as const,
-        validationStatus: 'passed' as const,
+        validationStatus: 'failed' as const,
+        validatedAt: null,
         previousKmsKeyArn: null,
       },
       {
         ...row,
         status: 'pending_deletion' as const,
         validationStatus: 'passed' as const,
+        validatedAt: new Date('2026-10-13T00:00:00Z'),
         previousKmsKeyArn: null,
       },
       {
         ...row,
         status: 'pending_validation' as const,
         validationStatus: 'passed' as const,
+        validatedAt: new Date('2026-10-13T00:00:00Z'),
         previousKmsKeyArn: null,
       },
     ]) {
@@ -349,43 +354,46 @@ describe('organisation key changes', () => {
     }
     expect(update).not.toHaveBeenCalled();
 
-    // Retrying an unvalidated onboarding key (failed handshake) is allowed.
-    select.mockReturnValueOnce({
-      from: () => ({
-        where: () => ({
-          limit: async () => [
-            {
-              ...row,
-              status: 'pending_validation',
-              validationStatus: 'failed',
-              previousKmsKeyArn: null,
-            },
-          ],
+    // Retrying an unvalidated onboarding key (pending_validation or legacy unavailable) is allowed.
+    for (const status of ['pending_validation', 'unavailable'] as const) {
+      select.mockReturnValueOnce({
+        from: () => ({
+          where: () => ({
+            limit: async () => [
+              {
+                ...row,
+                status,
+                validationStatus: 'failed',
+                validatedAt: null,
+                previousKmsKeyArn: null,
+              },
+            ],
+          }),
         }),
-      }),
-    });
-    update.mockReturnValueOnce({
-      set: () => ({
-        where: () => ({
-          returning: async () => [
-            {
-              ...row,
-              kmsKeyArn: nextArn,
-              keyVersion: 2,
-              status: 'pending_validation',
-              validationStatus: 'pending',
-            },
-          ],
+      });
+      update.mockReturnValueOnce({
+        set: () => ({
+          where: () => ({
+            returning: async () => [
+              {
+                ...row,
+                kmsKeyArn: nextArn,
+                keyVersion: 2,
+                status: 'pending_validation',
+                validationStatus: 'pending',
+              },
+            ],
+          }),
         }),
-      }),
-    });
-    const reset = await resetOrganisationKeyForValidation({
-      organisationId: row.organisationId,
-      custodyMode: 'client_owned',
-      kmsKeyArn: nextArn,
-    });
-    expect(reset.kmsKeyArn).toBe(nextArn);
-    expect(update).toHaveBeenCalledTimes(1);
+      });
+      const reset = await resetOrganisationKeyForValidation({
+        organisationId: row.organisationId,
+        custodyMode: 'client_owned',
+        kmsKeyArn: nextArn,
+      });
+      expect(reset.kmsKeyArn).toBe(nextArn);
+    }
+    expect(update).toHaveBeenCalledTimes(2);
   });
 
   it('restores only an unavailable key atomically via restoreUnavailableOrganisationKey', async () => {
