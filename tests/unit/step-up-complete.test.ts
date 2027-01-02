@@ -4,6 +4,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const state = vi.hoisted(() => ({
   requireSession: vi.fn(),
   sets: [] as Record<string, unknown>[],
+  deletes: 0,
+  recordPlatformAudit: vi.fn(async () => undefined),
 }));
 
 vi.mock('@/lib/auth/session', () => {
@@ -11,16 +13,32 @@ vi.mock('@/lib/auth/session', () => {
   return { requireSession: state.requireSession, UnauthenticatedError };
 });
 
-vi.mock('@/db/client', () => ({
-  db: {
+vi.mock('@/domains/audit/service', () => ({
+  recordPlatformAudit: state.recordPlatformAudit,
+}));
+
+vi.mock('@/db/client', () => {
+  const tx = {
     update: () => ({
       set: (patch: Record<string, unknown>) => {
         state.sets.push(patch);
         return { where: async () => [] };
       },
     }),
-  },
-}));
+    delete: () => ({
+      where: async () => {
+        state.deletes += 1;
+        return [];
+      },
+    }),
+  };
+  return {
+    db: {
+      ...tx,
+      transaction: async <T>(work: (t: typeof tx) => Promise<T>) => work(tx),
+    },
+  };
+});
 
 const { env } = await import('@/lib/env');
 const { sealStepUpContext, STEP_UP_CONTEXT_COOKIE } =
@@ -61,7 +79,9 @@ function expectCleared(response: Response): void {
 describe('POST /api/session/step-up/complete', () => {
   beforeEach(() => {
     state.sets.length = 0;
+    state.deletes = 0;
     state.requireSession.mockReset();
+    state.recordPlatformAudit.mockClear();
   });
 
   it('refuses when the session completing is the session that prepared', async () => {
@@ -72,9 +92,11 @@ describe('POST /api/session/step-up/complete', () => {
     expect(response.status).toBe(401);
     await expect(response.json()).resolves.toEqual({ code: 'REAUTH_FAILED' });
     expect(state.sets).toEqual([]);
+    expect(state.deletes).toBe(0);
+    expect(state.recordPlatformAudit).not.toHaveBeenCalled();
   });
 
-  it('copies the organisation onto a new session and nothing else', async () => {
+  it('copies the organisation onto a new session, deletes the old session, and audits', async () => {
     signedInAs('session-2');
     const response = await POST(
       requestWith({ userId: 'user-1', sessionId: 'session-1', organisationId: 'org-1' }),
@@ -82,15 +104,29 @@ describe('POST /api/session/step-up/complete', () => {
     expect(response.status).toBe(200);
     expect(state.sets).toEqual([{ activeOrganisationId: 'org-1' }]);
     expect(state.sets[0]).not.toHaveProperty('lastAuthenticatedAt');
+    expect(state.deletes).toBe(1);
+    expect(state.recordPlatformAudit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'auth.step_up_verified',
+        resourceType: 'session',
+        resourceId: 'session-2',
+        actorUserId: 'user-1',
+        sessionId: 'session-2',
+        result: 'success',
+      }),
+      expect.anything(),
+    );
   });
 
-  it('writes nothing when there is no organisation to copy', async () => {
+  it('writes no organisation when none was active, but still retires the prepared session', async () => {
     signedInAs('session-2');
     const response = await POST(
       requestWith({ userId: 'user-1', sessionId: 'session-1', organisationId: null }),
     );
     expect(response.status).toBe(200);
     expect(state.sets).toEqual([]);
+    expect(state.deletes).toBe(1);
+    expect(state.recordPlatformAudit).toHaveBeenCalledTimes(1);
   });
 
   it('refuses a context sealed for a different user', async () => {
@@ -100,6 +136,8 @@ describe('POST /api/session/step-up/complete', () => {
     );
     expect(response.status).toBe(401);
     expect(state.sets).toEqual([]);
+    expect(state.deletes).toBe(0);
+    expect(state.recordPlatformAudit).not.toHaveBeenCalled();
   });
 
   it('refuses when there is no context cookie', async () => {
@@ -107,6 +145,8 @@ describe('POST /api/session/step-up/complete', () => {
     const response = await POST(requestWith());
     expect(response.status).toBe(401);
     expect(state.sets).toEqual([]);
+    expect(state.deletes).toBe(0);
+    expect(state.recordPlatformAudit).not.toHaveBeenCalled();
   });
 
   it('clears the context cookie on refusal and on success', async () => {

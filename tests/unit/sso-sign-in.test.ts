@@ -56,6 +56,7 @@ describe('selectSsoBinding', () => {
   });
 
   it.each([
+    [{ organisationActive: false }, 'ORGANISATION_INACTIVE'],
     [{ domainVerified: false }, 'DOMAIN_UNVERIFIED'],
     [{ enabled: false }, 'BINDING_DISABLED'],
     [{ providerKey: 'google' }, 'PROVIDER_UNAVAILABLE'],
@@ -65,6 +66,13 @@ describe('selectSsoBinding', () => {
       organisationId: 'org-1',
       bindingId: 'binding-1',
       reason,
+    });
+  });
+
+  it('returns none immediately for a malformed binding id without hitting the database', async () => {
+    const { resolveSsoBindingById } = await import('@/domains/sso/sign-in');
+    await expect(resolveSsoBindingById('not-a-uuid', registered)).resolves.toEqual({
+      kind: 'none',
     });
   });
 });

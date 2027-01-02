@@ -25,9 +25,12 @@ import { GET as downloadExport } from '@/app/api/reports/exports/[id]/download/r
 import { DELETE as releaseHold } from '@/app/api/retention/holds/[id]/route';
 import { DELETE as deletePolicy } from '@/app/api/retention/policies/[id]/route';
 import { POST as createSso } from '@/app/api/sso/providers/route';
+import { PATCH as toggleSso } from '@/app/api/sso/providers/[id]/route';
 import { POST as createScimCredential } from '@/app/api/scim/credentials/route';
+import { DELETE as revokeScimCredential } from '@/app/api/scim/credentials/[id]/route';
 import { POST as rotateScimCredential } from '@/app/api/scim/credentials/[id]/rotate/route';
 import { POST as createWebhook } from '@/app/api/webhooks/route';
+import { POST as rotateWebhook } from '@/app/api/webhooks/[id]/rotate/route';
 import { POST as sendLetter } from '@/app/api/applications/[id]/correspondence/[correspondenceId]/send/route';
 import { POST as notifyEvidenceRequest } from '@/app/api/applications/[id]/evidence-requests/[requestId]/notify/route';
 import { GET as exportSubjectBundle } from '@/app/api/applications/[id]/subject-bundle/route';
@@ -122,6 +125,11 @@ describe('listed routes require a fresh session', () => {
     );
     requireRecentAuth.mockClear();
     await expectStale(
+      rotateWebhook(post(), params),
+      STEP_UP_ROUTES['POST /api/webhooks/[id]/rotate'],
+    );
+    requireRecentAuth.mockClear();
+    await expectStale(
       redeliverWebhook(post() as never, {
         params: Promise.resolve({
           id: '00000000-0000-7000-8000-000000000001',
@@ -137,8 +145,21 @@ describe('listed routes require a fresh session', () => {
     );
     requireRecentAuth.mockClear();
     await expectStale(
+      toggleSso(new Request('http://localhost/sso', { method: 'PATCH' }), params),
+      STEP_UP_ROUTES['PATCH /api/sso/providers/[id]'],
+    );
+    requireRecentAuth.mockClear();
+    await expectStale(
       createScimCredential(post() as never),
       STEP_UP_ROUTES['POST /api/scim/credentials'],
+    );
+    requireRecentAuth.mockClear();
+    await expectStale(
+      revokeScimCredential(
+        new Request('http://localhost/scim', { method: 'DELETE' }),
+        params,
+      ),
+      STEP_UP_ROUTES['DELETE /api/scim/credentials/[id]'],
     );
     requireRecentAuth.mockClear();
     await expectStale(

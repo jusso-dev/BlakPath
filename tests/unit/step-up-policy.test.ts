@@ -32,9 +32,12 @@ const LISTED_ROUTES = [
   'GET /api/applications/[id]/subject-bundle',
   'POST /api/keys',
   'POST /api/webhooks',
+  'POST /api/webhooks/[id]/rotate',
   'POST /api/webhooks/[id]/deliveries/[deliveryId]/redeliver',
   'POST /api/sso/providers',
+  'PATCH /api/sso/providers/[id]',
   'POST /api/scim/credentials',
+  'DELETE /api/scim/credentials/[id]',
   'POST /api/scim/credentials/[id]/rotate',
   'POST /api/organisation-domains',
   'POST /api/organisation-domains/[id]/verify',
@@ -90,11 +93,20 @@ describe('step-up route map', () => {
     );
     expect(STEP_UP_ROUTES['POST /api/keys']).toBe(STEP_UP_WINDOWS.privileged);
     expect(STEP_UP_ROUTES['POST /api/webhooks']).toBe(STEP_UP_WINDOWS.privileged);
+    expect(STEP_UP_ROUTES['POST /api/webhooks/[id]/rotate']).toBe(
+      STEP_UP_WINDOWS.privileged,
+    );
     expect(
       STEP_UP_ROUTES['POST /api/webhooks/[id]/deliveries/[deliveryId]/redeliver'],
     ).toBe(STEP_UP_WINDOWS.privileged);
     expect(STEP_UP_ROUTES['POST /api/sso/providers']).toBe(STEP_UP_WINDOWS.privileged);
+    expect(STEP_UP_ROUTES['PATCH /api/sso/providers/[id]']).toBe(
+      STEP_UP_WINDOWS.privileged,
+    );
     expect(STEP_UP_ROUTES['POST /api/scim/credentials']).toBe(STEP_UP_WINDOWS.privileged);
+    expect(STEP_UP_ROUTES['DELETE /api/scim/credentials/[id]']).toBe(
+      STEP_UP_WINDOWS.privileged,
+    );
     expect(STEP_UP_ROUTES['POST /api/scim/credentials/[id]/rotate']).toBe(
       STEP_UP_WINDOWS.privileged,
     );

@@ -1,8 +1,9 @@
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import type { NextRequest } from 'next/server';
 import { NextResponse } from 'next/server';
 import { db } from '@/db/client';
 import { sessions } from '@/db/schema';
+import { recordPlatformAudit } from '@/domains/audit/service';
 import { requireSession, UnauthenticatedError } from '@/lib/auth/session';
 import {
   openStepUpContext,
@@ -14,10 +15,10 @@ import { logger } from '@/lib/observability/logger';
 /**
  * After a passkey assertion, copy the previous active organisation onto the
  * new session when the sealed user id matches the signed-in user and the
- * session finishing is not the one that prepared. Completion only copies the
- * organisation; it never changes `lastAuthenticatedAt`. Freshness comes from
- * the sign-in that created the new session. The cookie is cleared either way.
- * Membership is re-checked on the next tenant request.
+ * session finishing is not the one that prepared, then remove the superseded
+ * session. Completion never changes `lastAuthenticatedAt` — freshness comes
+ * from the sign-in that created the new session. The cookie is cleared either
+ * way. Membership is re-checked on the next tenant request.
  */
 
 function cleared(response: NextResponse): NextResponse {
@@ -47,12 +48,30 @@ export async function POST(request: NextRequest): Promise<Response> {
     ) {
       return cleared(NextResponse.json({ code: 'REAUTH_FAILED' }, { status: 401 }));
     }
-    if (opened.organisationId) {
-      await db
-        .update(sessions)
-        .set({ activeOrganisationId: opened.organisationId })
-        .where(eq(sessions.id, session.session.id));
-    }
+    await db.transaction(async (tx) => {
+      if (opened.organisationId) {
+        await tx
+          .update(sessions)
+          .set({ activeOrganisationId: opened.organisationId })
+          .where(eq(sessions.id, session.session.id));
+      }
+      await tx
+        .delete(sessions)
+        .where(
+          and(eq(sessions.id, opened.sessionId), eq(sessions.userId, session.user.id)),
+        );
+      await recordPlatformAudit(
+        {
+          action: 'auth.step_up_verified',
+          resourceType: 'session',
+          resourceId: session.session.id,
+          result: 'success',
+          actorUserId: session.user.id,
+          sessionId: session.session.id,
+        },
+        tx,
+      );
+    });
     return cleared(NextResponse.json({ ok: true }));
   } catch (error) {
     if (error instanceof UnauthenticatedError) {

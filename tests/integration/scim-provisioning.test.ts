@@ -312,6 +312,104 @@ integration('scim directory credentials', () => {
     expect(await roleSlugs(membershipId)).toEqual(['intake-officer']);
   });
 
+  it('ends only this organisation’s sessions and leaves another tenant’s active session intact', async () => {
+    const multiEmail = `scim-multi-${suffix}@example.test`;
+    const principalA = {
+      organisationId: organisationA,
+      credentialId: credentialAId,
+      allowOrganisationAdmin: false,
+    } as const;
+    await runtime.scim.provisionScimUser(principalA, organisationA, {
+      userName: multiEmail,
+      active: true,
+      groups: [{ display: 'case-officer' }],
+    });
+
+    const [user] = await runtime.db
+      .select({ id: runtime.schema.users.id })
+      .from(runtime.schema.users)
+      .where(eq(runtime.schema.users.email, multiEmail))
+      .limit(1);
+    const userId = user?.id as string;
+    expect(userId).toBeTruthy();
+
+    const sessionAId = randomUUID();
+    const sessionBId = randomUUID();
+    const unboundSessionId = randomUUID();
+    await runtime.db.insert(runtime.schema.sessions).values([
+      {
+        id: sessionAId,
+        token: `scim-multi-a-${suffix}`,
+        userId,
+        activeOrganisationId: organisationA,
+        expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+      },
+      {
+        id: sessionBId,
+        token: `scim-multi-b-${suffix}`,
+        userId,
+        activeOrganisationId: organisationB,
+        expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+      },
+      {
+        id: unboundSessionId,
+        token: `scim-multi-null-${suffix}`,
+        userId,
+        activeOrganisationId: null,
+        expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+      },
+    ]);
+
+    await runtime.scim.setScimUserActive(principalA, organisationA, multiEmail, false);
+
+    const remaining = await runtime.db
+      .select({ id: runtime.schema.sessions.id })
+      .from(runtime.schema.sessions)
+      .where(eq(runtime.schema.sessions.userId, userId));
+    expect(remaining.map((row) => row.id)).toEqual([sessionBId]);
+
+    const orgAAudits = await runtime.db
+      .select({
+        action: runtime.schema.auditEvents.action,
+        resourceId: runtime.schema.auditEvents.resourceId,
+      })
+      .from(runtime.schema.auditEvents)
+      .where(eq(runtime.schema.auditEvents.organisationId, organisationA));
+    const revokedResourceIds = orgAAudits
+      .filter((event) => event.action === 'session.revoked')
+      .map((event) => event.resourceId);
+    expect(revokedResourceIds).toContain(sessionAId);
+    expect(revokedResourceIds).toContain(unboundSessionId);
+    expect(revokedResourceIds).not.toContain(sessionBId);
+
+    // Directory delete transitions suspended -> revoked. A later repeated delete
+    // must not disturb a new unbound session created while signing into another org.
+    await runtime.scim.revokeScimUser(principalA, organisationA, multiEmail);
+
+    const freshUnboundId = randomUUID();
+    await runtime.db.insert(runtime.schema.sessions).values({
+      id: freshUnboundId,
+      token: `scim-multi-fresh-${suffix}`,
+      userId,
+      activeOrganisationId: null,
+      expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+    });
+
+    await runtime.scim.revokeScimUser(principalA, organisationA, multiEmail);
+
+    const afterRepeat = await runtime.db
+      .select({ id: runtime.schema.sessions.id })
+      .from(runtime.schema.sessions)
+      .where(eq(runtime.schema.sessions.userId, userId));
+    expect(afterRepeat.map((row) => row.id).sort()).toEqual(
+      [sessionBId, freshUnboundId].sort(),
+    );
+
+    await runtime.db
+      .delete(runtime.schema.sessions)
+      .where(eq(runtime.schema.sessions.userId, userId));
+  });
+
   it('keeps a directory delete revoked', async () => {
     const created = await callUsers(runtime, 'POST', organisationA, tokenA, {
       userName: deletedEmail,

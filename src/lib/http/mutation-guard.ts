@@ -12,7 +12,7 @@ export const MUTATION_ORIGIN_EXEMPT_PREFIXES = [
   '/api/auth',
   '/api/mcp',
   '/api/v1',
-  '/api/scim',
+  '/api/scim/v2',
   '/api/email/events',
   '/api/admin/pilot-bootstrap',
   '/api/public',

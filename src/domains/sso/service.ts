@@ -4,6 +4,7 @@ import { organisationDomains, organisationSsoProviders } from '@/db/schema';
 import { currentScope } from '@/db/tenant-db';
 import { expectRow } from '@/db/expect-row';
 import { recordAudit } from '@/domains/audit/service';
+import { isMultiTenantEntraIssuer, ssoEndpointUrlIssue } from '@/lib/auth/sso-url';
 import { requireTenantContext } from '@/lib/tenancy/context';
 import { requirePermission, subjectFromContext } from '@/lib/permissions/check';
 import { AuthorizationError } from '@/lib/permissions/errors';
@@ -16,11 +17,41 @@ import { AuthorizationError } from '@/lib/permissions/errors';
 
 export type SsoBindingRow = typeof organisationSsoProviders.$inferSelect;
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const DOMAIN_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+
+function isUuid(value: string): boolean {
+  return UUID_RE.test(value);
+}
+
 const bindingSchema = z.object({
   providerKey: z.string().trim().min(1).max(100),
-  issuer: z.url().max(500),
+  issuer: z
+    .url()
+    .max(500)
+    .superRefine((value, ctx) => {
+      const issue = ssoEndpointUrlIssue(value);
+      if (issue) {
+        ctx.addIssue({ code: 'custom', message: issue });
+        return;
+      }
+      if (isMultiTenantEntraIssuer(value)) {
+        ctx.addIssue({
+          code: 'custom',
+          message:
+            'Entra issuer must point to a single tenant, not common, organizations, or consumers.',
+        });
+      }
+    }),
   clientId: z.string().trim().min(1).max(300),
-  domain: z.string().trim().toLowerCase().max(253),
+  domain: z
+    .string()
+    .trim()
+    .toLowerCase()
+    .min(1)
+    .max(253)
+    .regex(DOMAIN_RE, 'Domain must be a valid hostname.'),
 });
 
 export async function createSsoBinding(
@@ -76,6 +107,7 @@ export async function setSsoBindingEnabled(
 ): Promise<SsoBindingRow> {
   const ctx = requireTenantContext();
   requirePermission(subjectFromContext(ctx), 'tenant:configure');
+  if (!isUuid(id)) throw new AuthorizationError('POLICY_DENIED');
   const scope = currentScope();
   const rows = await scope.db
     .select()

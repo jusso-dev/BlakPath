@@ -75,9 +75,26 @@ describe('SSO bindings', () => {
     expectAuditedInTransaction('admin.settings_updated');
   });
 
-  it('rejects an issuer that is not a URL', async () => {
+  it('rejects an issuer that is not a safe public HTTPS URL or uses multi-tenant Entra', async () => {
+    for (const badIssuer of [
+      'not-a-url',
+      'http://login.example/tenant',
+      'https://169.254.169.254/latest/meta-data',
+      'https://10.0.0.1/tenant',
+      'https://metadata.google.internal/tenant',
+      'https://login.microsoftonline.com/common/v2.0',
+      'https://login.microsoftonline.com/organizations/v2.0',
+      'https://login.microsoftonline.com/consumers/v2.0',
+    ]) {
+      await expect(
+        asAdmin(() => createSsoBinding({ ...input, issuer: badIssuer })),
+      ).rejects.toThrow();
+    }
     await expect(
-      asAdmin(() => createSsoBinding({ ...input, issuer: 'not-a-url' })),
+      asAdmin(() => createSsoBinding({ ...input, domain: '' })),
+    ).rejects.toThrow();
+    await expect(
+      asAdmin(() => createSsoBinding({ ...input, domain: 'not a domain' })),
     ).rejects.toThrow();
     expect(script.ops).toEqual([]);
   });
@@ -115,6 +132,13 @@ describe('SSO bindings', () => {
       enabled: false,
     });
     expect(script.ops).toEqual(['select', 'update']);
+  });
+
+  it('rejects a malformed binding id without querying the database', async () => {
+    await expect(
+      asAdmin(() => setSsoBindingEnabled('not-a-uuid', false)),
+    ).rejects.toBeInstanceOf(AuthorizationError);
+    expect(script.ops).toEqual([]);
   });
 
   it('refuses a binding row from another organisation', async () => {

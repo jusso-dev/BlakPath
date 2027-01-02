@@ -169,9 +169,12 @@ export function SsoPanel({ items }: { items: readonly SsoProviderItem[] }) {
                       setError(null);
                       setMessage(null);
                       try {
-                        await staffJson(`/api/sso/providers/${item.id}`, 'PATCH', {
-                          enabled: !item.enabled,
-                        });
+                        await staffJson(
+                          `/api/sso/providers/${item.id}`,
+                          'PATCH',
+                          { enabled: !item.enabled },
+                          () => stepUp.request(),
+                        );
                         setMessage(
                           item.enabled
                             ? `${item.providerKey} turned off.`
@@ -179,12 +182,13 @@ export function SsoPanel({ items }: { items: readonly SsoProviderItem[] }) {
                         );
                         router.refresh();
                       } catch (caught) {
+                        const detail = caught instanceof Error ? caught.message : null;
                         setError(
                           item.enabled
-                            ? caught instanceof Error
-                              ? caught.message
-                              : 'That could not be saved.'
-                            : 'That connection could not be enabled. The email domain must already be verified for this organisation.',
+                            ? (detail ?? 'That could not be saved.')
+                            : detail?.startsWith('Confirm it is you')
+                              ? detail
+                              : 'That connection could not be enabled. The email domain must already be verified for this organisation.',
                         );
                       } finally {
                         setBusy(null);

@@ -208,4 +208,22 @@ describe('SCIM provisioning', () => {
     );
     expectAuditedInTransaction('membership.reinstated');
   });
+
+  it('rejects malformed credential ids before touching the database', async () => {
+    const { revokeScimCredential, rotateScimCredential } =
+      await import('@/domains/scim/credentials');
+    const { runWithTenantContext } = await import('@/lib/tenancy/context');
+    const { tenantContext } = await import('./helpers/tenant');
+    await expect(
+      runWithTenantContext(tenantContext(['tenant:configure']), () =>
+        revokeScimCredential('not-a-uuid'),
+      ),
+    ).rejects.toBeInstanceOf(AuthorizationError);
+    await expect(
+      runWithTenantContext(tenantContext(['tenant:configure']), () =>
+        rotateScimCredential('not-a-uuid'),
+      ),
+    ).rejects.toBeInstanceOf(AuthorizationError);
+    expect(script.ops).toEqual([]);
+  });
 });

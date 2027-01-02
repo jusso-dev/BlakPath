@@ -1,4 +1,4 @@
-import { and, eq, inArray } from 'drizzle-orm';
+import { and, eq, inArray, isNull, or } from 'drizzle-orm';
 import { uuidv7 } from 'uuidv7';
 import { db, type Database } from '@/db/client';
 import {
@@ -151,11 +151,27 @@ async function auditRefusedReinstatement(
   });
 }
 
-/** Sessions are not tenant-scoped, so ending access also ends the user's cookies. */
-async function deleteUserSessions(tx: DbTx, userId: string): Promise<string[]> {
+/**
+ * End the user's sessions scoped to this organisation so another tenant's
+ * active session is never terminated or recorded in this tenant's audit trail.
+ * Unbound sessions (where no organisation is selected yet) are also cleared
+ * when access is newly suspended or revoked.
+ */
+async function deleteUserSessions(
+  tx: DbTx,
+  organisationId: string,
+  userId: string,
+  includeUnbound = true,
+): Promise<string[]> {
+  const scopeFilter = includeUnbound
+    ? or(
+        eq(sessions.activeOrganisationId, organisationId),
+        isNull(sessions.activeOrganisationId),
+      )
+    : eq(sessions.activeOrganisationId, organisationId);
   const removed = await tx
     .delete(sessions)
-    .where(eq(sessions.userId, userId))
+    .where(and(eq(sessions.userId, userId), scopeFilter))
     .returning({ id: sessions.id });
   return removed.map((row) => row.id);
 }
@@ -389,7 +405,14 @@ export async function provisionScimUser(
       auth.allowOrganisationAdmin,
     );
     const revokedSessionIds =
-      nextStatus === 'suspended' ? await deleteUserSessions(tx, userId) : [];
+      nextStatus === 'suspended'
+        ? await deleteUserSessions(
+            tx,
+            organisationId,
+            userId,
+            !existing || existing.status !== 'suspended',
+          )
+        : [];
 
     await auditRoleChanges(tx, organisationId, membershipId, auth.credentialId, changes);
     await auditSessionRevokes(tx, organisationId, revokedSessionIds);
@@ -469,7 +492,8 @@ export async function setScimUserActive(
       throw new AuthorizationError('POLICY_DENIED');
     }
 
-    // Directory delete is final, so suspending a removed person only ends sessions.
+    // Directory delete is final, so suspending a removed person only ends
+    // sessions scoped to this organisation.
     const changed = membership.status !== 'revoked' && membership.status !== nextStatus;
     if (changed) {
       await tx
@@ -480,7 +504,9 @@ export async function setScimUserActive(
       // an administrator has sent since.
       await withdrawPendingInvitations(tx, auth.organisationId, userId, SCIM_ACTOR);
     }
-    const revokedSessionIds = active ? [] : await deleteUserSessions(tx, userId);
+    const revokedSessionIds = active
+      ? []
+      : await deleteUserSessions(tx, auth.organisationId, userId, changed);
     await auditSessionRevokes(tx, auth.organisationId, revokedSessionIds);
     if (changed) {
       await recordAudit(
@@ -506,7 +532,8 @@ export async function setScimUserActive(
 
 /**
  * Directory delete. The membership row is kept and marked revoked so a later
- * provision cannot restore it. Sessions for that user are deleted.
+ * provision cannot restore it. Sessions for that user in this organisation are
+ * deleted.
  */
 export async function revokeScimUser(
   auth: ScimPrincipal,
@@ -526,7 +553,8 @@ export async function revokeScimUser(
       throw new AuthorizationError('POLICY_DENIED');
     }
 
-    if (membership.status !== 'revoked') {
+    const changed = membership.status !== 'revoked';
+    if (changed) {
       await tx
         .update(memberships)
         .set({ status: 'revoked' })
@@ -535,9 +563,14 @@ export async function revokeScimUser(
       // an administrator has sent since.
       await withdrawPendingInvitations(tx, auth.organisationId, userId, SCIM_ACTOR);
     }
-    const revokedSessionIds = await deleteUserSessions(tx, userId);
+    const revokedSessionIds = await deleteUserSessions(
+      tx,
+      auth.organisationId,
+      userId,
+      changed,
+    );
     await auditSessionRevokes(tx, auth.organisationId, revokedSessionIds);
-    if (membership.status !== 'revoked') {
+    if (changed) {
       await recordAudit(
         {
           action: 'membership.revoked',

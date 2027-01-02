@@ -85,8 +85,11 @@ export function StepUpDialog({
           backupCode: useBackup ? code.trim() || undefined : undefined,
         }),
       });
-      const data = (await response.json().catch(() => ({}))) as { code?: string };
-      if (response.ok) {
+      const data = (await response.json().catch(() => ({}))) as {
+        ok?: boolean;
+        code?: string;
+      };
+      if (response.ok && data.ok === true) {
         onFinish(true);
         return;
       }
@@ -97,6 +100,14 @@ export function StepUpDialog({
       if (data.code === 'TOTP_REQUIRED') {
         setNeedsCode(true);
         setError('Enter the code from your authenticator, or a backup code.');
+        return;
+      }
+      if (data.code === 'PASSKEY_REQUIRED') {
+        setError('Use your passkey to confirm it’s you.');
+        return;
+      }
+      if (data.code === 'ACCOUNT_TEMPORARILY_LOCKED' || response.status === 429) {
+        setError('Too many failed attempts. Wait a few minutes before trying again.');
         return;
       }
       setError('That did not match. Try again.');

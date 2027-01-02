@@ -1,9 +1,13 @@
 import { APIError, createAuthEndpoint, sessionMiddleware } from 'better-auth/api';
 import { deleteSessionCookie, setSessionCookie } from 'better-auth/cookies';
 import { symmetricDecrypt, symmetricEncrypt } from 'better-auth/crypto';
+import { and, eq, isNull, lte, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
+import { db } from '@/db/client';
+import { passkeys, twoFactors } from '@/db/schema';
 import { recordPlatformAudit } from '@/domains/audit/service';
 import { logger } from '@/lib/observability/logger';
+import { TOTP_ACCOUNT_LOCKOUT } from './plugins';
 import { enforceStaffSessionLifetime } from './staff-session';
 import { matchBackupCode, totpMatches } from './totp';
 
@@ -18,7 +22,9 @@ type AuthEndpointContext = Parameters<typeof setSessionCookie>[0];
  * is set.
  *
  * A passkey uses the browser WebAuthn flow plus the prepare/complete routes,
- * which restore the active organisation for the same user.
+ * which restore the active organisation for the same user. Users who have a
+ * passkey enrolled without a verified authenticator app must use that passkey
+ * and cannot bypass MFA with a password alone.
  */
 
 const bodySchema = z.object({
@@ -47,6 +53,8 @@ interface TwoFactorRow {
   id: string;
   secret: string;
   backupCodes: string;
+  failedVerificationCount: number;
+  lockedUntil: Date | null;
 }
 
 interface SessionAdapter {
@@ -58,19 +66,6 @@ interface SessionAdapter {
   ) => Promise<{ id: string; token: string } | null>;
   deleteSession: (token: string) => Promise<void>;
   findAccounts: (userId: string) => Promise<CredentialAccount[]>;
-}
-
-interface FactorAdapter {
-  findOne: (input: {
-    model: string;
-    where: Array<{ field: string; value: string }>;
-  }) => Promise<TwoFactorRow | null>;
-  incrementOne: (input: {
-    model: string;
-    where: Array<{ field: string; value: string }>;
-    increment: Record<string, number>;
-    set: { backupCodes: string };
-  }) => Promise<unknown>;
 }
 
 function asDate(value: Date | string | undefined, fallback: Date): Date {
@@ -103,34 +98,108 @@ async function readBackupCodes(
 }
 
 async function consumeBackupCode(
-  adapter: FactorAdapter,
   row: TwoFactorRow,
   provided: string,
   key: Parameters<typeof symmetricEncrypt>[0]['key'],
-): Promise<boolean> {
+  now: Date,
+): Promise<'matched' | 'not_matched' | 'locked'> {
   const codes = await readBackupCodes(row.backupCodes, key);
-  if (!codes) return false;
+  if (!codes) return 'not_matched';
   const index = matchBackupCode(codes, provided.trim());
-  if (index < 0) return false;
+  if (index < 0) return 'not_matched';
   const remaining = codes.filter((_, i) => i !== index);
   const backupCodes = await symmetricEncrypt({
     key,
     data: JSON.stringify(remaining),
   });
-  const updated = await adapter.incrementOne({
-    model: 'twoFactor',
-    where: [
-      { field: 'id', value: row.id },
-      { field: 'backupCodes', value: row.backupCodes },
-    ],
-    increment: {},
-    set: { backupCodes },
-  });
+  const [updated] = await db
+    .update(twoFactors)
+    .set({
+      backupCodes,
+      failedVerificationCount: 0,
+      lockedUntil: null,
+    })
+    .where(
+      and(
+        eq(twoFactors.id, row.id),
+        eq(twoFactors.backupCodes, row.backupCodes),
+        or(isNull(twoFactors.lockedUntil), lte(twoFactors.lockedUntil, now)),
+      ),
+    )
+    .returning({ id: twoFactors.id });
+  if (updated) return 'matched';
+  const [latest] = await db
+    .select({ lockedUntil: twoFactors.lockedUntil })
+    .from(twoFactors)
+    .where(eq(twoFactors.id, row.id))
+    .limit(1);
+  if (latest?.lockedUntil && latest.lockedUntil.getTime() > now.getTime()) {
+    return 'locked';
+  }
+  return 'not_matched';
+}
+
+async function resetTwoFactorLockout(id: string, now: Date): Promise<boolean> {
+  const [updated] = await db
+    .update(twoFactors)
+    .set({ failedVerificationCount: 0, lockedUntil: null })
+    .where(
+      and(
+        eq(twoFactors.id, id),
+        or(isNull(twoFactors.lockedUntil), lte(twoFactors.lockedUntil, now)),
+      ),
+    )
+    .returning({ id: twoFactors.id });
   return Boolean(updated);
 }
 
-function failed(code: 'REAUTH_FAILED' | 'TOTP_REQUIRED' | 'SESSION_EXPIRED') {
-  return { ok: false as const, code };
+/**
+ * Increment the shared second-factor failure counter on the `two_factors` row
+ * and lock the factor when `TOTP_ACCOUNT_LOCKOUT.maxFailedAttempts` is reached.
+ * Returns true if the row was already locked before this attempt.
+ */
+async function recordTwoFactorFailure(id: string, now: Date): Promise<boolean> {
+  const nowIso = now.toISOString();
+  const lockUntilIso = new Date(
+    now.getTime() + TOTP_ACCOUNT_LOCKOUT.durationSeconds * 1000,
+  ).toISOString();
+  const maxAttempts = TOTP_ACCOUNT_LOCKOUT.maxFailedAttempts;
+  const nextCount = sql<number>`CASE WHEN ${twoFactors.lockedUntil} IS NOT NULL AND ${twoFactors.lockedUntil} <= ${nowIso}::timestamptz THEN 1 ELSE ${twoFactors.failedVerificationCount} + 1 END`;
+  const [updated] = await db
+    .update(twoFactors)
+    .set({
+      failedVerificationCount: nextCount,
+      lockedUntil: sql<Date | null>`CASE WHEN (${nextCount}) >= ${maxAttempts}::integer THEN ${lockUntilIso}::timestamptz ELSE NULL::timestamptz END`,
+    })
+    .where(
+      and(
+        eq(twoFactors.id, id),
+        or(isNull(twoFactors.lockedUntil), lte(twoFactors.lockedUntil, now)),
+      ),
+    )
+    .returning({ id: twoFactors.id });
+  return !updated;
+}
+
+type StepUpErrorCode =
+  | 'REAUTH_FAILED'
+  | 'TOTP_REQUIRED'
+  | 'PASSKEY_REQUIRED'
+  | 'ACCOUNT_TEMPORARILY_LOCKED'
+  | 'SESSION_EXPIRED';
+
+type StepUpErrorBody = { ok: false; code: StepUpErrorCode };
+
+function failResponse(
+  ctx: {
+    setStatus: (status: 401 | 429) => void;
+    json: (body: StepUpErrorBody) => Promise<StepUpErrorBody>;
+  },
+  code: StepUpErrorCode,
+  status: 401 | 429 = 401,
+) {
+  ctx.setStatus(status);
+  return ctx.json({ ok: false, code });
 }
 
 export const stepUp = () => {
@@ -164,7 +233,7 @@ export const stepUp = () => {
             });
             if (lifetime === 'expired') {
               deleteSessionCookie(ctx as AuthEndpointContext);
-              return ctx.json(failed('SESSION_EXPIRED'), { status: 401 });
+              return failResponse(ctx, 'SESSION_EXPIRED', 401);
             }
           }
 
@@ -187,43 +256,87 @@ export const stepUp = () => {
           }
           if (!passwordOk) {
             await audit(current, 'failure');
-            return ctx.json(failed('REAUTH_FAILED'), { status: 401 });
+            return failResponse(ctx, 'REAUTH_FAILED', 401);
           }
 
-          const factors = ctx.context.adapter as unknown as FactorAdapter;
-          const twoFactor = await factors.findOne({
-            model: 'twoFactor',
-            where: [{ field: 'userId', value: current.user.id }],
-          });
+          const [twoFactor] = await db
+            .select({
+              id: twoFactors.id,
+              secret: twoFactors.secret,
+              backupCodes: twoFactors.backupCodes,
+              failedVerificationCount: twoFactors.failedVerificationCount,
+              lockedUntil: twoFactors.lockedUntil,
+            })
+            .from(twoFactors)
+            .where(
+              and(eq(twoFactors.userId, current.user.id), eq(twoFactors.verified, true)),
+            )
+            .limit(1);
+
           if (twoFactor) {
+            const now = new Date();
+            if (
+              twoFactor.lockedUntil &&
+              twoFactor.lockedUntil.getTime() > now.getTime()
+            ) {
+              await audit(current, 'failure');
+              return failResponse(ctx, 'ACCOUNT_TEMPORARILY_LOCKED', 429);
+            }
+
             const totpCode = ctx.body.totpCode?.trim();
             const backupCode = ctx.body.backupCode?.trim();
             if (!totpCode && !backupCode) {
-              return ctx.json(failed('TOTP_REQUIRED'), { status: 401 });
+              return failResponse(ctx, 'TOTP_REQUIRED', 401);
             }
             let factorOk = false;
+            let lockedConcurrently = false;
             if (totpCode) {
               try {
                 const secret = await symmetricDecrypt({
                   key: ctx.context.secretConfig,
                   data: twoFactor.secret,
                 });
-                factorOk = totpMatches(secret, totpCode);
+                if (totpMatches(secret, totpCode, now.getTime())) {
+                  if (await resetTwoFactorLockout(twoFactor.id, now)) {
+                    factorOk = true;
+                  } else {
+                    lockedConcurrently = true;
+                  }
+                }
               } catch {
                 factorOk = false;
               }
             }
-            if (!factorOk && backupCode) {
-              factorOk = await consumeBackupCode(
-                factors,
+            if (!factorOk && !lockedConcurrently && backupCode) {
+              const result = await consumeBackupCode(
                 twoFactor,
                 backupCode,
                 ctx.context.secretConfig,
+                now,
               );
+              if (result === 'matched') factorOk = true;
+              if (result === 'locked') lockedConcurrently = true;
+            }
+            if (lockedConcurrently) {
+              await audit(current, 'failure');
+              return failResponse(ctx, 'ACCOUNT_TEMPORARILY_LOCKED', 429);
             }
             if (!factorOk) {
+              const alreadyLocked = await recordTwoFactorFailure(twoFactor.id, now);
               await audit(current, 'failure');
-              return ctx.json(failed('REAUTH_FAILED'), { status: 401 });
+              if (alreadyLocked) {
+                return failResponse(ctx, 'ACCOUNT_TEMPORARILY_LOCKED', 429);
+              }
+              return failResponse(ctx, 'REAUTH_FAILED', 401);
+            }
+          } else {
+            const [enrolledPasskey] = await db
+              .select({ id: passkeys.id })
+              .from(passkeys)
+              .where(eq(passkeys.userId, current.user.id))
+              .limit(1);
+            if (enrolledPasskey) {
+              return failResponse(ctx, 'PASSKEY_REQUIRED', 401);
             }
           }
 
@@ -247,7 +360,7 @@ export const stepUp = () => {
             if (minted?.token) {
               await accounts.deleteSession(minted.token).catch(() => undefined);
             }
-            return ctx.json(failed('REAUTH_FAILED'), { status: 401 });
+            return failResponse(ctx, 'REAUTH_FAILED', 401);
           }
 
           await audit(current, 'success', minted.id);
