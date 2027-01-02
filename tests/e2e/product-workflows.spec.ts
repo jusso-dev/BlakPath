@@ -67,7 +67,7 @@ test('staff can import, view and export a committee meeting', async ({ page }) =
     mimeType: 'text/calendar',
     buffer: Buffer.from(ics),
   });
-  await expect(page.getByRole('status')).toHaveText('Imported 1 meeting(s).');
+  await expect(page.getByRole('status')).toHaveText('Imported 1 meeting.');
 
   await page.reload();
   await expect(page.getByText(title, { exact: false })).toBeVisible();

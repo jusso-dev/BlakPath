@@ -45,3 +45,13 @@ infra/k8s/**/secret.yaml
 
 # otel / observability local
 /.otel
+
+# Go backend & React frontend build artifacts
+/backend/bin/
+/backend/server
+/backend/worker
+/frontend/node_modules/
+/frontend/dist/
+/frontend/.vite/
+
+
