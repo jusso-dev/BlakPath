@@ -1,9 +1,14 @@
+import { Download, Trash2 } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { StepUpDialog, useStepUp } from '@/components/auth/step-up-dialog';
 import { RequestGuidance } from '@/components/staff-tools/rights-request-guidance';
 import {
   RightsRequestCallError,
   callRightsRequests,
+  downloadRightsRequestBundle,
+  executeRightsRequestErasure,
   focusFirstError,
+  type RightsErasureResult,
 } from '@/components/staff-tools/rights-request-call';
 import {
   DueBadge,
@@ -345,7 +350,13 @@ export function RightsRequestDetailPanel({
   onClose: () => void;
 }) {
   const headingRef = useRef<HTMLHeadingElement>(null);
+  const stepUp = useStepUp();
   const [busy, setBusy] = useState(false);
+  const [actionBusy, setActionBusy] = useState<'bundle' | 'erasure' | null>(null);
+  const [includeDeceasedNames, setIncludeDeceasedNames] = useState(false);
+  const [confirmErasure, setConfirmErasure] = useState(false);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [erasureResult, setErasureResult] = useState<RightsErasureResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const errorRef = useRef<HTMLDivElement>(null);
 
@@ -363,6 +374,7 @@ export function RightsRequestDetailPanel({
     void (async () => {
       setBusy(true);
       setError(null);
+      setActionNotice(null);
       try {
         const updated = await callRightsRequests(`/${request.id}${path}`, {
           ...body,
@@ -385,14 +397,70 @@ export function RightsRequestDetailPanel({
     })();
   };
 
+  async function handleDownloadBundle() {
+    setActionBusy('bundle');
+    setError(null);
+    setActionNotice(null);
+    try {
+      const { filename } = await downloadRightsRequestBundle(request.id, {
+        includeDeceasedNames,
+        reauthenticate: () => stepUp.request(),
+      });
+      setActionNotice(
+        `Subject access bundle (${filename}) downloaded and recorded in the audit trail.`,
+      );
+    } catch (caught) {
+      setError(
+        caught instanceof Error
+          ? caught.message
+          : 'The subject bundle could not be downloaded.',
+      );
+    } finally {
+      setActionBusy(null);
+    }
+  }
+
+  async function handleExecuteErasure() {
+    setActionBusy('erasure');
+    setError(null);
+    setActionNotice(null);
+    try {
+      const result = await executeRightsRequestErasure(request.id, {
+        reauthenticate: () => stepUp.request(),
+      });
+      setErasureResult(result);
+      setConfirmErasure(false);
+      setActionNotice(
+        `Personal information anonymised (${result.evidenceAnonymised} evidence, ${result.formResponsesAnonymised} form responses, ${result.familyLinksAnonymised} family links) and recorded in the audit trail.`,
+      );
+    } catch (caught) {
+      setConfirmErasure(false);
+      setError(
+        caught instanceof Error
+          ? caught.message
+          : 'Erasure could not be executed for this request.',
+      );
+    } finally {
+      setActionBusy(null);
+    }
+  }
+
   const open = request.nextStatuses.length > 0;
   const extended = request.originalDueOn !== request.dueOn;
+  const anyBusy = busy || actionBusy !== null;
+  const canDownloadBundle =
+    request.requestType === 'access' &&
+    Boolean(request.applicationId || request.clientId);
+  const canExecuteErasure =
+    request.requestType === 'erasure' && open && Boolean(request.applicationId);
+  const displayNotice = actionNotice ?? notice;
 
   return (
     <section
       aria-labelledby="rights-detail-heading"
       className="border-border grid gap-6 rounded-lg border p-4 sm:p-6"
     >
+      <StepUpDialog open={stepUp.open} onFinish={stepUp.finish} />
       <div className="grid gap-3">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <h2
@@ -419,12 +487,12 @@ export function RightsRequestDetailPanel({
           tabIndex={-1}
           role="alert"
           tone="destructive"
-          title="Request not updated"
+          title="Action not completed"
         >
           {error}
         </Alert>
       ) : null}
-      {notice && !error ? <Alert tone="success">{notice}</Alert> : null}
+      {displayNotice && !error ? <Alert tone="success">{displayNotice}</Alert> : null}
 
       <dl className="grid gap-3">
         <DetailRow term="Received">{formatCalendarDate(request.receivedOn)}</DetailRow>
@@ -463,11 +531,113 @@ export function RightsRequestDetailPanel({
 
       <RequestGuidance request={request} />
 
+      {canDownloadBundle ? (
+        <section
+          aria-labelledby="rights-bundle-heading"
+          className="border-border grid justify-items-start gap-3 rounded-md border p-4"
+        >
+          <h3 id="rights-bundle-heading" className="text-sm font-semibold">
+            Subject access bundle (APP 12)
+          </h3>
+          <p className="text-muted-foreground text-sm">
+            Compiles the person’s records across covered tables into an audited PDF.
+            Internal staff-only notes and committee deliberations are excluded.
+          </p>
+          <label className="flex items-start gap-2 text-sm">
+            <input
+              type="checkbox"
+              className="mt-1 size-4 rounded border"
+              checked={includeDeceasedNames}
+              disabled={anyBusy}
+              onChange={(event) => setIncludeDeceasedNames(event.target.checked)}
+            />
+            <span>
+              Include deceased relative names in family links (withheld by default for
+              cultural safety)
+            </span>
+          </label>
+          <Button
+            type="button"
+            variant="outline"
+            disabled={anyBusy}
+            onClick={() => void handleDownloadBundle()}
+          >
+            <Download aria-hidden="true" />
+            {actionBusy === 'bundle' ? 'Preparing PDF…' : 'Download subject bundle (PDF)'}
+          </Button>
+        </section>
+      ) : null}
+
+      {canExecuteErasure ? (
+        <section
+          aria-labelledby="rights-erasure-heading"
+          className="border-border grid justify-items-start gap-3 rounded-md border p-4"
+        >
+          <h3 id="rights-erasure-heading" className="text-sm font-semibold">
+            Guarded erasure
+          </h3>
+          <p className="text-muted-foreground text-sm">
+            Anonymises personal information on the linked draft case. Official records and
+            rows under an active legal hold are preserved and will refuse erasure.
+          </p>
+          {!confirmErasure ? (
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={anyBusy || erasureResult !== null}
+              onClick={() => {
+                setError(null);
+                setConfirmErasure(true);
+              }}
+            >
+              <Trash2 aria-hidden="true" />
+              {erasureResult ? 'Erasure executed' : 'Execute erasure'}
+            </Button>
+          ) : (
+            <div
+              role="region"
+              aria-labelledby="rights-erasure-confirm-heading"
+              className="grid w-full gap-3"
+            >
+              <Alert tone="warning" title="Confirm erasure">
+                <p id="rights-erasure-confirm-heading">
+                  This action permanently anonymises personal information on the linked
+                  application, evidence metadata, form responses, and family links.
+                  Official records (decided cases, finalised decisions, or issued
+                  certificates) and any rows under an active legal hold are preserved and
+                  cannot be erased.
+                </p>
+              </Alert>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  type="button"
+                  variant="destructive"
+                  disabled={anyBusy}
+                  onClick={() => void handleExecuteErasure()}
+                >
+                  {actionBusy === 'erasure'
+                    ? 'Executing erasure…'
+                    : 'Confirm and execute erasure'}
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={anyBusy}
+                  onClick={() => setConfirmErasure(false)}
+                >
+                  Cancel
+                </Button>
+              </div>
+            </div>
+          )}
+        </section>
+      ) : null}
+
       {request.status === 'received' ? (
         <div className="grid justify-items-start gap-2">
           <Button
             type="button"
-            disabled={busy}
+            disabled={anyBusy}
             onClick={() =>
               run('/transition', { to: 'in_progress' }, 'Request marked as in progress.')
             }
@@ -483,7 +653,7 @@ export function RightsRequestDetailPanel({
         <OutcomeForm
           key={`outcome-${request.version}`}
           request={request}
-          busy={busy}
+          busy={anyBusy}
           run={run}
         />
       ) : null}
@@ -492,7 +662,7 @@ export function RightsRequestDetailPanel({
           key={`extend-${request.version}`}
           request={request}
           today={today}
-          busy={busy}
+          busy={anyBusy}
           run={run}
         />
       ) : null}

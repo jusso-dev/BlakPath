@@ -112,7 +112,12 @@ func (h *Handler) handleListWebhooks(w http.ResponseWriter, r *http.Request) {
 		middleware.WriteError(w, r, err)
 		return
 	}
-	rows, err := h.pool.Query(ctx,
+	scope, err := db.ScopeFromContext(ctx, h.pool)
+	if err != nil {
+		middleware.WriteError(w, r, err)
+		return
+	}
+	rows, err := scope.Query(ctx,
 		`SELECT id, organisation_id, url, events, active, created_by_user_id, created_at, updated_at, deleted_at
 		 FROM webhook_endpoints
 		 WHERE organisation_id = $1 AND deleted_at IS NULL
@@ -447,8 +452,7 @@ func listWebhookDeliveries(ctx context.Context, q webhookRowsQuerier, orgID, end
 // GET /api/webhooks/{id}/deliveries — list recent deliveries for an endpoint (bounded).
 func (h *Handler) handleListWebhookDeliveries(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	tc, err := requirePerm(ctx, string(permissions.PermTenantConfigure))
-	if err != nil {
+	if _, err := requirePerm(ctx, string(permissions.PermTenantConfigure)); err != nil {
 		middleware.WriteError(w, r, err)
 		return
 	}
@@ -458,8 +462,13 @@ func (h *Handler) handleListWebhookDeliveries(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	scope, err := db.ScopeFromContext(ctx, h.pool)
+	if err != nil {
+		middleware.WriteError(w, r, err)
+		return
+	}
 	limit := parseWebhookDeliveriesLimit(r.URL.Query().Get("limit"))
-	items, err := listWebhookDeliveries(ctx, h.pool, tc.OrganisationID, endpointID, limit)
+	items, err := listWebhookDeliveries(ctx, scope, scope.OrgID, endpointID, limit)
 	if err != nil {
 		middleware.WriteError(w, r, err)
 		return
@@ -482,8 +491,14 @@ func (h *Handler) handleRedeliverWebhook(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	scope, err := db.ScopeFromContext(ctx, h.pool)
+	if err != nil {
+		middleware.WriteError(w, r, err)
+		return
+	}
+
 	var existingEndpointID string
-	err = h.pool.QueryRow(ctx,
+	err = scope.QueryRow(ctx,
 		`SELECT id FROM webhook_endpoints
 		 WHERE organisation_id = $1 AND id = $2 AND active = true AND deleted_at IS NULL
 		 LIMIT 1`,
@@ -498,11 +513,6 @@ func (h *Handler) handleRedeliverWebhook(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	scope, err := db.ScopeFromContext(ctx, h.pool)
-	if err != nil {
-		middleware.WriteError(w, r, err)
-		return
-	}
 	tx, err := scope.Begin(ctx)
 	if err != nil {
 		middleware.WriteError(w, r, err)
@@ -576,7 +586,8 @@ func EmitWebhookEvent(ctx context.Context, pool *pgxpool.Pool, enqueuer WebhookE
 	if correlationID == "" {
 		correlationID = db.NewUUIDv7()
 	}
-	rows, err := pool.Query(ctx,
+	scope := db.ScopeFor(pool, orgID)
+	rows, err := scope.Query(ctx,
 		`SELECT id, events FROM webhook_endpoints
 		 WHERE organisation_id = $1 AND active = true AND deleted_at IS NULL`,
 		orgID,
@@ -623,7 +634,7 @@ func EmitWebhookEvent(ctx context.Context, pool *pgxpool.Pool, enqueuer WebhookE
 			continue
 		}
 		deliveryID := db.NewUUIDv7()
-		if _, err := pool.Exec(ctx,
+		if _, err := scope.Exec(ctx,
 			`INSERT INTO webhook_deliveries (id, organisation_id, endpoint_id, event, payload, status)
 			 VALUES ($1, $2, $3, $4, $5::jsonb, 'pending')`,
 			deliveryID, orgID, ep.id, event, string(payloadJSON),

@@ -72,7 +72,7 @@ func (s *Service) EvictOrganisation(orgID string) {
 // LoadKeyRow reads the organisation_keys row for orgID. Returns (nil, nil) if none exists.
 func (s *Service) LoadKeyRow(ctx context.Context, orgID string) (*KeyRow, error) {
 	var row KeyRow
-	err := s.pool.QueryRow(ctx, `
+	err := db.ScopeFor(s.pool, orgID).QueryRow(ctx, `
 		SELECT id, organisation_id, custody_mode, kms_key_arn, key_version,
 		       previous_kms_key_arn, previous_key_version, status, blind_index_wrapped_dek
 		FROM organisation_keys
@@ -265,7 +265,7 @@ func (s *Service) BlindIndexKey(ctx context.Context, orgID string) ([]byte, erro
 		return nil, err
 	}
 	wrappedB64 := base64.StdEncoding.EncodeToString(gen.CiphertextBlob)
-	tag, err := s.pool.Exec(ctx, `
+	tag, err := db.ScopeFor(s.pool, orgID).Exec(ctx, `
 		UPDATE organisation_keys
 		SET blind_index_wrapped_dek = $1, updated_at = now()
 		WHERE organisation_id = $2 AND blind_index_wrapped_dek IS NULL

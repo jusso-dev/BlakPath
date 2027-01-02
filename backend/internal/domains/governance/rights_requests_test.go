@@ -613,3 +613,169 @@ func TestRightsRequestsFullLifecycleSubjectBundleErasureAndCrossTenantIntegratio
 		t.Fatalf("expected 2 erasure_refused + 1 erasure_executed audit rows, got refused=%d exec=%d", refusedAudit, execAudit)
 	}
 }
+
+func TestRightsRequestHTTPBundleAndErasureIntegration(t *testing.T) {
+	env := setupGovernanceEnv(t)
+	ctx := context.Background()
+	today := env.handler.todayCalendarDate()
+
+	// Seed a second organisation + actor to verify cross-tenant HTTP refusal.
+	orgB := db.NewUUIDv7()
+	userB := db.NewUUIDv7()
+	roleB := db.NewUUIDv7()
+	memB := db.NewUUIDv7()
+	sessB := db.NewUUIDv7()
+	tokB := "gov-rr-http-orgb-" + sessB
+	if _, err := env.pool.Exec(ctx, `INSERT INTO organisations (id, legal_name, slug, status) VALUES ($1, 'Foreign HTTP Org', $2, 'active')`, orgB, "rr-http-b-"+orgB[len(orgB)-8:]); err != nil {
+		t.Fatalf("insert orgB: %v", err)
+	}
+	if _, err := env.pool.Exec(ctx, `INSERT INTO users (id, name, email, email_verified) VALUES ($1, 'Foreign HTTP Admin', $2, true)`, userB, "foreign-http-"+userB[len(userB)-8:]+"@example.test"); err != nil {
+		t.Fatalf("insert userB: %v", err)
+	}
+	if _, err := env.pool.Exec(ctx, `INSERT INTO passkeys (id, user_id, credential_id, public_key, counter) VALUES ($1, $2, $3, 'pk', 0)`, db.NewUUIDv7(), userB, "cred-http-"+userB); err != nil {
+		t.Fatalf("insert passkeyB: %v", err)
+	}
+	if _, err := env.pool.Exec(ctx, `INSERT INTO roles (id, organisation_id, slug, name, is_system) VALUES ($1, $2, 'rr-http-admin', 'rr-http-admin', false)`, roleB, orgB); err != nil {
+		t.Fatalf("insert roleB: %v", err)
+	}
+	for _, p := range []permissions.Permission{
+		permissions.PermApplicationReadAny,
+		permissions.PermClientReadAny,
+		permissions.PermReportExport,
+		permissions.PermCorrespondenceSend,
+		permissions.PermRetentionManage,
+	} {
+		_, _ = env.pool.Exec(ctx, `INSERT INTO permissions (key, category, description) VALUES ($1, 'administration', 'test') ON CONFLICT DO NOTHING`, string(p))
+		_, _ = env.pool.Exec(ctx, `INSERT INTO role_permissions (id, role_id, permission_key) VALUES ($1, $2, $3)`, db.NewUUIDv7(), roleB, string(p))
+	}
+	_, _ = env.pool.Exec(ctx, `INSERT INTO memberships (id, organisation_id, user_id, status) VALUES ($1, $2, $3, 'active')`, memB, orgB, userB)
+	_, _ = env.pool.Exec(ctx, `INSERT INTO membership_roles (id, membership_id, role_id) VALUES ($1, $2, $3)`, db.NewUUIDv7(), memB, roleB)
+	_, _ = env.pool.Exec(ctx, `
+		INSERT INTO sessions (id, token, user_id, expires_at, active_organisation_id, last_authenticated_at)
+		VALUES ($1, $2, $3, now() + interval '1 hour', $4, now())
+	`, sessB, tokB, userB, orgB)
+	t.Cleanup(func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, _ = env.pool.Exec(cleanCtx, `DELETE FROM organisations WHERE id = $1`, orgB)
+		_, _ = env.pool.Exec(cleanCtx, `DELETE FROM users WHERE id = $1`, userB)
+	})
+	orgBActor := testActor{
+		userID:    userB,
+		sessionID: sessB,
+		cookieVal: middleware.SignSessionToken(tokB, env.cfg.BetterAuthSecret),
+	}
+
+	// Seed a draft application with evidence and an access + erasure rights request.
+	appID := db.NewUUIDv7()
+	sealedName, err := env.crypto.SealField(ctx, env.orgID, "applications", "applicant_name", appID, "Talia Ngal")
+	if err != nil {
+		t.Fatalf("seal applicant_name: %v", err)
+	}
+	if _, err := env.pool.Exec(ctx, `
+		INSERT INTO applications (id, organisation_id, reference, applicant_name, status, priority)
+		VALUES ($1, $2, 'APP-2026-HTTP01', $3, 'draft', 'normal')
+	`, appID, env.orgID, sealedName); err != nil {
+		t.Fatalf("insert application: %v", err)
+	}
+	if _, err := env.pool.Exec(ctx, `
+		INSERT INTO evidence (id, organisation_id, application_id, file_name, declared_content_type, size_bytes, status)
+		VALUES ($1, $2, $3, 'talia-doc.pdf', 'application/pdf', 512, 'clean')
+	`, db.NewUUIDv7(), env.orgID, appID); err != nil {
+		t.Fatalf("insert evidence: %v", err)
+	}
+
+	// 1. Access rights request -> GET /api/rights-requests/{id}/bundle returns audited PDF.
+	accRec := env.do(&env.adminA, "POST", "/api/rights-requests", map[string]any{
+		"requestType":   "access",
+		"receivedOn":    today,
+		"applicationId": appID,
+	})
+	if accRec.Code != http.StatusCreated {
+		t.Fatalf("POST access request = %d: %s", accRec.Code, accRec.Body.String())
+	}
+	var accResp struct {
+		RightsRequest RightsRequestDetail `json:"rightsRequest"`
+	}
+	_ = json.Unmarshal(accRec.Body.Bytes(), &accResp)
+
+	bundleRec := env.do(&env.adminA, "GET", "/api/rights-requests/"+accResp.RightsRequest.ID+"/bundle", nil)
+	if bundleRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/rights-requests/{id}/bundle = %d: %s", bundleRec.Code, bundleRec.Body.String())
+	}
+	if ct := bundleRec.Header().Get("Content-Type"); ct != "application/pdf" {
+		t.Fatalf("Content-Type = %q, want application/pdf", ct)
+	}
+	if cc := bundleRec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", cc)
+	}
+	if xcto := bundleRec.Header().Get("X-Content-Type-Options"); xcto != "nosniff" {
+		t.Fatalf("X-Content-Type-Options = %q, want nosniff", xcto)
+	}
+	if cd := bundleRec.Header().Get("Content-Disposition"); !strings.Contains(cd, "subject-access-APP-2026-HTTP01.pdf") {
+		t.Fatalf("unexpected Content-Disposition = %q", cd)
+	}
+	if !bytes.HasPrefix(bundleRec.Body.Bytes(), []byte("%PDF-")) {
+		t.Fatalf("bundle response does not start with %%PDF-")
+	}
+
+	// Cross-tenant and unauthorised actors are refused on bundle download.
+	if foreignBundle := env.do(&orgBActor, "GET", "/api/rights-requests/"+accResp.RightsRequest.ID+"/bundle", nil); foreignBundle.Code != http.StatusForbidden {
+		t.Fatalf("cross-tenant GET bundle = %d, want 403", foreignBundle.Code)
+	}
+	if staffCBundle := env.do(&env.staffC, "GET", "/api/rights-requests/"+accResp.RightsRequest.ID+"/bundle", nil); staffCBundle.Code != http.StatusForbidden {
+		t.Fatalf("limited staff GET bundle = %d, want 403", staffCBundle.Code)
+	}
+
+	// 2. Erasure rights request -> blocked under legal hold, succeeds via HTTP POST after release.
+	erRec := env.do(&env.adminA, "POST", "/api/rights-requests", map[string]any{
+		"requestType":   "erasure",
+		"receivedOn":    today,
+		"applicationId": appID,
+	})
+	if erRec.Code != http.StatusCreated {
+		t.Fatalf("POST erasure request = %d: %s", erRec.Code, erRec.Body.String())
+	}
+	var erResp struct {
+		RightsRequest RightsRequestDetail `json:"rightsRequest"`
+	}
+	_ = json.Unmarshal(erRec.Body.Bytes(), &erResp)
+
+	holdRec := env.do(&env.adminA, "POST", "/api/retention/holds", map[string]any{
+		"resourceType": "application",
+		"resourceId":   appID,
+		"reason":       "Pending review",
+	})
+	if holdRec.Code != http.StatusOK {
+		t.Fatalf("POST legal hold = %d: %s", holdRec.Code, holdRec.Body.String())
+	}
+	var holdResp struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(holdRec.Body.Bytes(), &holdResp)
+
+	blockedRec := env.do(&env.adminA, "POST", "/api/rights-requests/"+erResp.RightsRequest.ID+"/erasure", nil)
+	if blockedRec.Code != http.StatusConflict || !strings.Contains(blockedRec.Body.String(), "ERASURE_BLOCKED_LEGAL_HOLD") {
+		t.Fatalf("POST erasure under legal hold = %d: %s, want 409 ERASURE_BLOCKED_LEGAL_HOLD", blockedRec.Code, blockedRec.Body.String())
+	}
+	if foreignErasure := env.do(&orgBActor, "POST", "/api/rights-requests/"+erResp.RightsRequest.ID+"/erasure", nil); foreignErasure.Code != http.StatusForbidden {
+		t.Fatalf("cross-tenant POST erasure = %d, want 403", foreignErasure.Code)
+	}
+
+	if rel := env.do(&env.adminA, "DELETE", "/api/retention/holds/"+holdResp.ID, nil); rel.Code != http.StatusOK {
+		t.Fatalf("DELETE legal hold = %d: %s", rel.Code, rel.Body.String())
+	}
+	okRec := env.do(&env.adminA, "POST", "/api/rights-requests/"+erResp.RightsRequest.ID+"/erasure", nil)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("POST erasure after hold release = %d: %s", okRec.Code, okRec.Body.String())
+	}
+	var okResp struct {
+		Erasure ErasureResult `json:"erasure"`
+	}
+	if err := json.Unmarshal(okRec.Body.Bytes(), &okResp); err != nil {
+		t.Fatalf("decode erasure response: %v", err)
+	}
+	if okResp.Erasure.ApplicationID != appID || okResp.Erasure.EvidenceAnonymised != 1 {
+		t.Fatalf("unexpected HTTP erasure result: %+v", okResp.Erasure)
+	}
+}

@@ -115,7 +115,22 @@ func NewProcessor(deps Deps) *Processor {
 	}
 	keyLoader := deps.KeyLoader
 	if keyLoader == nil && deps.Pool != nil {
-		keyLoader = PoolKeyStatusLoader(deps.Pool)
+		pool := deps.Pool
+		keyLoader = func(ctx context.Context, orgID string) (*string, error) {
+			var status string
+			err := db.ScopeFor(pool, orgID).QueryRow(
+				ctx,
+				`SELECT status FROM organisation_keys WHERE organisation_id = $1 LIMIT 1`,
+				orgID,
+			).Scan(&status)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, nil
+			}
+			if err != nil {
+				return nil, err
+			}
+			return &status, nil
+		}
 	}
 	scanFn := deps.ScanStream
 	if scanFn == nil {
@@ -392,9 +407,10 @@ func (p *Processor) recordDroppedJob(ctx context.Context, queue, taskType string
 	if res.Reason == "organisation_not_active" && db.IsUUID(res.OrganisationID) {
 		org := res.OrganisationID
 		ev.OrganisationID = &org
-	} else {
-		ev.PlatformEvent = true
+		_, _ = audit.RecordAudit(ctx, db.ScopeFor(p.pool, org), ev)
+		return
 	}
+	ev.PlatformEvent = true
 	_, _ = audit.RecordAudit(ctx, p.pool, ev)
 }
 
@@ -533,12 +549,14 @@ func (p *Processor) handleMalwareScan(ctx context.Context, task *asynq.Task) err
 		return errors.New("malware scan dependencies unavailable")
 	}
 
+	scope := db.ScopeFor(p.pool, payload.OrganisationID)
+
 	var (
 		status        string
 		quarantineKey *string
 		declaredCT    string
 	)
-	err := p.pool.QueryRow(ctx,
+	err := scope.QueryRow(ctx,
 		`SELECT status, quarantine_key, declared_content_type
 		 FROM evidence
 		 WHERE organisation_id = $1 AND id = $2 AND deleted_at IS NULL
@@ -587,7 +605,7 @@ func (p *Processor) handleMalwareScan(ctx context.Context, task *asynq.Task) err
 	role := "system"
 
 	if !verdict.Clean {
-		tx, err := p.pool.Begin(ctx)
+		tx, err := scope.Begin(ctx)
 		if err != nil {
 			return err
 		}
@@ -637,7 +655,7 @@ func (p *Processor) handleMalwareScan(ctx context.Context, task *asynq.Task) err
 		return err
 	}
 
-	tx, err := p.pool.Begin(ctx)
+	tx, err := scope.Begin(ctx)
 	if err != nil {
 		return err
 	}
@@ -674,8 +692,9 @@ func (p *Processor) handleMalwareScanSweep(ctx context.Context, task *asynq.Task
 	if p.pool == nil || p.enqueuer == nil {
 		return nil
 	}
+	scope := db.ScopeFor(p.pool, payload.OrganisationID)
 	cutoff := p.now().Add(-5 * time.Minute)
-	rows, err := p.pool.Query(ctx,
+	rows, err := scope.Query(ctx,
 		`SELECT id FROM evidence
 		 WHERE organisation_id = $1 AND status = 'quarantined' AND deleted_at IS NULL AND updated_at < $2
 		 ORDER BY updated_at ASC
@@ -695,6 +714,9 @@ func (p *Processor) handleMalwareScanSweep(ctx context.Context, task *asynq.Task
 		ids = append(ids, id)
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
 	for _, id := range ids {
 		_ = p.enqueuer.EnqueueMalwareScan(ctx, payload.OrganisationID, id, payload.CorrelationID)
 	}
@@ -715,7 +737,7 @@ func (p *Processor) handleMalwareScanDLQ(ctx context.Context, task *asynq.Task) 
 	if p.pool != nil && db.IsUUID(payload.OrganisationID) {
 		role := "worker"
 		reason := "malware_scan.retries_exhausted"
-		_, _ = audit.RecordAudit(ctx, p.pool, audit.EventInput{
+		_, _ = audit.RecordAudit(ctx, db.ScopeFor(p.pool, payload.OrganisationID), audit.EventInput{
 			Action:         "evidence.scan_failed",
 			ResourceType:   "evidence",
 			ResourceID:     &payload.EvidenceID,
@@ -755,13 +777,15 @@ func (p *Processor) handleEmail(ctx context.Context, task *asynq.Task) error {
 		return nil
 	}
 
+	scope := db.ScopeFor(p.pool, payload.OrganisationID)
+
 	var (
 		encRecipient string
 		encSubject   string
 		encText      string
 		encHTML      *string
 	)
-	err := p.pool.QueryRow(ctx,
+	err := scope.QueryRow(ctx,
 		`SELECT recipient, subject, text_body, html_body
 		 FROM correspondence_messages
 		 WHERE organisation_id = $1 AND id = $2
@@ -806,13 +830,13 @@ func (p *Processor) handleEmail(ctx context.Context, task *asynq.Task) error {
 	}
 
 	if isLetter {
-		_, _ = p.pool.Exec(ctx,
+		_, _ = scope.Exec(ctx,
 			`UPDATE correspondence_messages SET awaiting_delivery = false, updated_at = $1
 			 WHERE organisation_id = $2 AND id = $3`,
 			p.now(), payload.OrganisationID, msgID,
 		)
 	} else {
-		_, _ = p.pool.Exec(ctx,
+		_, _ = scope.Exec(ctx,
 			`DELETE FROM correspondence_messages WHERE organisation_id = $1 AND id = $2`,
 			payload.OrganisationID, msgID,
 		)
@@ -825,6 +849,7 @@ func (p *Processor) deliverInvitationEmail(ctx context.Context, payload EmailPay
 	if p.cfg != nil && p.cfg.AppURL != "" {
 		appURL = strings.TrimRight(p.cfg.AppURL, "/")
 	}
+	scope := db.ScopeFor(p.pool, payload.OrganisationID)
 
 	switch payload.Kind {
 	case "membership":
@@ -835,7 +860,7 @@ func (p *Processor) deliverInvitationEmail(ctx context.Context, payload EmailPay
 			tokenSeal []byte
 			status    string
 		)
-		err := p.pool.QueryRow(ctx,
+		err := scope.QueryRow(ctx,
 			`SELECT mi.email, o.legal_name, r.name, mi.token_seal, mi.status
 			 FROM membership_invitations mi
 			 INNER JOIN organisations o ON o.id = mi.organisation_id
@@ -858,7 +883,7 @@ func (p *Processor) deliverInvitationEmail(ctx context.Context, payload EmailPay
 		if err := p.email.Send(ctx, email.SendInput{To: toEmail, Subject: tmpl.Subject, Text: tmpl.Text}); err != nil {
 			return err
 		}
-		_, _ = p.pool.Exec(ctx,
+		_, _ = scope.Exec(ctx,
 			`UPDATE membership_invitations SET token_seal = NULL, last_sent_at = $1, updated_at = $1
 			 WHERE organisation_id = $2 AND id = $3`,
 			p.now(), payload.OrganisationID, payload.InvitationID,
@@ -873,7 +898,7 @@ func (p *Processor) deliverInvitationEmail(ctx context.Context, payload EmailPay
 			tokenSeal []byte
 			status    string
 		)
-		err := p.pool.QueryRow(ctx,
+		err := scope.QueryRow(ctx,
 			`SELECT fi.recipient_name, fi.recipient_email, f.title, fi.token_seal, fi.status
 			 FROM form_invitations fi
 			 INNER JOIN forms f ON f.id = fi.form_id
@@ -899,7 +924,7 @@ func (p *Processor) deliverInvitationEmail(ctx context.Context, payload EmailPay
 		if err := p.email.Send(ctx, email.SendInput{To: *rcptEmail, Subject: tmpl.Subject, Text: tmpl.Text}); err != nil {
 			return err
 		}
-		_, _ = p.pool.Exec(ctx,
+		_, _ = scope.Exec(ctx,
 			`UPDATE form_invitations SET token_seal = NULL, updated_at = $1
 			 WHERE organisation_id = $2 AND id = $3`,
 			p.now(), payload.OrganisationID, payload.InvitationID,
@@ -922,6 +947,7 @@ func (p *Processor) handleNotification(ctx context.Context, task *asynq.Task) er
 	if p.pool == nil || p.email == nil {
 		return errors.New("notification dependencies unavailable")
 	}
+	scope := db.ScopeFor(p.pool, payload.OrganisationID)
 
 	var (
 		userID       string
@@ -930,7 +956,7 @@ func (p *Processor) handleNotification(ctx context.Context, task *asynq.Task) er
 		resourceID   *string
 		emailedAt    *time.Time
 	)
-	err := p.pool.QueryRow(ctx,
+	err := scope.QueryRow(ctx,
 		`SELECT user_id, type, resource_type, resource_id, emailed_at
 		 FROM notifications
 		 WHERE organisation_id = $1 AND id = $2
@@ -945,7 +971,7 @@ func (p *Processor) handleNotification(ctx context.Context, task *asynq.Task) er
 	}
 
 	var wantsEmail bool
-	err = p.pool.QueryRow(ctx,
+	err = scope.QueryRow(ctx,
 		`SELECT email_notifications
 		 FROM memberships
 		 WHERE organisation_id = $1 AND user_id = $2 AND status = 'active'
@@ -974,7 +1000,7 @@ func (p *Processor) handleNotification(ctx context.Context, task *asynq.Task) er
 			evStart time.Time
 			evTZ    string
 		)
-		if err := p.pool.QueryRow(ctx,
+		if err := scope.QueryRow(ctx,
 			`SELECT start_at, timezone FROM calendar_events WHERE organisation_id = $1 AND id = $2 LIMIT 1`,
 			payload.OrganisationID, *resourceID,
 		).Scan(&evStart, &evTZ); err == nil {
@@ -995,7 +1021,7 @@ func (p *Processor) handleNotification(ctx context.Context, task *asynq.Task) er
 		return err
 	}
 
-	_, err = p.pool.Exec(ctx,
+	_, err = scope.Exec(ctx,
 		`UPDATE notifications SET emailed_at = $1, updated_at = $1
 		 WHERE organisation_id = $2 AND id = $3 AND emailed_at IS NULL`,
 		p.now(), payload.OrganisationID, payload.NotificationID,
@@ -1007,6 +1033,214 @@ func (p *Processor) handleNotification(ctx context.Context, task *asynq.Task) er
 // 4. Audit chain verification
 // ---------------------------------------------------------------------------
 
+func decodeAuditMetaJSON(raw []byte) (map[string]any, error) {
+	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return nil, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var out map[string]any
+	if err := dec.Decode(&out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func equalOptionalStr(a, b *string) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+// verifyTenantAuditChain walks a tenant's audit_events chain via a tenant-scoped
+// db.TenantScope so PostgreSQL FORCE ROW LEVEL SECURITY (`app.org_id`) permits
+// reading the organisation's events under a NOBYPASSRLS application role.
+func verifyTenantAuditChain(ctx context.Context, scope *db.TenantScope, orgID string) (*audit.VerifyChainResult, error) {
+	orgCopy := orgID
+	res := &audit.VerifyChainResult{
+		OrganisationID: &orgCopy,
+		OK:             true,
+	}
+
+	type rowRecord struct {
+		ID             string
+		OrganisationID *string
+		Timestamp      time.Time
+		ActorUserID    *string
+		ActingRole     *string
+		SessionID      *string
+		Action         string
+		ResourceType   string
+		ResourceID     *string
+		Result         string
+		Reason         *string
+		IPAddress      *string
+		UserAgent      *string
+		CorrelationID  *string
+		RequestID      *string
+		BeforeMetaRaw  []byte
+		AfterMetaRaw   []byte
+		PrevHash       *string
+		Hash           string
+	}
+
+	const selectCols = `
+		id, organisation_id, timestamp, actor_user_id, acting_role,
+		session_id, action, resource_type, resource_id, result,
+		reason, ip_address, user_agent, correlation_id, request_id,
+		before_meta, after_meta, prev_hash, hash`
+
+	var (
+		expectedPrevHash *string
+		cursorTS         *time.Time
+		cursorID         string
+		index            int
+	)
+
+	for {
+		var (
+			rows pgx.Rows
+			err  error
+		)
+		if cursorTS == nil {
+			rows, err = scope.Query(ctx,
+				`SELECT `+selectCols+` FROM audit_events
+				 WHERE organisation_id = $1
+				 ORDER BY timestamp ASC, id ASC
+				 LIMIT $2`,
+				orgID, audit.DefaultVerifyPageSize,
+			)
+		} else {
+			rows, err = scope.Query(ctx,
+				`SELECT `+selectCols+` FROM audit_events
+				 WHERE organisation_id = $1
+				   AND (timestamp > $2 OR (timestamp = $2 AND id > $3))
+				 ORDER BY timestamp ASC, id ASC
+				 LIMIT $4`,
+				orgID, *cursorTS, cursorID, audit.DefaultVerifyPageSize,
+			)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("audit: load page: %w", err)
+		}
+
+		page := make([]rowRecord, 0, audit.DefaultVerifyPageSize)
+		for rows.Next() {
+			var r rowRecord
+			if err := rows.Scan(
+				&r.ID, &r.OrganisationID, &r.Timestamp, &r.ActorUserID, &r.ActingRole,
+				&r.SessionID, &r.Action, &r.ResourceType, &r.ResourceID, &r.Result,
+				&r.Reason, &r.IPAddress, &r.UserAgent, &r.CorrelationID, &r.RequestID,
+				&r.BeforeMetaRaw, &r.AfterMetaRaw, &r.PrevHash, &r.Hash,
+			); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("audit: scan row: %w", err)
+			}
+			page = append(page, r)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, fmt.Errorf("audit: iterate rows: %w", err)
+		}
+		if len(page) == 0 {
+			break
+		}
+
+		for _, r := range page {
+			beforeMeta, err := decodeAuditMetaJSON(r.BeforeMetaRaw)
+			if err != nil {
+				return nil, fmt.Errorf("decode before_meta for event %s: %w", r.ID, err)
+			}
+			afterMeta, err := decodeAuditMetaJSON(r.AfterMetaRaw)
+			if err != nil {
+				return nil, fmt.Errorf("decode after_meta for event %s: %w", r.ID, err)
+			}
+			hashable := audit.HashableAuditEvent{
+				ID:             r.ID,
+				OrganisationID: r.OrganisationID,
+				Timestamp:      audit.ToISOTimestamp(r.Timestamp),
+				ActorUserID:    r.ActorUserID,
+				ActingRole:     r.ActingRole,
+				SessionID:      r.SessionID,
+				Action:         r.Action,
+				ResourceType:   r.ResourceType,
+				ResourceID:     r.ResourceID,
+				Result:         r.Result,
+				Reason:         r.Reason,
+				IPAddress:      r.IPAddress,
+				UserAgent:      r.UserAgent,
+				CorrelationID:  r.CorrelationID,
+				RequestID:      r.RequestID,
+				BeforeMeta:     beforeMeta,
+				AfterMeta:      afterMeta,
+			}
+			expectedHash, err := audit.ComputeEventHash(expectedPrevHash, hashable)
+			if err != nil {
+				return nil, err
+			}
+
+			h := r.Hash
+			ts := r.Timestamp.UTC()
+			if res.StartHash == nil {
+				res.StartHash = &h
+				tsCopy := ts
+				res.PeriodStart = &tsCopy
+			}
+			res.EndHash = &h
+			tsEnd := ts
+			res.PeriodEnd = &tsEnd
+			res.EventCount++
+
+			if !equalOptionalStr(r.PrevHash, expectedPrevHash) {
+				res.OK = false
+				res.Divergence = &audit.ChainDivergence{
+					EventID:          r.ID,
+					Index:            index,
+					Reason:           audit.DivergenceBrokenLink,
+					ExpectedHash:     expectedHash,
+					StoredHash:       r.Hash,
+					ExpectedPrevHash: expectedPrevHash,
+					StoredPrevHash:   r.PrevHash,
+					Timestamp:        ts,
+				}
+				return res, nil
+			}
+			if r.Hash != expectedHash {
+				res.OK = false
+				res.Divergence = &audit.ChainDivergence{
+					EventID:          r.ID,
+					Index:            index,
+					Reason:           audit.DivergenceHashMismatch,
+					ExpectedHash:     expectedHash,
+					StoredHash:       r.Hash,
+					ExpectedPrevHash: expectedPrevHash,
+					StoredPrevHash:   r.PrevHash,
+					Timestamp:        ts,
+				}
+				return res, nil
+			}
+
+			nextPrev := r.Hash
+			expectedPrevHash = &nextPrev
+			index++
+		}
+
+		if len(page) < audit.DefaultVerifyPageSize {
+			break
+		}
+		tail := page[len(page)-1]
+		ts := tail.Timestamp
+		cursorTS = &ts
+		cursorID = tail.ID
+	}
+
+	return res, nil
+}
+
 func (p *Processor) handleAuditVerify(ctx context.Context, task *asynq.Task) error {
 	var payload AuditVerifyPayload
 	if err := json.Unmarshal(task.Payload(), &payload); err != nil {
@@ -1016,16 +1250,22 @@ func (p *Processor) handleAuditVerify(ctx context.Context, task *asynq.Task) err
 		return errors.New("audit verify db pool unavailable")
 	}
 
-	var orgID *string
+	var (
+		orgID *string
+		scope *db.TenantScope
+		res   *audit.VerifyChainResult
+		err   error
+	)
 	chain := "tenant"
 	if payload.PlatformChain && payload.OrganisationID == PlatformChainID {
 		chain = "platform"
+		res, err = audit.VerifyChain(ctx, p.pool, nil, nil)
 	} else {
 		id := payload.OrganisationID
 		orgID = &id
+		scope = db.ScopeFor(p.pool, id)
+		res, err = verifyTenantAuditChain(ctx, scope, id)
 	}
-
-	res, err := audit.VerifyChain(ctx, p.pool, orgID, nil)
 	if err != nil {
 		return err
 	}
@@ -1062,21 +1302,32 @@ func (p *Processor) handleAuditVerify(ctx context.Context, task *asynq.Task) err
 				 WHERE organisation_id IS NULL ORDER BY period_end DESC LIMIT 1`,
 			).Scan(&latestEndHash)
 		} else {
-			qErr = p.pool.QueryRow(ctx,
+			qErr = scope.QueryRow(ctx,
 				`SELECT end_hash FROM audit_integrity_checkpoints
 				 WHERE organisation_id = $1 ORDER BY period_end DESC LIMIT 1`,
 				*orgID,
 			).Scan(&latestEndHash)
 		}
 		if errors.Is(qErr, pgx.ErrNoRows) || latestEndHash != *res.EndHash {
-			_, err = p.pool.Exec(ctx,
-				`INSERT INTO audit_integrity_checkpoints (
-					id, organisation_id, period_start, period_end,
-					event_count, start_hash, end_hash, verified_at
-				) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-				db.NewUUIDv7(), orgID, *res.PeriodStart, *res.PeriodEnd,
-				res.EventCount, *res.StartHash, *res.EndHash, p.now(),
-			)
+			if orgID == nil {
+				_, err = p.pool.Exec(ctx,
+					`INSERT INTO audit_integrity_checkpoints (
+						id, organisation_id, period_start, period_end,
+						event_count, start_hash, end_hash, verified_at
+					) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+					db.NewUUIDv7(), orgID, *res.PeriodStart, *res.PeriodEnd,
+					res.EventCount, *res.StartHash, *res.EndHash, p.now(),
+				)
+			} else {
+				_, err = scope.Exec(ctx,
+					`INSERT INTO audit_integrity_checkpoints (
+						id, organisation_id, period_start, period_end,
+						event_count, start_hash, end_hash, verified_at
+					) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+					db.NewUUIDv7(), orgID, *res.PeriodStart, *res.PeriodEnd,
+					res.EventCount, *res.StartHash, *res.EndHash, p.now(),
+				)
+			}
 			if err != nil {
 				return err
 			}
@@ -1097,6 +1348,7 @@ func (p *Processor) handleRetentionSweep(ctx context.Context, task *asynq.Task) 
 	if p.pool == nil {
 		return errors.New("retention sweep db pool unavailable")
 	}
+	scope := db.ScopeFor(p.pool, payload.OrganisationID)
 
 	type policyRow struct {
 		id                   string
@@ -1108,7 +1360,7 @@ func (p *Processor) handleRetentionSweep(ctx context.Context, task *asynq.Task) 
 		disposalAuthorityRef *string
 	}
 
-	rows, err := p.pool.Query(ctx,
+	rows, err := scope.Query(ctx,
 		`SELECT id, resource_type, disposal_class, jurisdiction, retention_days, action, disposal_authority_ref
 		 FROM retention_policies
 		 WHERE organisation_id = $1
@@ -1153,7 +1405,7 @@ func (p *Processor) handleRetentionSweep(ctx context.Context, task *asynq.Task) 
 				continue
 			}
 			var verified bool
-			_ = p.pool.QueryRow(ctx,
+			_ = scope.QueryRow(ctx,
 				`SELECT EXISTS (
 					SELECT 1 FROM disposal_authority_signoffs
 					WHERE organisation_id = $1
@@ -1172,7 +1424,7 @@ func (p *Processor) handleRetentionSweep(ctx context.Context, task *asynq.Task) 
 
 		switch pol.resourceType {
 		case "application":
-			dueRows, err := p.pool.Query(ctx,
+			dueRows, err := scope.Query(ctx,
 				`SELECT a.id FROM applications a
 				 WHERE a.organisation_id = $1
 				   AND a.deleted_at IS NULL
@@ -1208,7 +1460,7 @@ func (p *Processor) handleRetentionSweep(ctx context.Context, task *asynq.Task) 
 			dueRows.Close()
 
 			for _, appID := range ids {
-				tx, err := p.pool.Begin(ctx)
+				tx, err := scope.Begin(ctx)
 				if err != nil {
 					return err
 				}
@@ -1303,6 +1555,7 @@ func (p *Processor) startExportHeartbeat(ctx context.Context, orgID, exportID st
 	if interval <= 0 {
 		interval = defaultExportHeartbeatInterval
 	}
+	scope := db.ScopeFor(p.pool, orgID)
 	hbCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
@@ -1317,7 +1570,7 @@ func (p *Processor) startExportHeartbeat(ctx context.Context, orgID, exportID st
 				if hbCtx.Err() != nil {
 					return
 				}
-				if _, err := p.pool.Exec(hbCtx,
+				if _, err := scope.Exec(hbCtx,
 					`UPDATE export_requests
 					 SET updated_at = now()
 					 WHERE organisation_id = $1 AND id = $2 AND status = 'processing'`,
@@ -1349,13 +1602,14 @@ func (p *Processor) handleExportGenerate(ctx context.Context, task *asynq.Task) 
 	if p.pool == nil || p.s3 == nil {
 		return errors.New("export dependencies unavailable")
 	}
+	scope := db.ScopeFor(p.pool, payload.OrganisationID)
 
 	now := p.now()
 	var (
 		reportType string
 		attempts   int
 	)
-	err := p.pool.QueryRow(ctx,
+	err := scope.QueryRow(ctx,
 		`UPDATE export_requests
 		 SET status = 'processing', started_at = $1, attempts = attempts + 1, updated_at = $1
 		 WHERE organisation_id = $2 AND id = $3
@@ -1382,7 +1636,7 @@ func (p *Processor) handleExportGenerate(ctx context.Context, task *asynq.Task) 
 	switch reportType {
 	case "applications":
 		_ = w.Write([]string{"id", "reference", "applicantName", "status", "priority", "createdAt"})
-		rows, err := p.pool.Query(ctx,
+		rows, err := scope.Query(ctx,
 			`SELECT id, reference, applicant_name, status, priority, created_at
 			 FROM applications
 			 WHERE organisation_id = $1 AND deleted_at IS NULL
@@ -1422,7 +1676,7 @@ func (p *Processor) handleExportGenerate(ctx context.Context, task *asynq.Task) 
 		rows.Close()
 	case "decisions":
 		_ = w.Write([]string{"id", "applicationId", "proposedOutcome", "finalOutcome", "status", "finalisedAt"})
-		rows, err := p.pool.Query(ctx,
+		rows, err := scope.Query(ctx,
 			`SELECT id, application_id, proposed_outcome, final_outcome, status, finalised_at
 			 FROM decisions
 			 WHERE organisation_id = $1 AND deleted_at IS NULL
@@ -1492,7 +1746,7 @@ func (p *Processor) handleExportGenerate(ctx context.Context, task *asynq.Task) 
 
 	doneAt := p.now()
 	expiresAt := doneAt.Add(exportTTL)
-	tx, err := p.pool.Begin(ctx)
+	tx, err := scope.Begin(ctx)
 	if err != nil {
 		return err
 	}
@@ -1526,7 +1780,7 @@ func (p *Processor) markExportFailed(ctx context.Context, orgID, exportID, code 
 	if p.pool == nil {
 		return
 	}
-	_, _ = p.pool.Exec(ctx,
+	_, _ = db.ScopeFor(p.pool, orgID).Exec(ctx,
 		`UPDATE export_requests SET status = 'failed', error = $1, updated_at = $2
 		 WHERE organisation_id = $3 AND id = $4`,
 		code, p.now(), orgID, exportID,
@@ -1541,7 +1795,8 @@ func (p *Processor) handleExportSweep(ctx context.Context, task *asynq.Task) err
 	if p.pool == nil {
 		return nil
 	}
-	rows, err := p.pool.Query(ctx,
+	scope := db.ScopeFor(p.pool, payload.OrganisationID)
+	rows, err := scope.Query(ctx,
 		`SELECT id, object_key FROM export_requests
 		 WHERE organisation_id = $1 AND status = 'ready' AND expires_at < $2
 		 LIMIT 100`,
@@ -1562,16 +1817,21 @@ func (p *Processor) handleExportSweep(ctx context.Context, task *asynq.Task) err
 		}
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
 
 	for _, ex := range expired {
 		if p.s3 != nil && ex.key != nil && *ex.key != "" {
 			_ = p.s3.DeleteAllObjectVersions(ctx, p.s3.EvidenceBucket(), *ex.key)
 		}
-		_, _ = p.pool.Exec(ctx,
+		if _, err := scope.Exec(ctx,
 			`UPDATE export_requests SET status = 'expired', object_key = NULL, updated_at = $1
 			 WHERE organisation_id = $2 AND id = $3`,
 			p.now(), payload.OrganisationID, ex.id,
-		)
+		); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -1588,6 +1848,7 @@ func (p *Processor) handleWebhookDeliver(ctx context.Context, task *asynq.Task) 
 	if p.pool == nil || p.crypto == nil {
 		return errors.New("webhook delivery dependencies unavailable")
 	}
+	scope := db.ScopeFor(p.pool, payload.OrganisationID)
 
 	var (
 		endpointID   string
@@ -1596,7 +1857,7 @@ func (p *Processor) handleWebhookDeliver(ctx context.Context, task *asynq.Task) 
 		status       string
 		attempts     int
 	)
-	err := p.pool.QueryRow(ctx,
+	err := scope.QueryRow(ctx,
 		`SELECT endpoint_id, event, payload, status, attempts
 		 FROM webhook_deliveries
 		 WHERE organisation_id = $1 AND id = $2
@@ -1617,7 +1878,7 @@ func (p *Processor) handleWebhookDeliver(ctx context.Context, task *asynq.Task) 
 		active       bool
 		deletedAt    *time.Time
 	)
-	err = p.pool.QueryRow(ctx,
+	err = scope.QueryRow(ctx,
 		`SELECT url, secret, active, deleted_at
 		 FROM webhook_endpoints
 		 WHERE organisation_id = $1 AND id = $2
@@ -1625,7 +1886,7 @@ func (p *Processor) handleWebhookDeliver(ctx context.Context, task *asynq.Task) 
 		payload.OrganisationID, endpointID,
 	).Scan(&endpointURL, &sealedSecret, &active, &deletedAt)
 	if errors.Is(err, pgx.ErrNoRows) || !active || deletedAt != nil {
-		_, _ = p.pool.Exec(ctx,
+		_, _ = scope.Exec(ctx,
 			`UPDATE webhook_deliveries SET status = 'failed', attempts = $1, last_error = 'endpoint unavailable', updated_at = $2
 			 WHERE organisation_id = $3 AND id = $4`,
 			attempts, p.now(), payload.OrganisationID, payload.DeliveryID,
@@ -1749,7 +2010,7 @@ func (p *Processor) settleWebhookDelivery(
 	status string, attempts int, responseCode *int, lastErr string, deliveredAt *time.Time,
 	auditAction, auditReason string,
 ) {
-	tx, err := p.pool.Begin(ctx)
+	tx, err := db.ScopeFor(p.pool, orgID).Begin(ctx)
 	if err != nil {
 		return
 	}
@@ -1796,8 +2057,9 @@ func (p *Processor) handleWebhookSweep(ctx context.Context, task *asynq.Task) er
 	if p.pool == nil || p.enqueuer == nil {
 		return nil
 	}
+	scope := db.ScopeFor(p.pool, payload.OrganisationID)
 	cutoff := p.now().Add(-5 * time.Minute)
-	rows, err := p.pool.Query(ctx,
+	rows, err := scope.Query(ctx,
 		`SELECT id FROM webhook_deliveries
 		 WHERE organisation_id = $1 AND status = 'pending' AND updated_at < $2
 		 ORDER BY created_at ASC
@@ -1815,6 +2077,9 @@ func (p *Processor) handleWebhookSweep(ctx context.Context, task *asynq.Task) er
 		}
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
 	for _, id := range ids {
 		_ = p.enqueuer.EnqueueWebhookDelivery(ctx, payload.OrganisationID, id, payload.CorrelationID)
 	}
@@ -1872,7 +2137,8 @@ LIMIT $3`
 
 func (p *Processor) sweepCalendarReminders(ctx context.Context, orgID, correlationID string, now time.Time) error {
 	const limit = 100
-	rows, err := p.pool.Query(ctx, sweepDueCalendarRemindersSQL, orgID, now.UTC(), limit)
+	scope := db.ScopeFor(p.pool, orgID)
+	rows, err := scope.Query(ctx, sweepDueCalendarRemindersSQL, orgID, now.UTC(), limit)
 	if err != nil {
 		return err
 	}
@@ -1900,7 +2166,7 @@ func (p *Processor) sweepCalendarReminders(ctx context.Context, orgID, correlati
 			notifID := db.NewUUIDv7()
 			dedupe := fmt.Sprintf("calendar-reminder:%s:%s:%s", rem.EventID, *rem.CreatedByUserID, rem.OccurrenceStart.UTC().Format(time.RFC3339))
 			var insertedID string
-			err := p.pool.QueryRow(ctx,
+			err := scope.QueryRow(ctx,
 				`INSERT INTO notifications (
 					id, organisation_id, user_id, type, title, resource_type, resource_id, dedupe_key
 				) VALUES ($1, $2, $3, 'calendar-reminder', 'Upcoming calendar event', 'calendar_event', $4, $5)
@@ -1908,21 +2174,27 @@ func (p *Processor) sweepCalendarReminders(ctx context.Context, orgID, correlati
 				RETURNING id`,
 				notifID, orgID, *rem.CreatedByUserID, rem.EventID, dedupe,
 			).Scan(&insertedID)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
 			if err == nil && insertedID != "" && p.enqueuer != nil {
 				_ = p.enqueuer.EnqueueNotificationEmail(ctx, orgID, insertedID, correlationID)
 			}
 		}
-		_, _ = p.pool.Exec(ctx,
+		if _, err := scope.Exec(ctx,
 			`UPDATE calendar_event_reminders SET sent_at = $1, updated_at = $1
 			 WHERE organisation_id = $2 AND id = $3`,
 			now, orgID, rem.ReminderID,
-		)
+		); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
 func (p *Processor) sweepOverdueEvidenceRequests(ctx context.Context, orgID, correlationID string, now time.Time) error {
-	rows, err := p.pool.Query(ctx,
+	scope := db.ScopeFor(p.pool, orgID)
+	rows, err := scope.Query(ctx,
 		`SELECT er.id, er.application_id, a.current_assignee_user_id
 		 FROM evidence_requests er
 		 INNER JOIN applications a ON a.id = er.application_id
@@ -1951,9 +2223,12 @@ func (p *Processor) sweepOverdueEvidenceRequests(ctx context.Context, orgID, cor
 		}
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
 
 	for _, item := range list {
-		tag, err := p.pool.Exec(ctx,
+		tag, err := scope.Exec(ctx,
 			`UPDATE evidence_requests SET overdue_notified_at = $1, updated_at = $1
 			 WHERE organisation_id = $2 AND id = $3 AND overdue_notified_at IS NULL`,
 			now, orgID, item.reqID,
@@ -1965,7 +2240,7 @@ func (p *Processor) sweepOverdueEvidenceRequests(ctx context.Context, orgID, cor
 			notifID := db.NewUUIDv7()
 			dedupe := "evidence-overdue:" + item.reqID
 			var insertedID string
-			if err := p.pool.QueryRow(ctx,
+			if err := scope.QueryRow(ctx,
 				`INSERT INTO notifications (
 					id, organisation_id, user_id, type, title, resource_type, resource_id, dedupe_key
 				) VALUES ($1, $2, $3, 'evidence.overdue', 'Evidence request overdue', 'application', $4, $5)
@@ -1981,36 +2256,54 @@ func (p *Processor) sweepOverdueEvidenceRequests(ctx context.Context, orgID, cor
 }
 
 func (p *Processor) sweepWaitingEmails(ctx context.Context, orgID, correlationID string) error {
-	rows, err := p.pool.Query(ctx,
+	scope := db.ScopeFor(p.pool, orgID)
+
+	rows, err := scope.Query(ctx,
 		`SELECT id FROM correspondence_messages
 		 WHERE organisation_id = $1 AND awaiting_delivery = true
 		 ORDER BY created_at ASC LIMIT 50`,
 		orgID,
 	)
-	if err == nil {
-		for rows.Next() {
-			var id string
-			if rows.Scan(&id) == nil {
-				_ = p.enqueuer.EnqueueLetterEmail(ctx, orgID, id, correlationID)
-			}
+	if err != nil {
+		return err
+	}
+	var letterIDs []string
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil {
+			letterIDs = append(letterIDs, id)
 		}
-		rows.Close()
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, id := range letterIDs {
+		_ = p.enqueuer.EnqueueLetterEmail(ctx, orgID, id, correlationID)
 	}
 
-	invRows, err := p.pool.Query(ctx,
+	invRows, err := scope.Query(ctx,
 		`SELECT id FROM membership_invitations
 		 WHERE organisation_id = $1 AND status = 'pending' AND token_seal IS NOT NULL
 		 ORDER BY created_at ASC LIMIT 50`,
 		orgID,
 	)
-	if err == nil {
-		for invRows.Next() {
-			var id string
-			if invRows.Scan(&id) == nil {
-				_ = p.enqueuer.EnqueueInvitationEmail(ctx, orgID, "membership", id, correlationID)
-			}
+	if err != nil {
+		return err
+	}
+	var invIDs []string
+	for invRows.Next() {
+		var id string
+		if invRows.Scan(&id) == nil {
+			invIDs = append(invIDs, id)
 		}
-		invRows.Close()
+	}
+	invRows.Close()
+	if err := invRows.Err(); err != nil {
+		return err
+	}
+	for _, id := range invIDs {
+		_ = p.enqueuer.EnqueueInvitationEmail(ctx, orgID, "membership", id, correlationID)
 	}
 	return nil
 }
@@ -2027,20 +2320,21 @@ func (p *Processor) handleEncryptionBackfill(ctx context.Context, task *asynq.Ta
 	if p.pool == nil || p.crypto == nil {
 		return errors.New("encryption backfill dependencies unavailable")
 	}
+	scope := db.ScopeFor(p.pool, payload.OrganisationID)
 
 	var (
 		rows pgx.Rows
 		err  error
 	)
 	if payload.Cursor != "" && db.IsUUID(payload.Cursor) {
-		rows, err = p.pool.Query(ctx,
+		rows, err = scope.Query(ctx,
 			`SELECT id, applicant_name, reference FROM applications
 			 WHERE organisation_id = $1 AND id > $2
 			 ORDER BY id ASC LIMIT $3`,
 			payload.OrganisationID, payload.Cursor, backfillBatchSize,
 		)
 	} else {
-		rows, err = p.pool.Query(ctx,
+		rows, err = scope.Query(ctx,
 			`SELECT id, applicant_name, reference FROM applications
 			 WHERE organisation_id = $1
 			 ORDER BY id ASC LIMIT $2`,
@@ -2062,6 +2356,9 @@ func (p *Processor) handleEncryptionBackfill(ctx context.Context, task *asynq.Ta
 		}
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
 
 	bidxKey, bidxErr := p.crypto.BlindIndexKey(ctx, payload.OrganisationID)
 	for _, r := range batch {
@@ -2076,7 +2373,7 @@ func (p *Processor) handleEncryptionBackfill(ctx context.Context, task *asynq.Ta
 			nameBidx := crypto.BlindIndex(bidxKey, r.name)
 			tokenBidx := crypto.BlindIndexTokens(bidxKey, r.name)
 			refBidx := crypto.BlindIndex(bidxKey, r.ref)
-			_, _ = p.pool.Exec(ctx,
+			_, _ = scope.Exec(ctx,
 				`UPDATE applications
 				 SET applicant_name = $1, applicant_name_bidx = $2,
 				     applicant_name_token_bidx = $3, reference_bidx = COALESCE(reference_bidx, $4),
@@ -2085,7 +2382,7 @@ func (p *Processor) handleEncryptionBackfill(ctx context.Context, task *asynq.Ta
 				sealed, nameBidx, tokenBidx, refBidx, p.now(), payload.OrganisationID, r.id,
 			)
 		} else {
-			_, _ = p.pool.Exec(ctx,
+			_, _ = scope.Exec(ctx,
 				`UPDATE applications SET applicant_name = $1, updated_at = $2
 				 WHERE organisation_id = $3 AND id = $4`,
 				sealed, p.now(), payload.OrganisationID, r.id,
@@ -2112,6 +2409,7 @@ func (p *Processor) handleKeyHealthCheck(ctx context.Context, task *asynq.Task) 
 	if p.pool == nil || p.crypto == nil {
 		return errors.New("key health dependencies unavailable")
 	}
+	scope := db.ScopeFor(p.pool, payload.OrganisationID)
 
 	var (
 		kmsKeyARN        string
@@ -2120,7 +2418,7 @@ func (p *Processor) handleKeyHealthCheck(ctx context.Context, task *asynq.Task) 
 		canaryCiphertext *string
 		lastHealthState  *string
 	)
-	err := p.pool.QueryRow(ctx,
+	err := scope.QueryRow(ctx,
 		`SELECT kms_key_arn, status, validation_status, canary_ciphertext, last_health_state
 		 FROM organisation_keys
 		 WHERE organisation_id = $1
@@ -2187,7 +2485,7 @@ func (p *Processor) handleKeyHealthCheck(ctx context.Context, task *asynq.Task) 
 	}
 
 	now := p.now()
-	_, err = p.pool.Exec(ctx,
+	_, err = scope.Exec(ctx,
 		`UPDATE organisation_keys
 		 SET status = $1, last_health_at = $2, last_health_state = $3, updated_at = $2
 		 WHERE organisation_id = $4`,
@@ -2267,16 +2565,17 @@ func formatKeyRewrapCursor(table, rowID string) string {
 }
 
 func (p *Processor) rewrapApplicationsBatch(ctx context.Context, orgID, rowCursor string) (rewrapped int, lastID string, batchLen int, err error) {
+	scope := db.ScopeFor(p.pool, orgID)
 	var rows pgx.Rows
 	if rowCursor != "" && db.IsUUID(rowCursor) {
-		rows, err = p.pool.Query(ctx,
+		rows, err = scope.Query(ctx,
 			`SELECT id, applicant_name FROM applications
 			 WHERE organisation_id = $1 AND id > $2
 			 ORDER BY id ASC LIMIT $3`,
 			orgID, rowCursor, backfillBatchSize,
 		)
 	} else {
-		rows, err = p.pool.Query(ctx,
+		rows, err = scope.Query(ctx,
 			`SELECT id, applicant_name FROM applications
 			 WHERE organisation_id = $1
 			 ORDER BY id ASC LIMIT $2`,
@@ -2310,7 +2609,7 @@ func (p *Processor) rewrapApplicationsBatch(ctx context.Context, orgID, rowCurso
 		if err != nil {
 			return rewrapped, lastID, len(batch), err
 		}
-		if _, err := p.pool.Exec(ctx,
+		if _, err := scope.Exec(ctx,
 			`UPDATE applications SET applicant_name = $1, updated_at = $2
 			 WHERE organisation_id = $3 AND id = $4`,
 			sealed, p.now(), orgID, it.id,
@@ -2324,9 +2623,10 @@ func (p *Processor) rewrapApplicationsBatch(ctx context.Context, orgID, rowCurso
 }
 
 func (p *Processor) rewrapOutlookConnectionsBatch(ctx context.Context, orgID, rowCursor string) (rewrapped int, lastID string, batchLen int, err error) {
+	scope := db.ScopeFor(p.pool, orgID)
 	var rows pgx.Rows
 	if rowCursor != "" && db.IsUUID(rowCursor) {
-		rows, err = p.pool.Query(ctx,
+		rows, err = scope.Query(ctx,
 			`SELECT id, access_token_enc, refresh_token_enc, delta_link_enc
 			 FROM outlook_calendar_connections
 			 WHERE organisation_id = $1 AND id > $2
@@ -2334,7 +2634,7 @@ func (p *Processor) rewrapOutlookConnectionsBatch(ctx context.Context, orgID, ro
 			orgID, rowCursor, backfillBatchSize,
 		)
 	} else {
-		rows, err = p.pool.Query(ctx,
+		rows, err = scope.Query(ctx,
 			`SELECT id, access_token_enc, refresh_token_enc, delta_link_enc
 			 FROM outlook_calendar_connections
 			 WHERE organisation_id = $1
@@ -2401,7 +2701,7 @@ func (p *Processor) rewrapOutlookConnectionsBatch(ctx context.Context, orgID, ro
 			newDelta = it.deltaEnc
 		}
 
-		if _, err := p.pool.Exec(ctx,
+		if _, err := scope.Exec(ctx,
 			`UPDATE outlook_calendar_connections
 			 SET access_token_enc = $1, refresh_token_enc = $2, delta_link_enc = $3, updated_at = $4
 			 WHERE organisation_id = $5 AND id = $6`,
@@ -2416,9 +2716,10 @@ func (p *Processor) rewrapOutlookConnectionsBatch(ctx context.Context, orgID, ro
 }
 
 func (p *Processor) rewrapOutlookOAuthStatesBatch(ctx context.Context, orgID, rowCursor string) (rewrapped int, lastID string, batchLen int, err error) {
+	scope := db.ScopeFor(p.pool, orgID)
 	var rows pgx.Rows
 	if rowCursor != "" && db.IsUUID(rowCursor) {
-		rows, err = p.pool.Query(ctx,
+		rows, err = scope.Query(ctx,
 			`SELECT id, code_verifier_enc
 			 FROM outlook_calendar_oauth_states
 			 WHERE organisation_id = $1 AND id > $2
@@ -2426,7 +2727,7 @@ func (p *Processor) rewrapOutlookOAuthStatesBatch(ctx context.Context, orgID, ro
 			orgID, rowCursor, backfillBatchSize,
 		)
 	} else {
-		rows, err = p.pool.Query(ctx,
+		rows, err = scope.Query(ctx,
 			`SELECT id, code_verifier_enc
 			 FROM outlook_calendar_oauth_states
 			 WHERE organisation_id = $1
@@ -2461,7 +2762,7 @@ func (p *Processor) rewrapOutlookOAuthStatesBatch(ctx context.Context, orgID, ro
 		if err != nil {
 			return rewrapped, lastID, len(batch), err
 		}
-		if _, err := p.pool.Exec(ctx,
+		if _, err := scope.Exec(ctx,
 			`UPDATE outlook_calendar_oauth_states
 			 SET code_verifier_enc = $1
 			 WHERE organisation_id = $2 AND id = $3`,
@@ -2483,13 +2784,14 @@ func (p *Processor) handleKeyRewrap(ctx context.Context, task *asynq.Task) error
 	if p.pool == nil || p.crypto == nil {
 		return errors.New("key rewrap dependencies unavailable")
 	}
+	scope := db.ScopeFor(p.pool, payload.OrganisationID)
 
 	var (
 		status      string
 		phase       string
 		fieldCursor *string
 	)
-	err := p.pool.QueryRow(ctx,
+	err := scope.QueryRow(ctx,
 		`SELECT status, phase, field_cursor
 		 FROM organisation_key_rewraps
 		 WHERE organisation_id = $1 AND id = $2
@@ -2537,7 +2839,7 @@ func (p *Processor) handleKeyRewrap(ctx context.Context, task *asynq.Task) error
 
 		if batchLen == backfillBatchSize && lastID != "" {
 			nextCursor := formatKeyRewrapCursor(target.Table, lastID)
-			_, err = p.pool.Exec(ctx,
+			_, err = scope.Exec(ctx,
 				`UPDATE organisation_key_rewraps
 				 SET fields_done = fields_done + $1, field_cursor = $2, updated_at = $3
 				 WHERE organisation_id = $4 AND id = $5`,
@@ -2554,7 +2856,7 @@ func (p *Processor) handleKeyRewrap(ctx context.Context, task *asynq.Task) error
 	}
 
 	now := p.now()
-	_, err = p.pool.Exec(ctx,
+	_, err = scope.Exec(ctx,
 		`UPDATE organisation_key_rewraps
 		 SET fields_done = fields_done + $1, field_cursor = NULL, phase = 'done', status = 'completed',
 		     finished_at = $2, updated_at = $2

@@ -1342,6 +1342,9 @@ func (s *Service) resolveUsableInvitation(ctx context.Context, rawToken string) 
 		inv      FormInvitation
 		draftRaw []byte
 	)
+	// Pre-tenant token lookup: orgID is unknown until token_hash is resolved.
+	// Note: under a NOBYPASSRLS role with FORCE RLS on form_invitations, this
+	// lookup requires a SECURITY DEFINER helper function (e.g. resolve_form_invitation_by_hash).
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, organisation_id, form_id, token_hash, recipient_name, recipient_email,
 		       status, expires_at, sent_by_user_id, opened_at, completed_at,
@@ -1368,7 +1371,7 @@ func (s *Service) resolveUsableInvitation(ctx context.Context, rawToken string) 
 		return nil, ErrFormTokenInvalid()
 	}
 
-	form, err := scanFormRow(s.pool.QueryRow(ctx, `
+	form, err := scanFormRow(db.ScopeFor(s.pool, inv.OrganisationID).QueryRow(ctx, `
 		SELECT id, organisation_id, title, description, fields, status,
 		       application_id, created_by_user_id, created_at, updated_at,
 		       version, deleted_at
@@ -1408,7 +1411,7 @@ type storedConsentWording struct {
 
 func (s *Service) readPublicConsentWording(ctx context.Context, orgID string) (*storedConsentWording, error) {
 	var raw []byte
-	err := s.pool.QueryRow(ctx, `
+	err := db.ScopeFor(s.pool, orgID).QueryRow(ctx, `
 		SELECT consent_wording FROM organisation_settings WHERE organisation_id = $1 LIMIT 1
 	`, orgID).Scan(&raw)
 	if errors.Is(err, pgx.ErrNoRows) || len(raw) == 0 {
@@ -1436,7 +1439,7 @@ func (s *Service) GetPublicForm(ctx context.Context, rawToken string) (*PublicFo
 	}
 
 	if resolved.inv.Status == "pending" {
-		tx, err := s.pool.Begin(ctx)
+		tx, err := db.ScopeFor(s.pool, resolved.inv.OrganisationID).Begin(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1445,8 +1448,8 @@ func (s *Service) GetPublicForm(ctx context.Context, rawToken string) (*PublicFo
 		tag, err := tx.Exec(ctx, `
 			UPDATE form_invitations
 			SET status = 'opened', opened_at = now(), updated_at = now()
-			WHERE id = $1 AND status = 'pending'
-		`, resolved.inv.ID)
+			WHERE id = $1 AND organisation_id = $2 AND status = 'pending'
+		`, resolved.inv.ID, resolved.inv.OrganisationID)
 		if err != nil {
 			return nil, err
 		}
@@ -1554,7 +1557,7 @@ func (s *Service) SavePublicDraft(ctx context.Context, rawToken string, rawAnswe
 		draftJSON = string(b)
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := db.ScopeFor(s.pool, resolved.inv.OrganisationID).Begin(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -1618,7 +1621,7 @@ func (s *Service) applicationInOrg(ctx context.Context, applicationID *string, o
 		return nil, nil
 	}
 	var id string
-	err := s.pool.QueryRow(ctx, `
+	err := db.ScopeFor(s.pool, orgID).QueryRow(ctx, `
 		SELECT id FROM applications
 		WHERE id = $1 AND organisation_id = $2 AND deleted_at IS NULL
 		LIMIT 1
@@ -1675,7 +1678,7 @@ func (s *Service) RequestPublicFileUpload(ctx context.Context, rawToken string, 
 		return PublicFileUploadResult{}, err
 	}
 
-	if _, err := s.pool.Exec(ctx, `
+	if _, err := db.ScopeFor(s.pool, resolved.inv.OrganisationID).Exec(ctx, `
 		INSERT INTO evidence (
 			id, organisation_id, application_id, form_invitation_id,
 			uploaded_by_user_id, file_name, declared_content_type,
@@ -1716,13 +1719,14 @@ func (s *Service) CompletePublicFileUpload(ctx context.Context, rawToken, eviden
 		return db.NewAppError(400, "VALIDATION_ERROR", "This file could not be accepted.")
 	}
 
+	scope := db.ScopeFor(s.pool, resolved.inv.OrganisationID)
 	var (
 		status        string
 		sizeBytes     int64
 		quarantineKey *string
 		appID         *string
 	)
-	err = s.pool.QueryRow(ctx, `
+	err = scope.QueryRow(ctx, `
 		SELECT status, size_bytes, quarantine_key, application_id
 		FROM evidence
 		WHERE organisation_id = $1 AND id = $2 AND form_invitation_id = $3 AND deleted_at IS NULL
@@ -1756,7 +1760,7 @@ func (s *Service) CompletePublicFileUpload(ctx context.Context, rawToken, eviden
 		return ErrEvidenceUploadIncomplete()
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := scope.Begin(ctx)
 	if err != nil {
 		return err
 	}
@@ -1845,6 +1849,7 @@ func (s *Service) SubmitPublicResponse(
 		return db.NewAppError(400, "VALIDATION_ERROR", "Some answers are invalid.")
 	}
 
+	scope := db.ScopeFor(s.pool, resolved.inv.OrganisationID)
 	// Verify any file-field answers belong to this invitation and are submittable.
 	for _, field := range resolved.fields {
 		if field.Type != "file" {
@@ -1859,7 +1864,7 @@ func (s *Service) SubmitPublicResponse(
 			return db.NewAppError(400, "VALIDATION_ERROR", "Some answers are invalid.")
 		}
 		var evStatus string
-		err := s.pool.QueryRow(ctx, `
+		err := scope.QueryRow(ctx, `
 			SELECT status FROM evidence
 			WHERE id = $1 AND organisation_id = $2 AND form_invitation_id = $3 AND deleted_at IS NULL
 			LIMIT 1
@@ -1933,7 +1938,7 @@ func (s *Service) SubmitPublicResponse(
 		sealedEmail = resolved.inv.RecipientEmail
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := scope.Begin(ctx)
 	if err != nil {
 		return err
 	}

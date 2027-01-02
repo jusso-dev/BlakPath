@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -14,8 +16,10 @@ import (
 	"time"
 
 	"github.com/hibiken/asynq"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/jusso-dev/BlakPath/backend/internal/audit"
 	"github.com/jusso-dev/BlakPath/backend/internal/config"
 	"github.com/jusso-dev/BlakPath/backend/internal/crypto"
 	"github.com/jusso-dev/BlakPath/backend/internal/db"
@@ -1069,4 +1073,512 @@ func TestExportClaimHeartbeatAdvancesUpdatedAtAndStopsCleanly(t *testing.T) {
 	if !readyAfter.Equal(readyAt) {
 		t.Fatalf("heartbeat modified updated_at on non-processing export: want=%v got=%v", readyAt, readyAfter)
 	}
+}
+
+func TestWorkerProcessorsRunUnderNoBypassRLSRole(t *testing.T) {
+	adminPool := openWorkerTestPool(t)
+	ctx := context.Background()
+
+	baseDSN := os.Getenv("DATABASE_URL")
+	if baseDSN == "" {
+		baseDSN = "postgres://blakpath:blakpath@127.0.0.1:5432/blakpath"
+	}
+
+	var hasFn bool
+	if err := adminPool.QueryRow(ctx, `SELECT to_regprocedure('public.blakpath_current_org_id()') IS NOT NULL`).Scan(&hasFn); err != nil {
+		t.Fatalf("check blakpath_current_org_id(): %v", err)
+	}
+	if !hasFn {
+		t.Skip("migration 0062 (blakpath_current_org_id) not applied in target database")
+	}
+
+	parsedURL, err := url.Parse(baseDSN)
+	if err != nil {
+		t.Fatalf("parse DATABASE_URL: %v", err)
+	}
+	dbName := strings.TrimPrefix(parsedURL.Path, "/")
+	if dbName == "" {
+		t.Fatalf("DATABASE_URL %q missing database name", baseDSN)
+	}
+
+	const roleName = "blakpath_worker_rls_itest"
+	rolePassword := "worker_rls_" + strings.ReplaceAll(db.NewUUIDv7(), "-", "")
+	roleIdent := pgx.Identifier{roleName}.Sanitize()
+	dbIdent := pgx.Identifier{dbName}.Sanitize()
+
+	// Clean up any stale role left by an interrupted prior run, then recreate.
+	_, _ = adminPool.Exec(ctx, fmt.Sprintf(`REVOKE ALL PRIVILEGES ON DATABASE %s FROM %s`, dbIdent, roleIdent))
+	_, _ = adminPool.Exec(ctx, fmt.Sprintf(`DROP OWNED BY %s`, roleIdent))
+	_, _ = adminPool.Exec(ctx, fmt.Sprintf(`DROP ROLE IF EXISTS %s`, roleIdent))
+
+	if _, err := adminPool.Exec(ctx, fmt.Sprintf(
+		`CREATE ROLE %s LOGIN PASSWORD '%s' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`,
+		roleIdent, rolePassword,
+	)); err != nil {
+		t.Fatalf("create NOBYPASSRLS role %s: %v", roleName, err)
+	}
+
+	// Register role cleanup BEFORE opening appPool (t.Cleanup runs LIFO so
+	// appPool.Close runs first and drops active connections before DROP ROLE).
+	t.Cleanup(func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_, _ = adminPool.Exec(cleanCtx, fmt.Sprintf(`REVOKE ALL PRIVILEGES ON DATABASE %s FROM %s`, dbIdent, roleIdent))
+		_, _ = adminPool.Exec(cleanCtx, fmt.Sprintf(`DROP OWNED BY %s`, roleIdent))
+		_, _ = adminPool.Exec(cleanCtx, fmt.Sprintf(`DROP ROLE IF EXISTS %s`, roleIdent))
+	})
+
+	grants := []string{
+		fmt.Sprintf(`GRANT CONNECT ON DATABASE %s TO %s`, dbIdent, roleIdent),
+		fmt.Sprintf(`GRANT USAGE ON SCHEMA public TO %s`, roleIdent),
+		fmt.Sprintf(`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO %s`, roleIdent),
+		fmt.Sprintf(`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO %s`, roleIdent),
+		// Match realistic blakpath_app grants: audit tables are append-only (SELECT, INSERT only).
+		fmt.Sprintf(`REVOKE UPDATE, DELETE ON public.audit_events, public.audit_integrity_checkpoints FROM %s`, roleIdent),
+		fmt.Sprintf(`GRANT EXECUTE ON FUNCTION public.blakpath_current_org_id() TO %s`, roleIdent),
+	}
+	for _, stmt := range grants {
+		if _, err := adminPool.Exec(ctx, stmt); err != nil {
+			t.Fatalf("grant statement %q failed: %v", stmt, err)
+		}
+	}
+
+	roleURL := *parsedURL
+	roleURL.User = url.UserPassword(roleName, rolePassword)
+	appPool, err := db.NewPool(ctx, &config.Config{
+		DatabaseURL:           roleURL.String(),
+		DatabaseWorkerPoolMax: 4,
+	}, db.RoleWorker)
+	if err != nil {
+		t.Fatalf("connect worker appPool as %s: %v", roleName, err)
+	}
+	t.Cleanup(appPool.Close)
+
+	// Prove the worker pool is genuinely connected as a non-superuser NOBYPASSRLS role
+	// with append-only audit grants.
+	var (
+		gotUser   string
+		isSuper   bool
+		bypassRLS bool
+		audSel    bool
+		audIns    bool
+		audUpd    bool
+		audDel    bool
+		ckptSel   bool
+		ckptIns   bool
+		ckptUpd   bool
+		ckptDel   bool
+	)
+	if err := appPool.QueryRow(ctx, `
+		SELECT current_user,
+		       r.rolsuper,
+		       r.rolbypassrls,
+		       has_table_privilege(current_user, 'public.audit_events', 'SELECT'),
+		       has_table_privilege(current_user, 'public.audit_events', 'INSERT'),
+		       has_table_privilege(current_user, 'public.audit_events', 'UPDATE'),
+		       has_table_privilege(current_user, 'public.audit_events', 'DELETE'),
+		       has_table_privilege(current_user, 'public.audit_integrity_checkpoints', 'SELECT'),
+		       has_table_privilege(current_user, 'public.audit_integrity_checkpoints', 'INSERT'),
+		       has_table_privilege(current_user, 'public.audit_integrity_checkpoints', 'UPDATE'),
+		       has_table_privilege(current_user, 'public.audit_integrity_checkpoints', 'DELETE')
+		FROM pg_roles r
+		WHERE r.rolname = current_user
+	`).Scan(&gotUser, &isSuper, &bypassRLS, &audSel, &audIns, &audUpd, &audDel, &ckptSel, &ckptIns, &ckptUpd, &ckptDel); err != nil {
+		t.Fatalf("inspect worker appPool role privileges: %v", err)
+	}
+	if gotUser != roleName || isSuper || bypassRLS {
+		t.Fatalf("unexpected appPool role: user=%q super=%v bypassrls=%v", gotUser, isSuper, bypassRLS)
+	}
+	if !audSel || !audIns || audUpd || audDel {
+		t.Fatalf("audit_events privileges mismatch: sel=%v ins=%v upd=%v del=%v", audSel, audIns, audUpd, audDel)
+	}
+	if !ckptSel || !ckptIns || ckptUpd || ckptDel {
+		t.Fatalf("audit_integrity_checkpoints privileges mismatch: sel=%v ins=%v upd=%v del=%v", ckptSel, ckptIns, ckptUpd, ckptDel)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	suffix := strings.ReplaceAll(db.NewUUIDv7(), "-", "")
+	suffix = suffix[len(suffix)-8:]
+
+	type orgSeed struct {
+		orgID            string
+		userID           string
+		appID            string
+		eventID          string
+		reminderID       string
+		endpointID       string
+		deliveryID       string
+		expiredExportID  string
+		expiredExportKey string
+		processingExpID  string
+		evidenceID       string
+		auditStartHash   string
+		auditEndHash     string
+		auditEventCount  int
+	}
+
+	seedOrg := func(label string, auditCount int) orgSeed {
+		t.Helper()
+		s := orgSeed{
+			orgID:           db.NewUUIDv7(),
+			userID:          db.NewUUIDv7(),
+			appID:           db.NewUUIDv7(),
+			eventID:         db.NewUUIDv7(),
+			reminderID:      db.NewUUIDv7(),
+			endpointID:      db.NewUUIDv7(),
+			deliveryID:      db.NewUUIDv7(),
+			expiredExportID: db.NewUUIDv7(),
+			processingExpID: db.NewUUIDv7(),
+			evidenceID:      db.NewUUIDv7(),
+			auditEventCount: auditCount,
+		}
+		s.expiredExportKey = fmt.Sprintf("%s/exports/%s.csv", s.orgID, s.expiredExportID)
+
+		if _, err := adminPool.Exec(ctx,
+			`INSERT INTO organisations (id, legal_name, slug, status)
+			 VALUES ($1, $2, $3, 'active')`,
+			s.orgID, "Worker RLS Org "+label, fmt.Sprintf("worker-rls-%s-%s", label, suffix),
+		); err != nil {
+			t.Fatalf("seed org %s: %v", label, err)
+		}
+		if _, err := adminPool.Exec(ctx,
+			`INSERT INTO users (id, name, email, email_verified)
+			 VALUES ($1, $2, $3, true)`,
+			s.userID, "Worker RLS User "+label, fmt.Sprintf("worker-rls-%s-%s@example.test", label, suffix),
+		); err != nil {
+			t.Fatalf("seed user %s: %v", label, err)
+		}
+		if _, err := adminPool.Exec(ctx,
+			`INSERT INTO organisation_keys (id, organisation_id, custody_mode, kms_key_arn, key_version, status, validation_status)
+			 VALUES ($1, $2, 'client_owned', $3, 1, 'active', 'passed')`,
+			db.NewUUIDv7(), s.orgID, fmt.Sprintf("arn:aws:kms:ap-southeast-2:123456789012:key/worker-rls-%s-%s", label, suffix),
+		); err != nil {
+			t.Fatalf("seed organisation_keys %s: %v", label, err)
+		}
+		if _, err := adminPool.Exec(ctx,
+			`INSERT INTO applications (id, organisation_id, reference, applicant_name, status, priority)
+			 VALUES ($1, $2, $3, $4, 'draft', 'normal')`,
+			s.appID, s.orgID, fmt.Sprintf("WRLS-%s-%s", label, suffix), "Worker RLS Applicant "+label,
+		); err != nil {
+			t.Fatalf("seed application %s: %v", label, err)
+		}
+
+		// 1. Due 7-day calendar reminder (event 6 days out with 7-day lead -> trigger 24h ago).
+		if _, err := adminPool.Exec(ctx,
+			`INSERT INTO calendar_events (id, organisation_id, title, start_at, status, created_by_user_id)
+			 VALUES ($1, $2, $3, $4, 'scheduled', $5)`,
+			s.eventID, s.orgID, "7-Day Lead Event "+label, now.Add(6*24*time.Hour), s.userID,
+		); err != nil {
+			t.Fatalf("seed calendar_event %s: %v", label, err)
+		}
+		if _, err := adminPool.Exec(ctx,
+			`INSERT INTO calendar_event_reminders (id, organisation_id, event_id, minutes_before, channel)
+			 VALUES ($1, $2, $3, 10080, 'in_app')`,
+			s.reminderID, s.orgID, s.eventID,
+		); err != nil {
+			t.Fatalf("seed calendar_event_reminder %s: %v", label, err)
+		}
+
+		// 2. Stale pending webhook delivery (> 5m old).
+		if _, err := adminPool.Exec(ctx,
+			`INSERT INTO webhook_endpoints (id, organisation_id, url, secret, events, active)
+			 VALUES ($1, $2, 'https://hooks.example.test/rls', '{"v":1,"alg":"aes-256-gcm","ct":"dummy"}', '["application.created"]'::jsonb, true)`,
+			s.endpointID, s.orgID,
+		); err != nil {
+			t.Fatalf("seed webhook_endpoint %s: %v", label, err)
+		}
+		staleTime := now.Add(-15 * time.Minute)
+		if _, err := adminPool.Exec(ctx,
+			`INSERT INTO webhook_deliveries (id, organisation_id, endpoint_id, event, payload, status, created_at, updated_at)
+			 VALUES ($1, $2, $3, 'application.created', '{"ok":true}'::jsonb, 'pending', $4, $4)`,
+			s.deliveryID, s.orgID, s.endpointID, staleTime,
+		); err != nil {
+			t.Fatalf("seed webhook_delivery %s: %v", label, err)
+		}
+
+		// 3. Expired ready export request (for handleExportSweep) + stale processing export (for heartbeat).
+		if _, err := adminPool.Exec(ctx,
+			`INSERT INTO export_requests (id, organisation_id, type, status, object_key, expires_at, created_at, updated_at)
+			 VALUES ($1, $2, 'applications', 'ready', $3, $4, $5, $5)`,
+			s.expiredExportID, s.orgID, s.expiredExportKey, now.Add(-1*time.Hour), staleTime,
+		); err != nil {
+			t.Fatalf("seed expired export_request %s: %v", label, err)
+		}
+		processingStale := now.Add(-20 * time.Minute)
+		if _, err := adminPool.Exec(ctx,
+			`INSERT INTO export_requests (id, organisation_id, type, status, started_at, attempts, created_at, updated_at)
+			 VALUES ($1, $2, 'applications', 'processing', $3, 1, $3, $3)`,
+			s.processingExpID, s.orgID, processingStale,
+		); err != nil {
+			t.Fatalf("seed processing export_request %s: %v", label, err)
+		}
+
+		// 4. Stuck quarantined evidence (> 5m old).
+		if _, err := adminPool.Exec(ctx,
+			`INSERT INTO evidence (id, organisation_id, application_id, file_name, declared_content_type, size_bytes, status, quarantine_key, created_at, updated_at)
+			 VALUES ($1, $2, $3, 'doc.pdf', 'application/pdf', 1024, 'quarantined', $4, $5, $5)`,
+			s.evidenceID, s.orgID, s.appID, fmt.Sprintf("%s/quarantine/%s", s.orgID, s.evidenceID), staleTime,
+		); err != nil {
+			t.Fatalf("seed evidence %s: %v", label, err)
+		}
+
+		// 5. Valid tenant audit chain (append via audit.RecordAudit using adminPool).
+		role := "system"
+		for i := 0; i < auditCount; i++ {
+			rec, err := audit.RecordAudit(ctx, adminPool, audit.EventInput{
+				Action:         fmt.Sprintf("worker.rls_test_%d", i),
+				ResourceType:   "application",
+				ResourceID:     &s.appID,
+				Result:         audit.ResultSuccess,
+				OrganisationID: &s.orgID,
+				ActingRole:     &role,
+			})
+			if err != nil {
+				t.Fatalf("seed audit event %d for %s: %v", i, label, err)
+			}
+			if i == 0 {
+				s.auditStartHash = rec.Hash
+			}
+			s.auditEndHash = rec.Hash
+		}
+
+		return s
+	}
+
+	orgA := seedOrg("a", 2)
+	orgB := seedOrg("b", 3)
+
+	t.Cleanup(func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_, _ = adminPool.Exec(cleanCtx, `DELETE FROM organisations WHERE id = ANY($1::uuid[])`, []string{orgA.orgID, orgB.orgID})
+		_, _ = adminPool.Exec(cleanCtx, `DELETE FROM users WHERE id = ANY($1::uuid[])`, []string{orgA.userID, orgB.userID})
+	})
+
+	// Sanity-check: raw unscoped queries on appPool fail closed (0 rows visible under RLS).
+	for _, table := range []string{"calendar_event_reminders", "webhook_deliveries", "export_requests", "evidence"} {
+		var count int
+		if err := appPool.QueryRow(ctx, `SELECT COUNT(*) FROM `+table).Scan(&count); err != nil {
+			t.Fatalf("raw appPool count %s: %v", table, err)
+		}
+		if count != 0 {
+			t.Fatalf("raw appPool saw %d rows in %s without app.org_id, want 0 (fail-closed RLS)", count, table)
+		}
+	}
+
+	mc := &mockTaskClient{}
+	drainTasks := func() []*asynq.Task {
+		mc.mu.Lock()
+		defer mc.mu.Unlock()
+		out := append([]*asynq.Task(nil), mc.tasks...)
+		mc.tasks = nil
+		return out
+	}
+
+	proc := NewProcessor(Deps{
+		Pool:                    appPool,
+		Enqueuer:                NewEnqueuerWithClient(mc),
+		Now:                     func() time.Time { return now },
+		ExportHeartbeatInterval: 20 * time.Millisecond,
+	})
+	mux := proc.ServeMux()
+
+	tenantPayloadA, _ := json.Marshal(TenantPayload{
+		OrganisationID: orgA.orgID,
+		CorrelationID:  "corr-worker-rls-a",
+	})
+
+	t.Run("handleReminderSweep", func(t *testing.T) {
+		drainTasks()
+		if err := mux.ProcessTask(ctx, asynq.NewTask(TaskReminderSweep, tenantPayloadA)); err != nil {
+			t.Fatalf("handleReminderSweep under NOBYPASSRLS failed: %v", err)
+		}
+
+		tasks := drainTasks()
+		if len(tasks) != 1 {
+			t.Fatalf("enqueued tasks = %d, want 1 (Org A reminder only)", len(tasks))
+		}
+		if tasks[0].Type() != TaskNotificationSend {
+			t.Fatalf("task type = %q, want %q", tasks[0].Type(), TaskNotificationSend)
+		}
+		var np NotificationPayload
+		if err := json.Unmarshal(tasks[0].Payload(), &np); err != nil {
+			t.Fatalf("decode notification payload: %v", err)
+		}
+		if np.OrganisationID != orgA.orgID {
+			t.Fatalf("notification org = %q, want %q", np.OrganisationID, orgA.orgID)
+		}
+
+		var resID string
+		if err := adminPool.QueryRow(ctx, `SELECT resource_id FROM notifications WHERE id = $1`, np.NotificationID).Scan(&resID); err != nil {
+			t.Fatalf("read notification %s: %v", np.NotificationID, err)
+		}
+		if resID != orgA.eventID {
+			t.Fatalf("notification resource_id = %q, want orgA event %q", resID, orgA.eventID)
+		}
+
+		var sentA, sentB *time.Time
+		if err := adminPool.QueryRow(ctx, `SELECT sent_at FROM calendar_event_reminders WHERE id = $1`, orgA.reminderID).Scan(&sentA); err != nil {
+			t.Fatalf("read orgA reminder: %v", err)
+		}
+		if err := adminPool.QueryRow(ctx, `SELECT sent_at FROM calendar_event_reminders WHERE id = $1`, orgB.reminderID).Scan(&sentB); err != nil {
+			t.Fatalf("read orgB reminder: %v", err)
+		}
+		if sentA == nil {
+			t.Fatalf("expected Org A reminder marked sent_at")
+		}
+		if sentB != nil {
+			t.Fatalf("Org B reminder was unexpectedly mutated: sent_at=%v", sentB)
+		}
+		var orgBNotifs int
+		if err := adminPool.QueryRow(ctx, `SELECT COUNT(*) FROM notifications WHERE organisation_id = $1`, orgB.orgID).Scan(&orgBNotifs); err != nil {
+			t.Fatalf("count orgB notifications: %v", err)
+		}
+		if orgBNotifs != 0 {
+			t.Fatalf("Org B notifications = %d, want 0", orgBNotifs)
+		}
+	})
+
+	t.Run("handleWebhookSweep", func(t *testing.T) {
+		drainTasks()
+		if err := mux.ProcessTask(ctx, asynq.NewTask(TaskWebhookSweep, tenantPayloadA)); err != nil {
+			t.Fatalf("handleWebhookSweep under NOBYPASSRLS failed: %v", err)
+		}
+
+		tasks := drainTasks()
+		if len(tasks) != 1 {
+			t.Fatalf("enqueued webhook tasks = %d, want 1 (Org A delivery only)", len(tasks))
+		}
+		if tasks[0].Type() != TaskWebhookDeliver {
+			t.Fatalf("task type = %q, want %q", tasks[0].Type(), TaskWebhookDeliver)
+		}
+		var wp WebhookPayload
+		if err := json.Unmarshal(tasks[0].Payload(), &wp); err != nil {
+			t.Fatalf("decode webhook payload: %v", err)
+		}
+		if wp.OrganisationID != orgA.orgID || wp.DeliveryID != orgA.deliveryID {
+			t.Fatalf("enqueued webhook = (%s, %s), want (%s, %s) and never orgB (%s)",
+				wp.OrganisationID, wp.DeliveryID, orgA.orgID, orgA.deliveryID, orgB.deliveryID)
+		}
+	})
+
+	t.Run("handleExportSweep_and_heartbeat", func(t *testing.T) {
+		if err := mux.ProcessTask(ctx, asynq.NewTask(TaskExportSweep, tenantPayloadA)); err != nil {
+			t.Fatalf("handleExportSweep under NOBYPASSRLS failed: %v", err)
+		}
+
+		var (
+			statusA, statusB string
+			keyA, keyB       *string
+		)
+		if err := adminPool.QueryRow(ctx, `SELECT status::text, object_key FROM export_requests WHERE id = $1`, orgA.expiredExportID).Scan(&statusA, &keyA); err != nil {
+			t.Fatalf("read orgA export: %v", err)
+		}
+		if err := adminPool.QueryRow(ctx, `SELECT status::text, object_key FROM export_requests WHERE id = $1`, orgB.expiredExportID).Scan(&statusB, &keyB); err != nil {
+			t.Fatalf("read orgB export: %v", err)
+		}
+		if statusA != "expired" || keyA != nil {
+			t.Fatalf("Org A expired export = (status=%q, key=%v), want (expired, nil)", statusA, keyA)
+		}
+		if statusB != "ready" || keyB == nil || *keyB != orgB.expiredExportKey {
+			t.Fatalf("Org B export was unexpectedly mutated: status=%q key=%v", statusB, keyB)
+		}
+
+		// Also verify the export claim heartbeat goroutine advances Org A's updated_at
+		// cleanly under NOBYPASSRLS without touching Org B's processing export.
+		var beforeB time.Time
+		if err := adminPool.QueryRow(ctx, `SELECT updated_at FROM export_requests WHERE id = $1`, orgB.processingExpID).Scan(&beforeB); err != nil {
+			t.Fatalf("read orgB processing export before heartbeat: %v", err)
+		}
+		stopHB := proc.startExportHeartbeat(ctx, orgA.orgID, orgA.processingExpID)
+		deadline := time.Now().Add(2 * time.Second)
+		advanced := false
+		for time.Now().Before(deadline) {
+			var ts time.Time
+			if err := adminPool.QueryRow(ctx, `SELECT updated_at FROM export_requests WHERE id = $1`, orgA.processingExpID).Scan(&ts); err != nil {
+				stopHB()
+				t.Fatalf("read orgA processing export during heartbeat: %v", err)
+			}
+			if ts.After(now.Add(-5 * time.Minute)) {
+				advanced = true
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		stopHB()
+		if !advanced {
+			t.Fatalf("export heartbeat did not advance Org A updated_at under NOBYPASSRLS")
+		}
+		var afterB time.Time
+		if err := adminPool.QueryRow(ctx, `SELECT updated_at FROM export_requests WHERE id = $1`, orgB.processingExpID).Scan(&afterB); err != nil {
+			t.Fatalf("read orgB processing export after heartbeat: %v", err)
+		}
+		if !afterB.Equal(beforeB) {
+			t.Fatalf("Org B processing export updated_at changed: before=%v after=%v", beforeB, afterB)
+		}
+	})
+
+	t.Run("handleMalwareScanSweep", func(t *testing.T) {
+		drainTasks()
+		if err := mux.ProcessTask(ctx, asynq.NewTask(TaskMalwareScanSweep, tenantPayloadA)); err != nil {
+			t.Fatalf("handleMalwareScanSweep under NOBYPASSRLS failed: %v", err)
+		}
+
+		tasks := drainTasks()
+		if len(tasks) != 1 {
+			t.Fatalf("enqueued malware scan tasks = %d, want 1 (Org A quarantined evidence only)", len(tasks))
+		}
+		if tasks[0].Type() != TaskMalwareScan {
+			t.Fatalf("task type = %q, want %q", tasks[0].Type(), TaskMalwareScan)
+		}
+		var mp MalwareScanPayload
+		if err := json.Unmarshal(tasks[0].Payload(), &mp); err != nil {
+			t.Fatalf("decode malware scan payload: %v", err)
+		}
+		if mp.OrganisationID != orgA.orgID || mp.EvidenceID != orgA.evidenceID {
+			t.Fatalf("enqueued malware scan = (%s, %s), want (%s, %s) and never orgB (%s)",
+				mp.OrganisationID, mp.EvidenceID, orgA.orgID, orgA.evidenceID, orgB.evidenceID)
+		}
+	})
+
+	t.Run("handleAuditVerify", func(t *testing.T) {
+		auditPayloadA, _ := json.Marshal(AuditVerifyPayload{
+			OrganisationID: orgA.orgID,
+			CorrelationID:  "corr-worker-rls-audit-a",
+		})
+		if err := mux.ProcessTask(ctx, asynq.NewTask(TaskAuditVerify, auditPayloadA)); err != nil {
+			t.Fatalf("handleAuditVerify under NOBYPASSRLS failed: %v", err)
+		}
+
+		var (
+			eventCount int
+			startHash  string
+			endHash    string
+			verifiedAt *time.Time
+		)
+		if err := adminPool.QueryRow(ctx,
+			`SELECT event_count, start_hash, end_hash, verified_at
+			 FROM audit_integrity_checkpoints
+			 WHERE organisation_id = $1
+			 ORDER BY period_end DESC LIMIT 1`,
+			orgA.orgID,
+		).Scan(&eventCount, &startHash, &endHash, &verifiedAt); err != nil {
+			t.Fatalf("read Org A audit_integrity_checkpoints: %v", err)
+		}
+		if eventCount != orgA.auditEventCount || startHash != orgA.auditStartHash || endHash != orgA.auditEndHash || verifiedAt == nil {
+			t.Fatalf("Org A checkpoint = (count=%d start=%q end=%q verifiedAt=%v), want (count=%d start=%q end=%q non-nil)",
+				eventCount, startHash, endHash, verifiedAt, orgA.auditEventCount, orgA.auditStartHash, orgA.auditEndHash)
+		}
+
+		var orgBCheckpoints int
+		if err := adminPool.QueryRow(ctx,
+			`SELECT COUNT(*) FROM audit_integrity_checkpoints WHERE organisation_id = $1`,
+			orgB.orgID,
+		).Scan(&orgBCheckpoints); err != nil {
+			t.Fatalf("count Org B checkpoints: %v", err)
+		}
+		if orgBCheckpoints != 0 {
+			t.Fatalf("Org B audit_integrity_checkpoints = %d, want 0", orgBCheckpoints)
+		}
+	})
 }

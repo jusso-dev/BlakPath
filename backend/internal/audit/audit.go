@@ -680,6 +680,20 @@ func RecordAudit(ctx context.Context, txOrPool TxOrPool, input EventInput) (*Rec
 	lockKey := ChainLockKey(orgID)
 
 	appendInTx := func(tx pgx.Tx) (*RecordedAuditEvent, error) {
+		// Under NOBYPASSRLS / FORCE ROW LEVEL SECURITY, audit_events requires
+		// transaction-local `app.org_id` to match organisation_id when non-NULL
+		// (platform events with organisation_id IS NULL already satisfy the
+		// nullable-org policy). Only bind when not already set in the caller's
+		// transaction so a scoped tenant tx cannot be overwritten.
+		if orgID != nil && *orgID != "" {
+			if _, err := tx.Exec(ctx,
+				`SELECT CASE WHEN NULLIF(current_setting('app.org_id', true), '') IS NULL THEN set_config('app.org_id', $1, true) END`,
+				*orgID,
+			); err != nil {
+				return nil, fmt.Errorf("audit: bind tenant scope: %w", err)
+			}
+		}
+
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", lockKey); err != nil {
 			return nil, fmt.Errorf("audit: acquire chain lock: %w", err)
 		}

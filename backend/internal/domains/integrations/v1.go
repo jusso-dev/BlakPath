@@ -211,7 +211,7 @@ func (h *Handler) listApplicationsForTenant(ctx context.Context, tc *db.TenantCo
 		sqlQuery += " OFFSET " + addArg(q.Offset)
 	}
 
-	rows, err := h.pool.Query(ctx, sqlQuery, args...)
+	rows, err := db.ScopeFor(h.pool, tc.OrganisationID).Query(ctx, sqlQuery, args...)
 	if err != nil {
 		return ListApplicationsResult{}, err
 	}
@@ -262,7 +262,7 @@ func (h *Handler) getApplicationForTenant(ctx context.Context, tc *db.TenantCont
 		assigneeUserID  *string
 		applicantUserID *string
 	)
-	err := h.pool.QueryRow(ctx,
+	err := db.ScopeFor(h.pool, tc.OrganisationID).QueryRow(ctx,
 		`SELECT id, reference, applicant_name, status, priority, submitted_at, decided_at, created_at,
 		        current_assignee_user_id, applicant_user_id
 		 FROM applications
@@ -598,7 +598,7 @@ func (h *Handler) listDecisionsForTenant(ctx context.Context, tc *db.TenantConte
 		sqlQuery += " OFFSET " + addArg(q.Offset)
 	}
 
-	rows, err := h.pool.Query(ctx, sqlQuery, args...)
+	rows, err := db.ScopeFor(h.pool, tc.OrganisationID).Query(ctx, sqlQuery, args...)
 	if err != nil {
 		return ListDecisionsResult{}, err
 	}
@@ -680,7 +680,7 @@ func (h *Handler) listMeetingsForTenant(ctx context.Context, tc *db.TenantContex
 		sqlQuery += " OFFSET " + addArg(q.Offset)
 	}
 
-	rows, err := h.pool.Query(ctx, sqlQuery, args...)
+	rows, err := db.ScopeFor(h.pool, tc.OrganisationID).Query(ctx, sqlQuery, args...)
 	if err != nil {
 		return ListMeetingsResult{}, err
 	}

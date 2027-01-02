@@ -175,6 +175,10 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 		tr.Get("/api/rights-requests/{id}", h.handleGetRightsRequest)
 		tr.Post("/api/rights-requests/{id}/extend", h.handleExtendRightsRequest)
 		tr.Post("/api/rights-requests/{id}/transition", h.handleTransitionRightsRequest)
+		tr.With(withRecent(middleware.StepUpWindows.SensitiveAction)).
+			Get("/api/rights-requests/{id}/bundle", h.handleDownloadRightsRequestBundle)
+		tr.With(withRecent(middleware.StepUpWindows.Destructive)).
+			Post("/api/rights-requests/{id}/erasure", h.handleExecuteRightsRequestErasure)
 
 		// Break-Glass (tenant approver side)
 		tr.Get("/api/break-glass", h.handleListBreakGlass)

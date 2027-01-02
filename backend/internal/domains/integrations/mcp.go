@@ -305,7 +305,8 @@ func (h *Handler) tenantAIOptedIn(ctx context.Context, orgID string) (bool, erro
 	if h.pool == nil {
 		return false, nil
 	}
-	rows, err := h.pool.Query(ctx,
+	scope := db.ScopeFor(h.pool, orgID)
+	rows, err := scope.Query(ctx,
 		`SELECT organisation_id, enabled
 		 FROM feature_flags
 		 WHERE key = $1 AND (organisation_id IS NULL OR organisation_id = $2)`,
@@ -343,7 +344,7 @@ func (h *Handler) tenantAIOptedIn(ctx context.Context, orgID string) (bool, erro
 	}
 
 	var hasApproval bool
-	if err := h.pool.QueryRow(ctx,
+	if err := scope.QueryRow(ctx,
 		`SELECT EXISTS (SELECT 1 FROM ai_governance_approvals WHERE organisation_id = $1)`,
 		orgID,
 	).Scan(&hasApproval); err != nil {
@@ -620,7 +621,7 @@ func (h *Handler) callMCPTool(ctx context.Context, tc *db.TenantContext, name st
 		if _, err := h.getApplicationForTenant(ctx, tc, appID); err != nil {
 			return mcpToolBlock("Forbidden: the API key lacks the required scope for this tool.", allowPII, true)
 		}
-		rows, err := h.pool.Query(ctx,
+		rows, err := db.ScopeFor(h.pool, tc.OrganisationID).Query(ctx,
 			`SELECT id, relationship, relative_name, community, notes, relative_deceased, status, decision_note
 			 FROM family_links
 			 WHERE organisation_id = $1 AND application_id = $2 AND deleted_at IS NULL
@@ -676,7 +677,7 @@ func (h *Handler) callMCPTool(ctx context.Context, tc *db.TenantContext, name st
 		if _, err := h.getApplicationForTenant(ctx, tc, appID); err != nil {
 			return mcpToolBlock("Forbidden: the API key lacks the required scope for this tool.", allowPII, true)
 		}
-		rows, err := h.pool.Query(ctx,
+		rows, err := db.ScopeFor(h.pool, tc.OrganisationID).Query(ctx,
 			`SELECT id, proposed_outcome, final_outcome, status
 			 FROM decisions
 			 WHERE organisation_id = $1 AND application_id = $2 AND deleted_at IS NULL
@@ -711,7 +712,7 @@ func (h *Handler) callMCPTool(ctx context.Context, tc *db.TenantContext, name st
 			!tc.HasPermission(string(permissions.PermMeetingAgendaManage)) {
 			return mcpToolBlock("Forbidden: the API key lacks the required scope for this tool.", allowPII, true)
 		}
-		rows, err := h.pool.Query(ctx,
+		rows, err := db.ScopeFor(h.pool, tc.OrganisationID).Query(ctx,
 			`SELECT id, title, scheduled_start, status
 			 FROM meetings
 			 WHERE organisation_id = $1 AND deleted_at IS NULL
@@ -758,8 +759,9 @@ func (h *Handler) callMCPTool(ctx context.Context, tc *db.TenantContext, name st
 }
 
 func (h *Handler) readOrganisationStats(ctx context.Context, orgID string) (map[string]any, error) {
+	scope := db.ScopeFor(h.pool, orgID)
 	byStatus := make(map[string]int64)
-	rows, err := h.pool.Query(ctx,
+	rows, err := scope.Query(ctx,
 		`SELECT status, COUNT(*) FROM applications
 		 WHERE organisation_id = $1 AND deleted_at IS NULL
 		 GROUP BY status`,
@@ -783,22 +785,22 @@ func (h *Handler) readOrganisationStats(ctx context.Context, orgID string) (map[
 	}
 
 	var evidencePending, evidenceInfected, decisionsPending, meetingsUpcoming int64
-	_ = h.pool.QueryRow(ctx,
+	_ = scope.QueryRow(ctx,
 		`SELECT COUNT(*) FROM evidence
 		 WHERE organisation_id = $1 AND status IN ('pending', 'quarantined') AND deleted_at IS NULL`,
 		orgID,
 	).Scan(&evidencePending)
-	_ = h.pool.QueryRow(ctx,
+	_ = scope.QueryRow(ctx,
 		`SELECT COUNT(*) FROM evidence
 		 WHERE organisation_id = $1 AND status = 'infected' AND deleted_at IS NULL`,
 		orgID,
 	).Scan(&evidenceInfected)
-	_ = h.pool.QueryRow(ctx,
+	_ = scope.QueryRow(ctx,
 		`SELECT COUNT(*) FROM decisions
 		 WHERE organisation_id = $1 AND status = 'proposed' AND deleted_at IS NULL`,
 		orgID,
 	).Scan(&decisionsPending)
-	_ = h.pool.QueryRow(ctx,
+	_ = scope.QueryRow(ctx,
 		`SELECT COUNT(*) FROM meetings
 		 WHERE organisation_id = $1 AND status = 'scheduled' AND scheduled_start >= $2 AND deleted_at IS NULL`,
 		orgID, h.now(),

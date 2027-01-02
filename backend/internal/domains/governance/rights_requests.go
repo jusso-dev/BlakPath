@@ -2156,3 +2156,46 @@ func (h *Handler) ExecuteRightsRequestErasure(ctx context.Context, rightsRequest
 		FamilyLinksAnonymised:   int64(len(flIDs)),
 	}, nil
 }
+
+func rightsSubjectBundleFilename(reference string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(reference) {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			b.WriteRune(r)
+		}
+	}
+	safe := b.String()
+	if safe == "" {
+		safe = "record"
+	}
+	return fmt.Sprintf("subject-access-%s.pdf", safe)
+}
+
+func (h *Handler) handleDownloadRightsRequestBundle(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	includeDeceased := r.URL.Query().Get("includeDeceasedNames") == "true"
+
+	bundle, pdfBytes, err := h.CompileRightsRequestSubjectBundle(r.Context(), id, includeDeceased)
+	if err != nil {
+		middleware.WriteError(w, r, err)
+		return
+	}
+
+	filename := rightsSubjectBundleFilename(bundle.Application.Reference)
+	w.Header().Set("Content-Type", "application/pdf")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(pdfBytes)
+}
+
+func (h *Handler) handleExecuteRightsRequestErasure(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	res, err := h.ExecuteRightsRequestErasure(r.Context(), id)
+	if err != nil {
+		middleware.WriteError(w, r, err)
+		return
+	}
+	middleware.WriteJSON(w, http.StatusOK, map[string]any{"erasure": res})
+}

@@ -258,7 +258,12 @@ func (h *Handler) handleListSCIMCredentials(w http.ResponseWriter, r *http.Reque
 		middleware.WriteError(w, r, err)
 		return
 	}
-	rows, err := h.pool.Query(ctx,
+	scope, err := db.ScopeFromContext(ctx, h.pool)
+	if err != nil {
+		middleware.WriteError(w, r, err)
+		return
+	}
+	rows, err := scope.Query(ctx,
 		`SELECT id, name, prefix, allow_organisation_admin, last_used_at, expires_at, revoked_at, created_at
 		 FROM scim_credentials
 		 WHERE organisation_id = $1
@@ -569,7 +574,7 @@ func (h *Handler) isSCIMAllowed(ctx context.Context, orgID string) (bool, error)
 	if h.pool == nil {
 		return false, nil
 	}
-	rows, err := h.pool.Query(ctx,
+	rows, err := db.ScopeFor(h.pool, orgID).Query(ctx,
 		`SELECT organisation_id, enabled
 		 FROM feature_flags
 		 WHERE key = $1 AND (organisation_id IS NULL OR organisation_id = $2)`,
@@ -643,13 +648,17 @@ func (h *Handler) authenticateSCIM(ctx context.Context, r *http.Request, pathOrg
 		expiresAt     *time.Time
 		orgStatus     string
 	)
-	err = h.pool.QueryRow(ctx,
+	// pathOrgID is already validated from the route `/api/scim/v2/{orgId}/Users`
+	// and credentials are only accepted when credOrgID == pathOrgID, so scoping
+	// the lookup to pathOrgID enforces tenant RLS before credential verification.
+	scope := db.ScopeFor(h.pool, pathOrgID)
+	err = scope.QueryRow(ctx,
 		`SELECT c.id, c.organisation_id, c.allow_organisation_admin, c.revoked_at, c.expires_at, o.status
 		 FROM scim_credentials c
 		 INNER JOIN organisations o ON o.id = c.organisation_id
-		 WHERE c.token_hash = $1
+		 WHERE c.organisation_id = $1 AND c.token_hash = $2
 		 LIMIT 1`,
-		crypto.SHA256Hex(raw),
+		pathOrgID, crypto.SHA256Hex(raw),
 	).Scan(&credID, &credOrgID, &allowOrgAdmin, &revokedAt, &expiresAt, &orgStatus)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, db.ErrForbidden()
@@ -668,7 +677,7 @@ func (h *Handler) authenticateSCIM(ctx context.Context, r *http.Request, pathOrg
 	}
 
 	// Best-effort last_used_at update.
-	_, _ = h.pool.Exec(ctx, `UPDATE scim_credentials SET last_used_at = $1 WHERE id = $2`, h.now(), credID)
+	_, _ = scope.Exec(ctx, `UPDATE scim_credentials SET last_used_at = $1 WHERE organisation_id = $2 AND id = $3`, h.now(), credOrgID, credID)
 
 	return &SCIMPrincipal{
 		OrganisationID:         credOrgID,
@@ -1000,7 +1009,8 @@ func (h *Handler) handleSCIMPostUsers(w http.ResponseWriter, r *http.Request) {
 		userID = db.NewUUIDv7()
 	}
 
-	tx, err := h.pool.Begin(ctx)
+	scope := db.ScopeFor(h.pool, principal.OrganisationID)
+	tx, err := scope.Begin(ctx)
 	if err != nil {
 		WriteSCIMError(w, r, err)
 		return
@@ -1261,7 +1271,8 @@ func (h *Handler) handleSCIMPatchUsers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tx, err := h.pool.Begin(ctx)
+	scope := db.ScopeFor(h.pool, principal.OrganisationID)
+	tx, err := scope.Begin(ctx)
 	if err != nil {
 		WriteSCIMError(w, r, err)
 		return
@@ -1410,7 +1421,8 @@ func (h *Handler) handleSCIMDeleteUsers(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	tx, err := h.pool.Begin(ctx)
+	scope := db.ScopeFor(h.pool, principal.OrganisationID)
+	tx, err := scope.Begin(ctx)
 	if err != nil {
 		WriteSCIMError(w, r, err)
 		return

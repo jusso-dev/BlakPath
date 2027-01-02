@@ -9,6 +9,7 @@
 export const RIGHTS_REQUEST_TYPES = [
   'access',
   'correction',
+  'erasure',
   'complaint',
   'consent_withdrawal',
 ] as const;
@@ -17,6 +18,7 @@ export type RightsRequestType = (typeof RIGHTS_REQUEST_TYPES)[number];
 export const RIGHTS_REQUEST_TYPE_LABELS: Record<RightsRequestType, string> = {
   access: 'Access request',
   correction: 'Correction request',
+  erasure: 'Erasure request',
   complaint: 'Privacy complaint',
   consent_withdrawal: 'Withdrawal of consent',
 };
@@ -25,6 +27,7 @@ export const RIGHTS_REQUEST_TYPE_LABELS: Record<RightsRequestType, string> = {
 export const RIGHTS_REQUEST_TYPE_OPTIONS: Record<RightsRequestType, string> = {
   access: 'Access to their information (APP 12)',
   correction: 'Correction of their information (APP 13)',
+  erasure: 'Erasure / anonymisation of their information',
   complaint: 'Complaint about privacy',
   consent_withdrawal: 'Withdrawal of consent',
 };

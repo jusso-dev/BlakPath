@@ -116,7 +116,7 @@ func scanBreakGlassRow(row pgx.Row) (BreakGlassRow, error) {
 }
 
 func (h *Handler) breakGlassApproverIDs(ctx context.Context, orgID string) ([]string, error) {
-	rows, err := h.pool.Query(ctx, `
+	rows, err := db.ScopeFor(h.pool, orgID).Query(ctx, `
 		SELECT DISTINCT m.user_id
 		FROM memberships m
 		INNER JOIN membership_roles mr ON mr.membership_id = m.id
@@ -148,9 +148,10 @@ func (h *Handler) notifyBreakGlassApprovers(ctx context.Context, orgID, correlat
 	if len(approvers) == 0 {
 		return db.NewAppError(409, "BREAK_GLASS_NOTIFY_FAILED", "No tenant approver is available to notify.")
 	}
+	scope := db.ScopeFor(h.pool, orgID)
 	for _, userID := range approvers {
 		notifID := db.NewUUIDv7()
-		_, err := h.pool.Exec(ctx, `
+		_, err := scope.Exec(ctx, `
 			INSERT INTO notifications (
 				id, organisation_id, user_id, type, title, body, resource_type, resource_id
 			) VALUES ($1, $2, $3, $4, $5, $6, 'break_glass_request', $7)
@@ -160,7 +161,7 @@ func (h *Handler) notifyBreakGlassApprovers(ctx context.Context, orgID, correlat
 		}
 		if h.enqueueNotification != nil {
 			var wantsEmail bool
-			_ = h.pool.QueryRow(ctx, `
+			_ = scope.QueryRow(ctx, `
 				SELECT COALESCE(email_notifications, true)
 				FROM memberships WHERE organisation_id = $1 AND user_id = $2 LIMIT 1
 			`, orgID, userID).Scan(&wantsEmail)
@@ -266,7 +267,10 @@ func (h *Handler) ListBreakGlassRequests(ctx context.Context) ([]BreakGlassRow, 
 	return out, rows.Err()
 }
 
-// ListOwnBreakGlassRequests lists break-glass requests raised by userID.
+// ListOwnBreakGlassRequests lists break-glass requests raised by userID across
+// organisations (platform-operator cross-org view). Under a NOBYPASSRLS role
+// with FORCE RLS on break_glass_requests, this requires a SECURITY DEFINER
+// operator helper function.
 func (h *Handler) ListOwnBreakGlassRequests(ctx context.Context, userID string) ([]BreakGlassRow, error) {
 	rows, err := h.pool.Query(ctx, `
 		SELECT id, organisation_id, support_case_ref, requested_by_user_id,
@@ -357,9 +361,10 @@ func (h *Handler) handleRequestBreakGlass(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	scope := db.ScopeFor(h.pool, body.OrganisationID)
 	// Refuse if a previous post-use review is overdue for this org.
 	var overdueExists bool
-	if err := h.pool.QueryRow(ctx, `
+	if err := scope.QueryRow(ctx, `
 		SELECT EXISTS (
 			SELECT 1 FROM break_glass_requests
 			WHERE organisation_id = $1
@@ -394,7 +399,7 @@ func (h *Handler) handleRequestBreakGlass(w http.ResponseWriter, r *http.Request
 		corrID = db.NewUUIDv7()
 	}
 
-	tx, err := h.pool.Begin(ctx)
+	tx, err := scope.Begin(ctx)
 	if err != nil {
 		middleware.WriteError(w, r, err)
 		return
@@ -806,6 +811,9 @@ func (h *Handler) handleActivateBreakGlass(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	// Pre-tenant platform-operator lookup: orgID is unknown until break-glass
+	// request ID is resolved. Under a NOBYPASSRLS role with FORCE RLS on
+	// break_glass_requests, this lookup requires a SECURITY DEFINER helper.
 	req, err := scanBreakGlassRow(h.pool.QueryRow(ctx, `
 		SELECT id, organisation_id, support_case_ref, requested_by_user_id,
 		       purpose, scope, status, denial_reason, approved_by_user_id,
@@ -838,12 +846,13 @@ func (h *Handler) handleActivateBreakGlass(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	scope := db.ScopeFor(h.pool, req.OrganisationID)
 	reviewDueAt := AddSydneyBusinessDays(now, BreakGlassReviewBusinessDays)
-	tag, err := h.pool.Exec(ctx, `
+	tag, err := scope.Exec(ctx, `
 		UPDATE break_glass_requests
 		SET status = 'active', activated_at = $1, review_due_at = $2, updated_at = now()
-		WHERE id = $3 AND status = 'approved' AND requested_by_user_id = $4
-	`, now, reviewDueAt, id, sess.UserID)
+		WHERE organisation_id = $3 AND id = $4 AND status = 'approved' AND requested_by_user_id = $5
+	`, now, reviewDueAt, req.OrganisationID, id, sess.UserID)
 	if err != nil {
 		middleware.WriteError(w, r, err)
 		return
@@ -860,16 +869,16 @@ func (h *Handler) handleActivateBreakGlass(w http.ResponseWriter, r *http.Reques
 	dueStr := reviewDueAt.In(sydneyLocation()).Format("Monday, 2 January 2006 at 15:04")
 	notifBody := fmt.Sprintf("Emergency read access is active for support case %s. It is read-only and ends at expiry. A review record is due by %s (5 business days, Australia/Sydney, weekends excluded). Open Break-glass in BlakPath. This does not decide Aboriginality.", req.SupportCaseRef, dueStr)
 	if err := h.notifyBreakGlassApprovers(ctx, req.OrganisationID, corrID, id, "break_glass.activated", "Emergency access is active", notifBody); err != nil {
-		_, _ = h.pool.Exec(ctx, `
+		_, _ = scope.Exec(ctx, `
 			UPDATE break_glass_requests
 			SET status = 'approved', activated_at = NULL, review_due_at = NULL, updated_at = now()
-			WHERE id = $1 AND status = 'active' AND tenant_notified_at IS NULL
-		`, id)
+			WHERE organisation_id = $1 AND id = $2 AND status = 'active' AND tenant_notified_at IS NULL
+		`, req.OrganisationID, id)
 		middleware.WriteError(w, r, err)
 		return
 	}
 
-	tx, err := h.pool.Begin(ctx)
+	tx, err := scope.Begin(ctx)
 	if err != nil {
 		middleware.WriteError(w, r, err)
 		return
@@ -877,8 +886,9 @@ func (h *Handler) handleActivateBreakGlass(w http.ResponseWriter, r *http.Reques
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	if _, err := tx.Exec(ctx, `
-		UPDATE break_glass_requests SET tenant_notified_at = now(), updated_at = now() WHERE id = $1
-	`, id); err != nil {
+		UPDATE break_glass_requests SET tenant_notified_at = now(), updated_at = now()
+		WHERE organisation_id = $1 AND id = $2
+	`, req.OrganisationID, id); err != nil {
 		middleware.WriteError(w, r, err)
 		return
 	}
@@ -916,6 +926,9 @@ func (h *Handler) resolveBreakGlassContext(ctx context.Context, r *http.Request,
 	if !db.IsUUID(requestID) {
 		return nil, db.ErrForbidden()
 	}
+	// Pre-tenant platform-operator lookup: orgID is unknown until grant ID is
+	// resolved. Under a NOBYPASSRLS role with FORCE RLS on break_glass_requests,
+	// this lookup requires a SECURITY DEFINER helper.
 	req, err := scanBreakGlassRow(h.pool.QueryRow(ctx, `
 		SELECT id, organisation_id, support_case_ref, requested_by_user_id,
 		       purpose, scope, status, denial_reason, approved_by_user_id,
@@ -968,12 +981,12 @@ func (h *Handler) resolveBreakGlassContext(ctx context.Context, r *http.Request,
 
 	now := h.now()
 	if req.Status == "active" && req.ExpiresAt != nil && !req.ExpiresAt.After(now) {
-		tx, txErr := h.pool.Begin(ctx)
+		tx, txErr := db.ScopeFor(h.pool, req.OrganisationID).Begin(ctx)
 		if txErr == nil {
 			tag, uErr := tx.Exec(ctx, `
 				UPDATE break_glass_requests SET status = 'expired', updated_at = now()
-				WHERE id = $1 AND status = 'active'
-			`, req.ID)
+				WHERE organisation_id = $1 AND id = $2 AND status = 'active'
+			`, req.OrganisationID, req.ID)
 			if uErr == nil && tag.RowsAffected() > 0 {
 				orgID := req.OrganisationID
 				role := "system"

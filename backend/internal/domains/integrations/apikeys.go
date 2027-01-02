@@ -116,7 +116,12 @@ func (h *Handler) handleListAPIKeys(w http.ResponseWriter, r *http.Request) {
 		middleware.WriteError(w, r, err)
 		return
 	}
-	rows, err := h.pool.Query(ctx,
+	scope, err := db.ScopeFromContext(ctx, h.pool)
+	if err != nil {
+		middleware.WriteError(w, r, err)
+		return
+	}
+	rows, err := scope.Query(ctx,
 		`SELECT id, name, prefix, scopes, purpose, destination, last_used_at, expires_at, revoked_at, created_at
 		 FROM api_keys
 		 WHERE organisation_id = $1
@@ -335,6 +340,9 @@ func (h *Handler) ResolveAPIKey(ctx context.Context, r *http.Request, policy mid
 		expiresAt *time.Time
 		orgStatus string
 	)
+	// Pre-tenant credential lookup: orgID is unknown until key_hash is resolved.
+	// Note: under a NOBYPASSRLS role with FORCE RLS on api_keys, this lookup
+	// requires a SECURITY DEFINER helper function (e.g. resolve_api_key_by_hash).
 	err := h.pool.QueryRow(ctx,
 		`SELECT k.id, k.organisation_id, k.scopes, k.revoked_at, k.expires_at, o.status
 		 FROM api_keys k
@@ -368,7 +376,7 @@ func (h *Handler) ResolveAPIKey(ctx context.Context, r *http.Request, policy mid
 	}
 
 	// Best-effort last_used_at update; must not fail an authenticated call.
-	_, _ = h.pool.Exec(ctx, `UPDATE api_keys SET last_used_at = $1 WHERE id = $2`, h.now(), keyID)
+	_, _ = db.ScopeFor(h.pool, orgID).Exec(ctx, `UPDATE api_keys SET last_used_at = $1 WHERE organisation_id = $2 AND id = $3`, h.now(), orgID, keyID)
 
 	var scopeList []string
 	if len(scopesRaw) > 0 {

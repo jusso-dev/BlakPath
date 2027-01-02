@@ -331,7 +331,7 @@ func (a *Authenticator) LoadSession(ctx context.Context, r *http.Request) (*Auth
 
 func (a *Authenticator) readStaffIdleTimeoutSeconds(ctx context.Context, orgID string) int {
 	var sec int
-	err := a.Pool.QueryRow(ctx,
+	err := db.ScopeFor(a.Pool, orgID).QueryRow(ctx,
 		`SELECT staff_idle_timeout_seconds FROM organisation_settings WHERE organisation_id = $1 LIMIT 1`,
 		orgID,
 	).Scan(&sec)
@@ -352,12 +352,13 @@ func (a *Authenticator) ResolveTenantContext(ctx context.Context, r *http.Reques
 		return nil, db.ErrNoActiveOrganisation()
 	}
 	orgID := *sess.ActiveOrganisationID
+	scope := db.ScopeFor(a.Pool, orgID)
 
 	var (
 		membershipID string
 		orgStatus    string
 	)
-	err := a.Pool.QueryRow(ctx,
+	err := scope.QueryRow(ctx,
 		`SELECT m.id, o.status
 		 FROM memberships m
 		 INNER JOIN organisations o ON o.id = m.organisation_id
@@ -375,7 +376,7 @@ func (a *Authenticator) ResolveTenantContext(ctx context.Context, r *http.Reques
 		return nil, db.ErrForbidden()
 	}
 
-	roleRows, err := a.Pool.Query(ctx,
+	roleRows, err := scope.Query(ctx,
 		`SELECT r.id, r.slug
 		 FROM membership_roles mr
 		 INNER JOIN roles r ON r.id = mr.role_id

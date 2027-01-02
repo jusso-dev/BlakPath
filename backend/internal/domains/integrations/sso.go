@@ -77,7 +77,12 @@ func (h *Handler) handleListSSOProviders(w http.ResponseWriter, r *http.Request)
 		middleware.WriteError(w, r, err)
 		return
 	}
-	rows, err := h.pool.Query(ctx,
+	scope, err := db.ScopeFromContext(ctx, h.pool)
+	if err != nil {
+		middleware.WriteError(w, r, err)
+		return
+	}
+	rows, err := scope.Query(ctx,
 		`SELECT id, organisation_id, provider_key, issuer, client_id, domain, enabled, created_at, updated_at
 		 FROM organisation_sso_providers
 		 WHERE organisation_id = $1
@@ -203,11 +208,17 @@ func (h *Handler) handlePatchSSOProvider(w http.ResponseWriter, r *http.Request)
 	}
 	enabled := *in.Enabled
 
+	scope, err := db.ScopeFromContext(ctx, h.pool)
+	if err != nil {
+		middleware.WriteError(w, r, err)
+		return
+	}
+
 	var (
 		bindingOrgID  string
 		bindingDomain string
 	)
-	err = h.pool.QueryRow(ctx,
+	err = scope.QueryRow(ctx,
 		`SELECT organisation_id, domain
 		 FROM organisation_sso_providers
 		 WHERE organisation_id = $1 AND id = $2
@@ -225,7 +236,7 @@ func (h *Handler) handlePatchSSOProvider(w http.ResponseWriter, r *http.Request)
 
 	if enabled {
 		var verified bool
-		err = h.pool.QueryRow(ctx,
+		err = scope.QueryRow(ctx,
 			`SELECT EXISTS (
 				SELECT 1 FROM organisation_domains
 				WHERE organisation_id = $1 AND domain = $2 AND verified = true
@@ -242,11 +253,6 @@ func (h *Handler) handlePatchSSOProvider(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
-	scope, err := db.ScopeFromContext(ctx, h.pool)
-	if err != nil {
-		middleware.WriteError(w, r, err)
-		return
-	}
 	tx, err := scope.Begin(ctx)
 	if err != nil {
 		middleware.WriteError(w, r, err)

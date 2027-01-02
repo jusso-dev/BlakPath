@@ -728,7 +728,10 @@ type webhookSubRecord struct {
 
 // lookupConnectionBySubscriptionID resolves an unauthenticated Microsoft Graph
 // webhook subscriptionId to its tenant connection so clientState can be verified
-// in constant time. Listed in backend/internal/db/scope_guard_test.go allowlist.
+// in constant time. Pre-tenant lookup: orgID is unknown until subscription_id is
+// resolved (under NOBYPASSRLS with FORCE RLS on outlook_calendar_connections,
+// this requires a SECURITY DEFINER helper function). Listed in
+// backend/internal/db/scope_guard_test.go allowlist.
 func (h *Handler) lookupConnectionBySubscriptionID(ctx context.Context, subID string) (*webhookSubRecord, error) {
 	var rec webhookSubRecord
 	var hash *string

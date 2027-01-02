@@ -91,7 +91,7 @@ func (h *Handler) handleSetActiveOrganisation(w http.ResponseWriter, r *http.Req
 	ctx := r.Context()
 	// DB-verify active membership + operational organisation before writing advisory org ID.
 	var orgStatus string
-	err := h.Pool.QueryRow(ctx, `
+	err := db.ScopeFor(h.Pool, req.OrganisationID).QueryRow(ctx, `
 		SELECT o.status
 		FROM memberships m
 		INNER JOIN organisations o ON o.id = m.organisation_id
@@ -199,7 +199,7 @@ func (h *Handler) handleStartPublicApplication(w http.ResponseWriter, r *http.Re
 	nameBidx := crypto.BlindIndex(bidxKey, applicantName)
 	nameTokenBidx := crypto.BlindIndexTokens(bidxKey, applicantName)
 
-	tx, err := h.Pool.Begin(tctx)
+	tx, err := db.ScopeFor(h.Pool, orgID).Begin(tctx)
 	if err != nil {
 		middleware.WriteError(w, r, err)
 		return
@@ -280,7 +280,7 @@ func (h *Handler) handleGetSessionPolicy(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var sec int
-	err = h.Pool.QueryRow(r.Context(), `
+	err = db.ScopeFor(h.Pool, tc.OrganisationID).QueryRow(r.Context(), `
 		SELECT staff_idle_timeout_seconds
 		FROM organisation_settings
 		WHERE organisation_id = $1
@@ -303,7 +303,8 @@ func (h *Handler) handlePatchSessionPolicy(w http.ResponseWriter, r *http.Reques
 		middleware.WriteError(w, r, err)
 		return
 	}
-	if _, _, err := requireWritableScope(r.Context(), h.Pool); err != nil {
+	_, scope, err := requireWritableScope(r.Context(), h.Pool)
+	if err != nil {
 		middleware.WriteError(w, r, err)
 		return
 	}
@@ -322,7 +323,7 @@ func (h *Handler) handlePatchSessionPolicy(w http.ResponseWriter, r *http.Reques
 	}
 	sec := mins * 60
 	now := h.now()
-	_, err = h.Pool.Exec(r.Context(), `
+	_, err = scope.Exec(r.Context(), `
 		INSERT INTO organisation_settings (id, organisation_id, staff_idle_timeout_seconds, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $4)
 		ON CONFLICT (organisation_id) DO UPDATE

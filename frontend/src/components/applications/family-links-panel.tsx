@@ -1,4 +1,4 @@
-import { CheckCircle2, CircleDot, Eye, TriangleAlert } from 'lucide-react';
+import { CheckCircle2, CircleDot, Eye, EyeOff, TriangleAlert } from 'lucide-react';
 import { useRouter } from 'next/navigation';
 import { useEffect, useRef, useState } from 'react';
 import { Alert } from '@/components/ui/alert';
@@ -66,6 +66,7 @@ export function FamilyLinksPanel({
 }: FamilyLinksPanelProps) {
   const router = useRouter();
   const hydrated = useHydrated();
+  const [items, setItems] = useState<FamilyLinkPanelItem[]>(links);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
@@ -74,6 +75,10 @@ export function FamilyLinksPanel({
   const [community, setCommunity] = useState('');
   const [notes, setNotes] = useState('');
   const [relativeDeceased, setRelativeDeceased] = useState(false);
+
+  useEffect(() => {
+    setItems(links);
+  }, [links]);
 
   async function send(
     key: string,
@@ -98,6 +103,18 @@ export function FamilyLinksPanel({
             : 'That record could not be saved. Refresh the case and try again.',
         );
         return false;
+      }
+      const payload = (await response.json().catch(() => null)) as {
+        link?: FamilyLinkPanelItem;
+      } | null;
+      if (payload?.link) {
+        const updated = payload.link;
+        setItems((current) => {
+          const exists = current.some((item) => item.id === updated.id);
+          return exists
+            ? current.map((item) => (item.id === updated.id ? updated : item))
+            : [updated, ...current];
+        });
       }
       setMessage(success);
       router.refresh();
@@ -137,13 +154,13 @@ export function FamilyLinksPanel({
         </Alert>
       ) : null}
 
-      {links.length === 0 ? (
+      {items.length === 0 ? (
         <p className="text-muted-foreground mt-6 text-sm">
           No family link has been recorded for this case.
         </p>
       ) : (
         <ul className="divide-border mt-6 divide-y">
-          {links.map((link) => (
+          {items.map((link) => (
             <FamilyLinkItem
               key={link.id}
               link={link}
@@ -295,6 +312,7 @@ function FamilyLinkItem({
   const open = link.status === 'requested';
   const canDecide = open && permissions.approve && !mine;
   const canWithdraw = open && permissions.request && mine;
+  const canToggleDeceased = permissions.request || permissions.approve;
   const noteId = `family-link-note-${link.id}`;
 
   async function mutate(
@@ -313,18 +331,60 @@ function FamilyLinkItem({
     if (saved) setNote('');
   }
 
+  async function toggleDeceased(): Promise<void> {
+    const nextDeceased = !link.relativeDeceased;
+    await onSend(
+      `set_deceased:${link.id}`,
+      `/api/applications/${applicationId}/family-links/${link.id}`,
+      'PATCH',
+      { operation: 'set_deceased', relativeDeceased: nextDeceased },
+      nextDeceased
+        ? 'Marked as deceased. Recorded details are now hidden behind the cultural safety warning.'
+        : 'Deceased flag removed.',
+    );
+  }
+
   return (
     <li className="py-5 first:pt-0">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h3 className="text-base font-semibold">{link.relationship}</h3>
-        <Badge tone={statusTone(link.status)} icon={statusIcon(link.status)}>
-          {label(link.status)}
-        </Badge>
+        <div className="flex flex-wrap items-center gap-2">
+          {link.relativeDeceased ? (
+            <Badge tone="warning" icon={TriangleAlert}>
+              Deceased
+            </Badge>
+          ) : null}
+          <Badge tone={statusTone(link.status)} icon={statusIcon(link.status)}>
+            {label(link.status)}
+          </Badge>
+        </div>
       </div>
       {link.relativeDeceased ? (
         <p className="text-muted-foreground mt-1 text-sm">Relative is deceased</p>
       ) : null}
       <LinkDetails link={link} warning={deceasedWarning} hydrated={hydrated} />
+      {canToggleDeceased ? (
+        <div className="mt-3 print:hidden">
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={!hydrated || busy !== null}
+            aria-label={
+              link.relativeDeceased
+                ? `Remove deceased flag for ${link.relationship}`
+                : `Mark ${link.relationship} as deceased`
+            }
+            onClick={() => void toggleDeceased()}
+          >
+            {busy === `set_deceased:${link.id}`
+              ? 'Saving…'
+              : link.relativeDeceased
+                ? 'Remove deceased flag'
+                : 'Mark as deceased'}
+          </Button>
+        </div>
+      ) : null}
       {mine && open ? (
         <p className="text-muted-foreground mt-3 text-sm">
           Someone else must approve or dispute this link.
@@ -397,7 +457,14 @@ function LinkDetails({
 }) {
   const [shown, setShown] = useState(false);
   const detailsRef = useRef<HTMLDivElement>(null);
+  const revealButtonRef = useRef<HTMLButtonElement>(null);
   const warningId = `family-link-warning-${link.id}`;
+  const detailsId = `family-link-details-${link.id}`;
+
+  // When a link is marked deceased, re-hide details behind the cultural warning.
+  useEffect(() => {
+    setShown(false);
+  }, [link.relativeDeceased]);
 
   useEffect(() => {
     if (shown) detailsRef.current?.focus();
@@ -416,39 +483,67 @@ function LinkDetails({
   if (!shown) {
     return (
       <div className="mt-3 max-w-xl">
-        <p id={warningId} className="text-sm">
-          {warning}
-        </p>
+        <Alert tone="warning" title="Cultural safety notice">
+          <p id={warningId}>{warning}</p>
+        </Alert>
         <Button
+          ref={revealButtonRef}
           type="button"
           size="sm"
           variant="outline"
           className="mt-3 print:hidden"
           aria-describedby={warningId}
+          aria-expanded={false}
+          aria-controls={detailsId}
+          aria-label={`Show details for ${link.relationship}`}
           disabled={!hydrated}
           onClick={() => setShown(true)}
         >
           <Eye aria-hidden="true" />
-          {`Show recorded name for ${link.relationship}`}
+          Show details
         </Button>
       </div>
     );
   }
 
   return (
-    <div ref={detailsRef} tabIndex={-1} className="mt-3 space-y-1 text-sm outline-none">
-      <p>
-        <span className="sr-only">Name of a person who has passed: </span>
-        {link.relativeName}
-      </p>
-      {link.community ? <p>{link.community}</p> : null}
-      {link.notes ? <p className="whitespace-pre-wrap">{link.notes}</p> : null}
-      {link.decisionNote ? (
-        <p className="whitespace-pre-wrap">
-          <span className="text-muted-foreground">Decision note: </span>
-          {link.decisionNote}
+    <div className="mt-3 max-w-xl space-y-3">
+      <div
+        id={detailsId}
+        ref={detailsRef}
+        tabIndex={-1}
+        className="space-y-1 text-sm outline-none"
+      >
+        <p>
+          <span className="sr-only">Name of a person who has passed: </span>
+          {link.relativeName}
         </p>
-      ) : null}
+        {link.community ? <p>{link.community}</p> : null}
+        {link.notes ? <p className="whitespace-pre-wrap">{link.notes}</p> : null}
+        {link.decisionNote ? (
+          <p className="whitespace-pre-wrap">
+            <span className="text-muted-foreground">Decision note: </span>
+            {link.decisionNote}
+          </p>
+        ) : null}
+      </div>
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        className="print:hidden"
+        aria-expanded={true}
+        aria-controls={detailsId}
+        aria-label={`Hide details for ${link.relationship}`}
+        disabled={!hydrated}
+        onClick={() => {
+          setShown(false);
+          queueMicrotask(() => revealButtonRef.current?.focus());
+        }}
+      >
+        <EyeOff aria-hidden="true" />
+        Hide details
+      </Button>
     </div>
   );
 }

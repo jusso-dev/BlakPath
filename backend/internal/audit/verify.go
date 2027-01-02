@@ -10,6 +10,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/jusso-dev/BlakPath/backend/internal/db"
 )
 
 // DefaultVerifyPageSize is the number of rows fetched per keyset page when
@@ -275,7 +277,7 @@ func loadEventByID(ctx context.Context, pool *pgxpool.Pool, orgID *string, event
 			eventID,
 		)
 	} else {
-		row = pool.QueryRow(ctx,
+		row = db.ScopeFor(pool, *orgID).QueryRow(ctx,
 			`SELECT `+auditSelectColumns+` FROM audit_events
 			 WHERE organisation_id = $1 AND id = $2
 			 LIMIT 1`,
@@ -314,8 +316,9 @@ func loadAuditPage(ctx context.Context, pool *pgxpool.Pool, orgID *string, curso
 			)
 		}
 	} else {
+		scope := db.ScopeFor(pool, *orgID)
 		if cursorTS == nil {
-			rows, err = pool.Query(ctx,
+			rows, err = scope.Query(ctx,
 				`SELECT `+auditSelectColumns+` FROM audit_events
 				 WHERE organisation_id = $1
 				 ORDER BY timestamp ASC, id ASC
@@ -323,7 +326,7 @@ func loadAuditPage(ctx context.Context, pool *pgxpool.Pool, orgID *string, curso
 				*orgID, limit,
 			)
 		} else {
-			rows, err = pool.Query(ctx,
+			rows, err = scope.Query(ctx,
 				`SELECT `+auditSelectColumns+` FROM audit_events
 				 WHERE organisation_id = $1
 				   AND (timestamp > $2 OR (timestamp = $2 AND id > $3))

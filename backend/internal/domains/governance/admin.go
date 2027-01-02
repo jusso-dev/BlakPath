@@ -176,6 +176,10 @@ func (h *Handler) ListOperatorFeatureFlags(ctx context.Context, q string) (Opera
 	for i, f := range featureFlagCatalog {
 		keys[i] = f.Key
 	}
+	// Platform-operator cross-org query: enumerates platform defaults and tenant
+	// feature flag overrides across organisations. Under a NOBYPASSRLS role with
+	// FORCE RLS on feature_flags, tenant-scoped rows require a SECURITY DEFINER
+	// operator view/function or a dedicated operator role.
 	flagRows, err := h.pool.Query(ctx, `
 		SELECT id, organisation_id, key, enabled, updated_at
 		FROM feature_flags
@@ -239,6 +243,9 @@ func (h *Handler) ListOperatorFeatureFlags(ctx context.Context, q string) (Opera
 		}
 	}
 
+	// Platform-operator cross-org query: lists organisations with AI governance
+	// approvals. Under a NOBYPASSRLS role with FORCE RLS on ai_governance_approvals,
+	// this requires a SECURITY DEFINER operator function or operator role.
 	approvedOrgs := make(map[string]bool)
 	appRows, err := h.pool.Query(ctx, `SELECT DISTINCT organisation_id FROM ai_governance_approvals`)
 	if err != nil {
@@ -527,7 +534,7 @@ func (h *Handler) handleSetFeatureFlag(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		tx, err := h.pool.Begin(ctx)
+		tx, err := db.ScopeFor(h.pool, orgID).Begin(ctx)
 		if err != nil {
 			middleware.WriteError(w, r, err)
 			return
@@ -612,6 +619,8 @@ func (h *Handler) handleSetFeatureFlag(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
+		// Platform-default feature flag (organisation_id IS NULL): satisfies
+		// nullable-org RLS policies on feature_flags and audit_events.
 		tx, err := h.pool.Begin(ctx)
 		if err != nil {
 			middleware.WriteError(w, r, err)
@@ -751,6 +760,8 @@ func (h *Handler) handleDeleteFeatureFlag(w http.ResponseWriter, r *http.Request
 	var cleared bool
 
 	if body.OrganisationID == nil {
+		// Platform-default feature flag deletion (organisation_id IS NULL):
+		// satisfies nullable-org RLS policies on feature_flags and audit_events.
 		tx, err := h.pool.Begin(ctx)
 		if err != nil {
 			middleware.WriteError(w, r, err)
@@ -815,7 +826,7 @@ func (h *Handler) handleDeleteFeatureFlag(w http.ResponseWriter, r *http.Request
 			middleware.WriteError(w, r, db.ErrNotFound())
 			return
 		}
-		tx, err := h.pool.Begin(ctx)
+		tx, err := db.ScopeFor(h.pool, orgID).Begin(ctx)
 		if err != nil {
 			middleware.WriteError(w, r, err)
 			return
@@ -937,7 +948,7 @@ func (h *Handler) handleSetOrganisationStatus(w http.ResponseWriter, r *http.Req
 
 	if body.Status == "active" {
 		var keyStatus, validationStatus string
-		err := h.pool.QueryRow(ctx, `
+		err := db.ScopeFor(h.pool, orgID).QueryRow(ctx, `
 			SELECT status, validation_status FROM organisation_keys WHERE organisation_id = $1 LIMIT 1
 		`, orgID).Scan(&keyStatus, &validationStatus)
 		if errors.Is(err, pgx.ErrNoRows) || (err == nil && (keyStatus != "active" || validationStatus != "passed")) {
@@ -950,6 +961,8 @@ func (h *Handler) handleSetOrganisationStatus(w http.ResponseWriter, r *http.Req
 		}
 	}
 
+	// Platform-level transaction: updates global organisations table and appends
+	// a PlatformEvent (organisation_id IS NULL) audit entry.
 	tx, err := h.pool.Begin(ctx)
 	if err != nil {
 		middleware.WriteError(w, r, err)
