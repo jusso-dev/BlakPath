@@ -68,6 +68,13 @@ function redact(address: string): string {
   return `${address[0]}***${address.slice(at)}`;
 }
 
+export class EmailSuppressedError extends Error {
+  constructor() {
+    super('Email recipient is suppressed');
+    this.name = 'EmailSuppressedError';
+  }
+}
+
 export interface SendEmailInput {
   to: string;
   subject: string;
@@ -93,7 +100,7 @@ export async function sendEmail({
   if (await isSuppressed(to)) {
     logger.info({ to: redact(to) }, 'email suppressed (bounce/complaint) — skipping');
     if (failIfSuppressed) {
-      throw new Error('Email recipient is suppressed');
+      throw new EmailSuppressedError();
     }
     return;
   }

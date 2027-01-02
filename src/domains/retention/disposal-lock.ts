@@ -83,6 +83,8 @@ export async function withDisposalLock<T>(
   heartbeatMs: number = HEARTBEAT_MS,
 ): Promise<T> {
   const ended = new AbortController();
+  let transactionRejected = false;
+  let heartbeatError: unknown = null;
   try {
     return await db.transaction(async (tx) => {
       // Waits for protections that are mid-commit.
@@ -91,28 +93,44 @@ export async function withDisposalLock<T>(
       );
       const hold: DisposalHold = {
         async during(work) {
+          if (transactionRejected) await park();
+          if (heartbeatError !== null) throw heartbeatError;
+          if (ended.signal.aborted) throw ended.signal.reason;
           const beat: { pending: Promise<unknown> } = { pending: Promise.resolve() };
           const timer = setInterval(() => {
-            // A failure ends the session, which aborts `ended`.
-            beat.pending = tx.execute(sql`select 1`).catch(() => undefined);
+            beat.pending = tx.execute(sql`select 1`).catch((err) => {
+              // Abort the in-flight deletion immediately so no further storage
+              // mutations run once the database session or lock may be lost.
+              if (heartbeatError === null) heartbeatError = err;
+              ended.abort(err);
+            });
           }, heartbeatMs);
           const stop = () => clearInterval(timer);
           ended.signal.addEventListener('abort', stop, { once: true });
           try {
             await work(ended.signal);
           } catch (error) {
-            if (ended.signal.aborted) await park();
-            throw error;
+            if (heartbeatError !== null && !transactionRejected) {
+              await Promise.resolve();
+            }
+            if (transactionRejected) await park();
+            throw heartbeatError ?? error;
           } finally {
             stop();
             await beat.pending;
           }
+          if (heartbeatError !== null && !transactionRejected) {
+            await Promise.resolve();
+          }
+          if (transactionRejected) await park();
+          if (heartbeatError !== null) throw heartbeatError;
           if (ended.signal.aborted) await park();
         },
       };
       return dispose(tx, hold);
     });
   } catch (error) {
+    transactionRejected = true;
     ended.abort(error);
     throw error;
   }

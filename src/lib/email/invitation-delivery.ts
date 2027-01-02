@@ -147,11 +147,23 @@ async function deliverFormInvitation(
     formTitle: row.formTitle,
     completionUrl: `${env.APP_URL}/form/${token}`,
   });
-  await sendEmail({
-    to: row.recipientEmail,
-    subject: message.subject,
-    text: message.text,
-  });
+  try {
+    await sendEmail({
+      to: row.recipientEmail,
+      subject: message.subject,
+      text: message.text,
+      failIfSuppressed: true,
+    });
+  } catch (error) {
+    if (error instanceof Error && error.name === 'EmailSuppressedError') {
+      logger.info(
+        { jobId, organisationId, invitationId },
+        'form invitation email suppressed — keeping seal',
+      );
+      return;
+    }
+    throw error;
+  }
   await clearFormSeal(organisationId, invitationId, row.tokenHash);
   logger.info({ jobId, organisationId, invitationId }, 'form invitation emailed');
 }
@@ -212,7 +224,23 @@ async function deliverMembershipInvitation(
     roleName: row.roleName,
     joinUrl: `${env.APP_URL}/join/${token}`,
   });
-  await sendEmail({ to: row.email, subject: message.subject, text: message.text });
+  try {
+    await sendEmail({
+      to: row.email,
+      subject: message.subject,
+      text: message.text,
+      failIfSuppressed: true,
+    });
+  } catch (error) {
+    if (error instanceof Error && error.name === 'EmailSuppressedError') {
+      logger.info(
+        { jobId, organisationId, invitationId },
+        'membership invitation email suppressed — keeping seal',
+      );
+      return;
+    }
+    throw error;
+  }
   await clearMembershipSeal(organisationId, invitationId, row.tokenHash);
   logger.info({ jobId, organisationId, invitationId }, 'membership invitation emailed');
 }
