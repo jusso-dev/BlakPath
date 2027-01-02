@@ -3,6 +3,7 @@ import {
   bigint,
   boolean,
   date,
+  foreignKey,
   index,
   pgTable,
   text,
@@ -66,6 +67,11 @@ export const evidenceRequests = pgTable(
     ...timestamps,
   },
   (table) => [
+    foreignKey({
+      name: 'evidence_requests_org_application_same_org_fk',
+      columns: [table.organisationId, table.applicationId],
+      foreignColumns: [applications.organisationId, applications.id],
+    }).onDelete('cascade'),
     index('evidence_requests_org_application_idx').on(
       table.organisationId,
       table.applicationId,
@@ -152,6 +158,11 @@ export const evidence = pgTable(
     ...softDelete,
   },
   (table) => [
+    foreignKey({
+      name: 'evidence_org_application_same_org_fk',
+      columns: [table.organisationId, table.applicationId],
+      foreignColumns: [applications.organisationId, applications.id],
+    }).onDelete('cascade'),
     index('evidence_org_application_idx').on(table.organisationId, table.applicationId),
     index('evidence_application_id_idx').on(table.applicationId),
     index('evidence_org_form_invitation_idx').on(

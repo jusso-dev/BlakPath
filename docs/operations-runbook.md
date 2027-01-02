@@ -241,6 +241,82 @@ protected-resource list includes the RDS instance ARN and both bucket ARNs.
    `pending_deletion` stay off until an operator changes the status.
 4. Other tenants keep running. A probe network error does not pause them.
 
+## Distributed tracing (Go OTLP and AWS X-Ray)
+
+Both `blakpath-server` and `blakpath-worker` emit lightweight, stdlib-only
+OTLP/HTTP JSON traces (`POST /v1/traces`) with W3C Trace Context (`traceparent`)
+propagation from `backend/internal/observability/otel.go`.
+
+### Configuration
+
+| Variable                             | Default                                         | Purpose                                                                                                                             |
+| ------------------------------------ | ----------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `OTEL_EXPORTER_OTLP_ENDPOINT`        | _(unset — no-op export)_                        | Collector base URL (for example `http://adot-collector.observability.svc.cluster.local:4318`). `/v1/traces` is appended if omitted. |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | _(falls back to `OTEL_EXPORTER_OTLP_ENDPOINT`)_ | Optional traces-specific override URL.                                                                                              |
+| `OTEL_EXPORTER_OTLP_HEADERS`         | _(unset)_                                       | Optional comma-separated `key=value` headers sent with trace export requests. Never log or commit header values.                    |
+| `OTEL_SERVICE_NAME`                  | `blakpath-server` / `blakpath-worker`           | Service resource name (`service.name`) reported on exported spans.                                                                  |
+| `OTEL_TRACES_ENABLED`                | `true` (exports only when an endpoint is set)   | Set `false` or `0` to disable exporting while keeping local `traceparent` context propagation active.                               |
+
+When `OTEL_EXPORTER_OTLP_ENDPOINT` is unset, both binaries run in zero-network
+no-op export mode while still generating and propagating `traceId` values on
+request contexts and structured JSON logs. When enabled, spans are queued on a
+non-blocking bounded channel (capacity 512, flushed every 5s or 64 spans) so
+collector slowness never blocks HTTP handlers or worker jobs, and remaining
+spans are flushed on `SIGTERM`/`SIGINT` graceful shutdown.
+
+### Strict PII-free attribute allowlist
+
+Span attributes are enforced by an explicit allowlist in
+`backend/internal/observability/otel.go`. Only these operational keys may leave
+the process:
+
+- `http.request.method`
+- `http.route` (chi route pattern only; query strings are stripped and raw URLs are never recorded)
+- `http.response.status_code`
+- `blakpath.queue`
+- `blakpath.task`
+- `blakpath.outcome`
+- `blakpath.service`
+- `service.name`
+- `deployment.environment`
+- `error.type`
+
+Any non-allowlisted key (including applicant names, emails, dates of birth,
+phone numbers, bearer tokens, or evidence content/filenames) is stripped in the
+Go tracer before export. As defence in depth,
+`docker/otel-collector-config.yaml` also deletes sensitive attribute keys in its
+`attributes/scrub` processor and locks production `awsxray` and `awsemf`
+exporters to `region: ap-southeast-2`.
+
+### Verifying traces in `ap-southeast-2` (ADOT + AWS X-Ray)
+
+1. Confirm the in-cluster ADOT collector health extension responds on port
+   `13133` from inside the VPC:
+
+```bash
+kubectl --context <eks-context> -n observability exec deploy/adot-collector -- \
+  wget -qO- http://127.0.0.1:13133/
+```
+
+2. Query recent trace summaries in `ap-southeast-2` (never outside Sydney):
+
+```bash
+aws xray get-trace-summaries \
+  --region ap-southeast-2 \
+  --start-time "$(date -u -v-15M +%s)" \
+  --end-time "$(date -u +%s)" \
+  --filter-expression 'service("blakpath-server") OR service("blakpath-worker")'
+```
+
+3. Inspect one sampled trace (`aws xray batch-get-traces --region ap-southeast-2 --trace-ids <trace-id>`)
+   and confirm:
+   - HTTP spans use parameterised chi route names (e.g. `GET /api/applications/{id}`)
+     and never concrete UUIDs or query strings.
+   - Worker spans appear as `worker.<taskType>` with `blakpath.queue`,
+     `blakpath.task`, and `blakpath.outcome`.
+   - Zero applicant PII, email addresses, or evidence filenames/content appear
+     in any segment annotation or metadata block.
+
 ## Vulnerability reports and incident escalation
 
 Do not report a suspected vulnerability in a public issue, pull request,

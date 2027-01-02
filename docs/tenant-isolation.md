@@ -138,10 +138,14 @@ Row-Level Security across **every** base table in `public` carrying an
   so platform rows (`organisation_id IS NULL`) remain readable while tenant rows
   stay strictly partitioned.
 - **Go transaction binding (`backend/internal/db/context.go`)**:
-  `TenantScope.Begin`, `TenantScope.BeginTx`, and `TenantScope.WithTx` execute
-  `SELECT set_config('app.org_id', $1, true)` at transaction start. Because
-  `is_local = true`, the GUC is strictly transaction-scoped (RDS-Proxy-safe) and
-  cannot leak across pooled connections.
+  `TenantScope.Exec`, `TenantScope.Query`, `TenantScope.QueryRow`,
+  `TenantScope.Begin`, `TenantScope.BeginTx`, and `TenantScope.WithTx` all
+  automatically execute `SELECT set_config('app.org_id', $1, true)` inside a
+  transaction. Because `is_local = true`, the GUC is strictly transaction-scoped
+  (RDS-Proxy-safe) and cannot leak across pooled connections. Under a
+  break-glass read-only scope, `Query` and `QueryRow` open a PostgreSQL
+  `READ ONLY` transaction while `Exec`, `Begin`, `WithTx`, and read-write
+  `BeginTx` fail closed with `ErrBreakGlassReadOnly`.
 - **Static & live verification**:
   - `backend/internal/db/scope_guard_test.go` statically inspects every Go query
     under `backend/internal/domains/**` touching any of the 67 tenant tables and
@@ -151,19 +155,21 @@ Row-Level Security across **every** base table in `public` carrying an
     cross-tenant isolation matrix across 23 domains against Postgres.
   - `backend/internal/db/rls_test.go` verifies `relrowsecurity = true`,
     `relforcerowsecurity = true`, and `tenant_isolation` policies on every
-    `organisation_id` table, then exercises a live `NOBYPASSRLS` non-superuser
-    role to prove predicate-less `SELECT` isolation, fail-closed unset
+    `organisation_id` table, then exercises live `NOBYPASSRLS` non-superuser
+    roles to prove predicate-less `SELECT` isolation, fail-closed unset
     `app.org_id`, `42501` rejection on cross-tenant `INSERT`, and automatic
-    `TenantScope.WithTx` enforcement.
+    `TenantScope.Exec`, `Query`, `QueryRow`, and `WithTx` enforcement on a
+    dedicated `LOGIN NOBYPASSRLS` pool.
 
 **Remaining operational gap:** superuser / `BYPASSRLS` connections (including
 the local dev `blakpath` role and migration owner role) bypass RLS by design in
-PostgreSQL. Production RDS cutover to a `NOBYPASSRLS` application role for
-runtime traffic requires migrating remaining direct `TenantScope.Query` /
-`QueryRow` read paths (and vetted public/platform lookup paths via dedicated
-`SECURITY DEFINER` helpers or separate connection pool) onto transaction-scoped
-`TenantScope.WithTx` / `BeginTx` so `app.org_id` is set on every tenant read
-before `NOBYPASSRLS` is enforced in production.
+PostgreSQL. All `TenantScope` entrypoints (`Exec`, `Query`, `QueryRow`,
+`Begin`, `BeginTx`, `WithTx`) already bind transaction-local `app.org_id`
+automatically; production RDS cutover to the `NOBYPASSRLS` `blakpath_app` role
+(`infra/postgres/audit-roles.sql`) still requires vetting remaining raw-pool
+auth, public-form, and platform lookup paths (via dedicated `SECURITY DEFINER`
+helpers or a separate platform connection role) before switching production
+`DATABASE_URL` to `blakpath_app`.
 
 ### 8. Object-storage namespace
 
@@ -243,12 +249,14 @@ tests need a migrated Postgres and run only with `RUN_INTEGRATION=true`.
 7. **RLS stops a query with no predicate.** **Tested (with prod role cutover
    remaining).** Migration `0062_fk_indexes_and_tenant_rls.sql` enables and
    forces RLS (`tenant_isolation` policy via `public.blakpath_current_org_id()`)
-   on all 67 `organisation_id` tables, and `TenantScope.WithTx` / `Begin` /
-   `BeginTx` bind transaction-local `app.org_id`. _Proved by_
-   `backend/internal/db/rls_test.go` using a live `NOBYPASSRLS` non-superuser
-   role and `backend/internal/db/tenant_isolation_test.go` (`TestTenantScopeTransactionLocalOrgID`).
-   Remaining gap: migrating all Go read paths onto `WithTx`/`BeginTx` before
-   cutting the production RDS application role over to `NOBYPASSRLS` (section 7).
+   on all 67 `organisation_id` tables, and `TenantScope.Exec`, `Query`,
+   `QueryRow`, `Begin`, `BeginTx`, and `WithTx` all bind transaction-local
+   `app.org_id` automatically (RDS-Proxy-safe). _Proved by_
+   `backend/internal/db/rls_test.go` using live `NOBYPASSRLS` non-superuser
+   roles and `backend/internal/db/tenant_isolation_test.go`
+   (`TestTenantScopeTransactionLocalOrgID`). Remaining gap: vetting raw-pool
+   auth/public/platform lookup paths before cutting the production RDS
+   application role (`blakpath_app`) over to `NOBYPASSRLS` (section 7).
 8. **Object-key namespace enforced.** Presigning an upload or a download, or
    moving a file out of quarantine, is refused for a key outside the caller's
    `{organisation_id}/` prefix. _Proved by_ `tests/unit/s3-presign.test.ts` and

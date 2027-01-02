@@ -442,6 +442,13 @@
       "when": 1798898335361,
       "tag": "0062_fk_indexes_and_tenant_rls",
       "breakpoints": true
+    },
+    {
+      "idx": 63,
+      "version": "7",
+      "when": 1798902145305,
+      "tag": "0063_same_tenant_composite_fks",
+      "breakpoints": true
     }
   ]
 }

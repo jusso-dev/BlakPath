@@ -2,12 +2,17 @@ package db
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/jusso-dev/BlakPath/backend/internal/config"
 )
 
 func TestRLSEnabledAndForcedOnAllTenantTables(t *testing.T) {
@@ -521,6 +526,312 @@ func TestRLSEnforcementNonSuperuserRole(t *testing.T) {
 					t.Fatalf("scope(%s).WithTx: %v", pair.name, err)
 				}
 			})
+		}
+	})
+}
+
+func TestTenantScopeAutoRLSNonSuperuser(t *testing.T) {
+	adminPool := openIsolationTestPool(t)
+	ctx := context.Background()
+
+	dsn := os.Getenv("DATABASE_URL")
+	if dsn == "" {
+		dsn = defaultIsolationTestDSN
+	}
+	parsedURL, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatalf("parse DATABASE_URL: %v", err)
+	}
+
+	suffix := strings.ReplaceAll(NewUUIDv7()[:8], "-", "")
+	rlsRole := "rls_scope_role_" + suffix
+	rlsPassword := "rls_scope_pw_" + suffix
+
+	orgA := NewUUIDv7()
+	orgB := NewUUIDv7()
+	appA := NewUUIDv7()
+	appB := NewUUIDv7()
+	clientA := NewUUIDv7()
+	clientB := NewUUIDv7()
+
+	var dbName string
+	if err := adminPool.QueryRow(ctx, `SELECT current_database()`).Scan(&dbName); err != nil {
+		t.Fatalf("current_database(): %v", err)
+	}
+
+	if _, err := adminPool.Exec(ctx, fmt.Sprintf(
+		`CREATE ROLE %s LOGIN PASSWORD '%s' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`,
+		rlsRole, rlsPassword,
+	)); err != nil {
+		t.Fatalf("create LOGIN NOBYPASSRLS role %s: %v", rlsRole, err)
+	}
+
+	// Register admin cleanup before opening rolePool (t.Cleanup runs LIFO, so
+	// rolePool.Close runs first and frees active sessions before DROP ROLE).
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, _ = adminPool.Exec(cleanupCtx, `DELETE FROM organisations WHERE id = ANY($1)`, []string{orgA, orgB})
+		_, _ = adminPool.Exec(cleanupCtx, fmt.Sprintf(`REVOKE CONNECT ON DATABASE %s FROM %s`, pgx.Identifier{dbName}.Sanitize(), rlsRole))
+		_, _ = adminPool.Exec(cleanupCtx, fmt.Sprintf(`DROP OWNED BY %s`, rlsRole))
+		_, _ = adminPool.Exec(cleanupCtx, fmt.Sprintf(`DROP ROLE IF EXISTS %s`, rlsRole))
+	})
+
+	for _, stmt := range []string{
+		fmt.Sprintf(`GRANT CONNECT ON DATABASE %s TO %s`, pgx.Identifier{dbName}.Sanitize(), rlsRole),
+		fmt.Sprintf(`GRANT USAGE ON SCHEMA public TO %s`, rlsRole),
+		fmt.Sprintf(`GRANT EXECUTE ON FUNCTION public.blakpath_current_org_id() TO %s`, rlsRole),
+		fmt.Sprintf(`GRANT SELECT, INSERT, UPDATE, DELETE ON organisations, applications, clients, meetings TO %s`, rlsRole),
+	} {
+		if _, err := adminPool.Exec(ctx, stmt); err != nil {
+			t.Fatalf("grant %q: %v", stmt, err)
+		}
+	}
+
+	// Seed Org A and Org B fixtures as superuser.
+	for _, org := range []struct {
+		label, orgID, appID, clientID string
+	}{
+		{"a", orgA, appA, clientA},
+		{"b", orgB, appB, clientB},
+	} {
+		if _, err := adminPool.Exec(ctx, `
+			INSERT INTO organisations (id, legal_name, slug, status)
+			VALUES ($1, $2, $3, 'active')
+		`, org.orgID, "AutoRLS Org "+org.label, "auto-rls-"+org.label+"-"+suffix); err != nil {
+			t.Fatalf("seed org %s: %v", org.label, err)
+		}
+		if _, err := adminPool.Exec(ctx, `
+			INSERT INTO applications (id, organisation_id, reference, applicant_name)
+			VALUES ($1, $2, $3, $4)
+		`, org.appID, org.orgID, "AUTORLS-APP-"+org.label+"-"+suffix, "AutoRLS Applicant "+org.label); err != nil {
+			t.Fatalf("seed application %s: %v", org.label, err)
+		}
+		if _, err := adminPool.Exec(ctx, `
+			INSERT INTO clients (id, organisation_id, display_name)
+			VALUES ($1, $2, $3)
+		`, org.clientID, org.orgID, "AutoRLS Client "+org.label); err != nil {
+			t.Fatalf("seed client %s: %v", org.label, err)
+		}
+	}
+
+	// Open a dedicated single-connection pool authenticating directly as the
+	// NOBYPASSRLS role. Max=1 also proves no method leaks a connection or leaves
+	// app.org_id set on the pooled session.
+	roleURL := *parsedURL
+	roleURL.User = url.UserPassword(rlsRole, rlsPassword)
+	dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	rolePool, err := NewPool(dialCtx, &config.Config{
+		DatabaseURL:     roleURL.String(),
+		DatabasePoolMax: 1,
+	}, RoleWeb)
+	if err != nil {
+		t.Fatalf("connect NOBYPASSRLS pool as %s: %v", rlsRole, err)
+	}
+	t.Cleanup(rolePool.Close)
+
+	scopeA := ScopeFor(rolePool, orgA)
+	scopeB := ScopeFor(rolePool, orgB)
+
+	assertSessionOrgIDEmpty := func(t *testing.T, phase string) {
+		t.Helper()
+		var got string
+		if err := rolePool.QueryRow(ctx, `SELECT COALESCE(current_setting('app.org_id', true), '')`).Scan(&got); err != nil {
+			t.Fatalf("%s: read current_setting on rolePool: %v", phase, err)
+		}
+		if got != "" {
+			t.Fatalf("%s: app.org_id leaked onto pooled session = %q, want empty", phase, got)
+		}
+	}
+
+	t.Run("raw_pool_fails_closed_without_app_org_id", func(t *testing.T) {
+		var count int
+		if err := rolePool.QueryRow(ctx, `SELECT COUNT(*) FROM applications`).Scan(&count); err != nil {
+			t.Fatalf("raw rolePool count applications: %v", err)
+		}
+		if count != 0 {
+			t.Fatalf("raw rolePool saw %d applications without app.org_id, want 0", count)
+		}
+	})
+
+	t.Run("Query_auto_scopes_and_releases_connection", func(t *testing.T) {
+		rows, err := scopeA.Query(ctx, `SELECT id::text FROM applications`)
+		if err != nil {
+			t.Fatalf("scopeA.Query(applications): %v", err)
+		}
+		var ids []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				t.Fatalf("scan application id: %v", err)
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("rows.Err: %v", err)
+		}
+		// Close is idempotent after exhaustion.
+		rows.Close()
+		if len(ids) != 1 || ids[0] != appA {
+			t.Fatalf("scopeA.Query(applications) = %v, want [%s]", ids, appA)
+		}
+		assertSessionOrgIDEmpty(t, "after scopeA.Query exhaustion")
+
+		// Early Close before exhaustion must also cleanly release the tx/conn.
+		earlyRows, err := scopeB.Query(ctx, `SELECT id::text FROM applications`)
+		if err != nil {
+			t.Fatalf("scopeB.Query(applications): %v", err)
+		}
+		earlyRows.Close()
+		assertSessionOrgIDEmpty(t, "after scopeB.Query early Close")
+	})
+
+	t.Run("QueryRow_auto_scopes_reads_and_returning_writes", func(t *testing.T) {
+		var gotAppID string
+		if err := scopeA.QueryRow(ctx, `SELECT id::text FROM applications`).Scan(&gotAppID); err != nil {
+			t.Fatalf("scopeA.QueryRow(applications): %v", err)
+		}
+		if gotAppID != appA {
+			t.Fatalf("scopeA.QueryRow(applications) = %q, want %q", gotAppID, appA)
+		}
+		assertSessionOrgIDEmpty(t, "after scopeA.QueryRow read")
+
+		// Cross-tenant lookup by Org B's primary key returns pgx.ErrNoRows under RLS.
+		var crossID string
+		err := scopeA.QueryRow(ctx, `SELECT id::text FROM applications WHERE id = $1`, appB).Scan(&crossID)
+		if !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatalf("scopeA.QueryRow(orgB app) = (%q, %v), want pgx.ErrNoRows", crossID, err)
+		}
+		assertSessionOrgIDEmpty(t, "after scopeA.QueryRow ErrNoRows")
+
+		// Writable scope supports INSERT ... RETURNING via QueryRow and commits it.
+		createdClientID := NewUUIDv7()
+		var returnedID string
+		if err := scopeA.QueryRow(ctx, `
+			INSERT INTO clients (id, organisation_id, display_name)
+			VALUES ($1, $2, 'QueryRow Returning Client')
+			RETURNING id::text
+		`, createdClientID, orgA).Scan(&returnedID); err != nil {
+			t.Fatalf("scopeA.QueryRow(INSERT RETURNING): %v", err)
+		}
+		if returnedID != createdClientID {
+			t.Fatalf("INSERT RETURNING id = %q, want %q", returnedID, createdClientID)
+		}
+		assertSessionOrgIDEmpty(t, "after scopeA.QueryRow INSERT RETURNING")
+
+		// Confirm the INSERT ... RETURNING committed and is visible to scopeA.
+		var persistedName string
+		if err := scopeA.QueryRow(ctx, `SELECT display_name FROM clients WHERE id = $1`, createdClientID).Scan(&persistedName); err != nil {
+			t.Fatalf("read back QueryRow-inserted client: %v", err)
+		}
+		if persistedName != "QueryRow Returning Client" {
+			t.Fatalf("persisted display_name = %q, want QueryRow Returning Client", persistedName)
+		}
+
+		// Cross-tenant INSERT ... RETURNING via QueryRow fails with 42501.
+		var forgedID string
+		forgedErr := scopeA.QueryRow(ctx, `
+			INSERT INTO clients (id, organisation_id, display_name)
+			VALUES ($1, $2, 'Forged QueryRow Client')
+			RETURNING id::text
+		`, NewUUIDv7(), orgB).Scan(&forgedID)
+		assertPgSQLState(t, forgedErr, "42501", "cross-tenant QueryRow INSERT RETURNING")
+		assertSessionOrgIDEmpty(t, "after cross-tenant QueryRow INSERT RETURNING")
+	})
+
+	t.Run("Exec_auto_scopes_and_blocks_cross_tenant_writes", func(t *testing.T) {
+		// Same-tenant INSERT via scopeA.Exec succeeds and commits.
+		execClientID := NewUUIDv7()
+		tag, err := scopeA.Exec(ctx, `
+			INSERT INTO clients (id, organisation_id, display_name)
+			VALUES ($1, $2, 'Exec Scoped Client')
+		`, execClientID, orgA)
+		if err != nil {
+			t.Fatalf("scopeA.Exec(same-tenant INSERT): %v", err)
+		}
+		if tag.RowsAffected() != 1 {
+			t.Fatalf("scopeA.Exec RowsAffected = %d, want 1", tag.RowsAffected())
+		}
+		assertSessionOrgIDEmpty(t, "after scopeA.Exec same-tenant INSERT")
+
+		// Cross-tenant INSERT via scopeA.Exec fails with RLS 42501.
+		_, crossInsertErr := scopeA.Exec(ctx, `
+			INSERT INTO clients (id, organisation_id, display_name)
+			VALUES ($1, $2, 'Cross-tenant Exec Client')
+		`, NewUUIDv7(), orgB)
+		assertPgSQLState(t, crossInsertErr, "42501", "cross-tenant scopeA.Exec INSERT")
+		assertSessionOrgIDEmpty(t, "after cross-tenant scopeA.Exec INSERT")
+
+		// Predicate-less cross-tenant UPDATE targeting Org B's row by ID affects 0 rows.
+		updTag, err := scopeA.Exec(ctx, `
+			UPDATE applications SET applicant_name = 'Tampered By Org A' WHERE id = $1
+		`, appB)
+		if err != nil {
+			t.Fatalf("scopeA.Exec(cross-tenant UPDATE): %v", err)
+		}
+		if updTag.RowsAffected() != 0 {
+			t.Fatalf("cross-tenant UPDATE affected %d rows, want 0", updTag.RowsAffected())
+		}
+		var orgBName string
+		if err := adminPool.QueryRow(ctx, `SELECT applicant_name FROM applications WHERE id = $1`, appB).Scan(&orgBName); err != nil {
+			t.Fatalf("verify orgB application untouched: %v", err)
+		}
+		if orgBName != "AutoRLS Applicant b" {
+			t.Fatalf("orgB applicant_name = %q, want unchanged", orgBName)
+		}
+		assertSessionOrgIDEmpty(t, "after cross-tenant scopeA.Exec UPDATE")
+	})
+
+	t.Run("WithTx_auto_scopes_directly_on_NOBYPASSRLS_pool", func(t *testing.T) {
+		if err := scopeB.WithTx(ctx, func(tx pgx.Tx) error {
+			var id string
+			if err := tx.QueryRow(ctx, `SELECT id::text FROM applications`).Scan(&id); err != nil {
+				return err
+			}
+			if id != appB {
+				t.Errorf("scopeB.WithTx saw app %q, want %q", id, appB)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("scopeB.WithTx: %v", err)
+		}
+		assertSessionOrgIDEmpty(t, "after scopeB.WithTx")
+	})
+
+	t.Run("BreakGlassReadOnly_auto_scopes_reads_and_blocks_writes", func(t *testing.T) {
+		bgCtx := WithTenantContext(ctx, &TenantContext{
+			OrganisationID:   orgA,
+			UserID:           NewUUIDv7(),
+			BreakGlassID:     NewUUIDv7(),
+			BreakGlassReason: "verify auto-RLS break-glass read-only",
+		})
+		bgScope, err := ScopeFromContext(bgCtx, rolePool)
+		if err != nil {
+			t.Fatalf("ScopeFromContext(break-glass): %v", err)
+		}
+
+		var gotAppID string
+		if err := bgScope.QueryRow(bgCtx, `SELECT id::text FROM applications`).Scan(&gotAppID); err != nil {
+			t.Fatalf("bgScope.QueryRow(applications): %v", err)
+		}
+		if gotAppID != appA {
+			t.Fatalf("bgScope.QueryRow(applications) = %q, want %q", gotAppID, appA)
+		}
+		assertSessionOrgIDEmpty(t, "after bgScope.QueryRow")
+
+		// Mutating QueryRow under break-glass runs in a Postgres READ ONLY tx -> 25006.
+		var blockedID string
+		roErr := bgScope.QueryRow(bgCtx, `
+			INSERT INTO clients (id, organisation_id, display_name)
+			VALUES ($1, $2, 'Break-Glass Blocked')
+			RETURNING id::text
+		`, NewUUIDv7(), orgA).Scan(&blockedID)
+		assertPgSQLState(t, roErr, "25006", "break-glass QueryRow INSERT RETURNING")
+		assertSessionOrgIDEmpty(t, "after bgScope.QueryRow blocked write")
+
+		if _, err := bgScope.Exec(bgCtx, `UPDATE applications SET applicant_name = 'No' WHERE id = $1`, appA); !errors.Is(err, ErrBreakGlassReadOnly) {
+			t.Fatalf("bgScope.Exec = %v, want ErrBreakGlassReadOnly", err)
 		}
 	})
 }

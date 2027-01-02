@@ -2,6 +2,8 @@ package db
 
 import (
 	"context"
+	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -126,22 +128,210 @@ func (s *TenantScope) AssertWritable() error {
 	return nil
 }
 
+const txCleanupTimeout = 5 * time.Second
+
+func rollbackTx(ctx context.Context, tx pgx.Tx) {
+	if tx == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), txCleanupTimeout)
+	defer cancel()
+	_ = tx.Rollback(cleanupCtx)
+}
+
+func (s *TenantScope) queryTxOptions() pgx.TxOptions {
+	if s.IsBreakGlassReadOnly() {
+		return pgx.TxOptions{AccessMode: pgx.ReadOnly}
+	}
+	return pgx.TxOptions{}
+}
+
+type errRow struct {
+	err error
+}
+
+func (r errRow) Scan(...any) error {
+	return r.err
+}
+
+type txRow struct {
+	ctx      context.Context
+	tx       pgx.Tx
+	row      pgx.Row
+	readOnly bool
+	done     bool
+}
+
+func (r *txRow) Scan(dest ...any) error {
+	if r.done {
+		return pgx.ErrTxClosed
+	}
+	r.done = true
+	committed := false
+	defer func() {
+		if !committed {
+			rollbackTx(r.ctx, r.tx)
+		}
+	}()
+	if err := r.row.Scan(dest...); err != nil {
+		return err
+	}
+	if r.readOnly {
+		return nil
+	}
+	commitCtx := r.ctx
+	if commitCtx == nil {
+		commitCtx = context.Background()
+	}
+	if err := r.tx.Commit(commitCtx); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+type txRows struct {
+	pgx.Rows
+	ctx       context.Context
+	tx        pgx.Tx
+	readOnly  bool
+	closeOnce sync.Once
+	commitErr error
+}
+
+func (r *txRows) finish(commit bool) {
+	r.closeOnce.Do(func() {
+		r.Rows.Close()
+		if commit && !r.readOnly && r.Rows.Err() == nil {
+			commitCtx := r.ctx
+			if commitCtx == nil {
+				commitCtx = context.Background()
+			}
+			if err := r.tx.Commit(commitCtx); err != nil {
+				r.commitErr = err
+				rollbackTx(r.ctx, r.tx)
+			}
+			return
+		}
+		rollbackTx(r.ctx, r.tx)
+	})
+}
+
+func (r *txRows) Close() {
+	r.finish(false)
+}
+
+func (r *txRows) Next() bool {
+	if r.Rows.Next() {
+		return true
+	}
+	r.finish(r.Rows.Err() == nil)
+	return false
+}
+
+func (r *txRows) Scan(dest ...any) error {
+	if err := r.Rows.Scan(dest...); err != nil {
+		r.finish(false)
+		return err
+	}
+	return nil
+}
+
+func (r *txRows) Values() ([]any, error) {
+	vals, err := r.Rows.Values()
+	if err != nil {
+		r.finish(false)
+		return nil, err
+	}
+	return vals, nil
+}
+
+func (r *txRows) Err() error {
+	if err := r.Rows.Err(); err != nil {
+		return err
+	}
+	return r.commitErr
+}
+
 // Exec executes a mutating statement unless the scope is break-glass read-only.
+// When OrgID is set, Exec runs inside a transaction with transaction-local
+// `app.org_id` bound so Postgres RLS is enforced cleanly even behind RDS Proxy.
 func (s *TenantScope) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
 	if err := s.AssertWritable(); err != nil {
 		return pgconn.CommandTag{}, err
 	}
-	return s.Pool.Exec(ctx, sql, args...)
+	if s.OrgID == "" {
+		return s.Pool.Exec(ctx, sql, args...)
+	}
+	tx, err := s.Begin(ctx)
+	if err != nil {
+		return pgconn.CommandTag{}, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			rollbackTx(ctx, tx)
+		}
+	}()
+	tag, err := tx.Exec(ctx, sql, args...)
+	if err != nil {
+		return pgconn.CommandTag{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return pgconn.CommandTag{}, err
+	}
+	committed = true
+	return tag, nil
 }
 
-// Query executes a read query against the underlying pool.
+// Query executes a query against the underlying pool. When OrgID is set, it
+// binds transaction-local `app.org_id` inside a transaction that is released
+// automatically once the returned pgx.Rows is exhausted or closed. Break-glass
+// scopes always execute in a PostgreSQL READ ONLY transaction.
 func (s *TenantScope) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
-	return s.Pool.Query(ctx, sql, args...)
+	if s.OrgID == "" {
+		return s.Pool.Query(ctx, sql, args...)
+	}
+	txOpts := s.queryTxOptions()
+	tx, err := s.BeginTx(ctx, txOpts)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(ctx, sql, args...)
+	if err != nil {
+		rollbackTx(ctx, tx)
+		return nil, err
+	}
+	return &txRows{
+		Rows:     rows,
+		ctx:      ctx,
+		tx:       tx,
+		readOnly: txOpts.AccessMode == pgx.ReadOnly,
+	}, nil
 }
 
-// QueryRow executes a single-row read query against the underlying pool.
+// QueryRow executes a single-row query against the underlying pool. When OrgID
+// is set, it binds transaction-local `app.org_id` inside a transaction that is
+// committed (or rolled back for break-glass read-only / error paths) when Scan
+// completes.
 func (s *TenantScope) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
-	return s.Pool.QueryRow(ctx, sql, args...)
+	if s.OrgID == "" {
+		return s.Pool.QueryRow(ctx, sql, args...)
+	}
+	txOpts := s.queryTxOptions()
+	tx, err := s.BeginTx(ctx, txOpts)
+	if err != nil {
+		return errRow{err: err}
+	}
+	return &txRow{
+		ctx:      ctx,
+		tx:       tx,
+		row:      tx.QueryRow(ctx, sql, args...),
+		readOnly: txOpts.AccessMode == pgx.ReadOnly,
+	}
 }
 
 func (s *TenantScope) setTxOrgID(ctx context.Context, tx pgx.Tx) error {

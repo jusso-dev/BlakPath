@@ -1,6 +1,7 @@
 import { relations, sql } from 'drizzle-orm';
 import {
   type AnyPgColumn,
+  foreignKey,
   index,
   integer,
   jsonb,
@@ -172,6 +173,16 @@ export const certificates = pgTable(
     ...softDelete,
   },
   (table) => [
+    foreignKey({
+      name: 'certificates_org_application_same_org_fk',
+      columns: [table.organisationId, table.applicationId],
+      foreignColumns: [applications.organisationId, applications.id],
+    }).onDelete('cascade'),
+    foreignKey({
+      name: 'certificates_org_decision_same_org_fk',
+      columns: [table.organisationId, table.decisionId],
+      foreignColumns: [decisions.organisationId, decisions.id],
+    }).onDelete('cascade'),
     uniqueIndex('certificates_org_reference_unique').on(
       table.organisationId,
       table.reference,

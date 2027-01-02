@@ -67,13 +67,43 @@ func routePatternFromRequest(r *http.Request) string {
 	return NormalizeRoutePattern(rctx.RoutePattern())
 }
 
-// HTTPMiddleware records route-level HTTP RED metrics on reg and emits a
-// structured, PII-free request completion log on logger (method, chi route
-// pattern, status, durationMs, requestId — never query strings, raw URLs,
-// tokens, emails, or request bodies).
+// HTTPMiddleware records route-level HTTP RED metrics on reg, starts an OTLP
+// server span using DefaultTracer() (propagating any valid incoming W3C
+// traceparent header via request context), and emits a structured, PII-free
+// request completion log on logger (method, chi route pattern, status,
+// durationMs, requestId, traceId — never query strings, raw URLs, tokens,
+// emails, or request bodies).
 func HTTPMiddleware(reg *Registry, logger *slog.Logger) func(http.Handler) http.Handler {
+	return HTTPMiddlewareWithTracer(reg, logger, nil)
+}
+
+// HTTPMiddlewareWithTracer is identical to HTTPMiddleware but uses the
+// provided tracer when non-nil, falling back to DefaultTracer() otherwise.
+func HTTPMiddlewareWithTracer(reg *Registry, logger *slog.Logger, tracer *Tracer) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			activeTracer := tracer
+			if activeTracer == nil {
+				activeTracer = DefaultTracer()
+			}
+
+			ctx := r.Context()
+			if parentTC, ok := ParseTraceparent(r.Header.Get(TraceparentHeader)); ok {
+				ctx = ContextWithTrace(ctx, parentTC)
+			}
+
+			method := normalizeMethod(r.Method)
+			ctx, span := activeTracer.StartSpan(
+				ctx,
+				method,
+				SpanKindServer,
+				StringAttr("http.request.method", method),
+				StringAttr("blakpath.service", "web"),
+			)
+			defer span.End(StatusError, "panic")
+
+			r = r.WithContext(ctx)
+
 			start := time.Now()
 			rec := &statusRecorder{
 				ResponseWriter: w,
@@ -84,8 +114,19 @@ func HTTPMiddleware(reg *Registry, logger *slog.Logger) func(http.Handler) http.
 
 			duration := time.Since(start)
 			route := routePatternFromRequest(r)
-			method := normalizeMethod(r.Method)
 			status := rec.status
+
+			span.SetName(method + " " + route)
+			span.SetAttributes(
+				StringAttr("http.route", route),
+				IntAttr("http.response.status_code", status),
+			)
+			if status >= http.StatusInternalServerError {
+				span.SetAttributes(StringAttr("error.type", "http_5xx"))
+				span.End(StatusError, "http_5xx")
+			} else {
+				span.End(StatusOK, "")
+			}
 
 			if reg != nil {
 				reg.RecordHTTP(method, route, status, duration)
@@ -102,6 +143,9 @@ func HTTPMiddleware(reg *Registry, logger *slog.Logger) func(http.Handler) http.
 					slog.String("statusClass", StatusClass(status)),
 					slog.Float64("durationMs", durationMs),
 					slog.String("requestId", middleware.GetRequestID(r.Context())),
+				}
+				if traceID := span.TraceID(); traceID != "" {
+					attrs = append(attrs, slog.String("traceId", traceID))
 				}
 				if corrID := middleware.GetCorrelationID(r.Context()); corrID != "" {
 					attrs = append(attrs, slog.String("correlationId", corrID))

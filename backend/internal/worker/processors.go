@@ -61,6 +61,7 @@ type Deps struct {
 	Enqueuer *Enqueuer
 	Logger   *slog.Logger
 	Metrics  *observability.Registry
+	Tracer   *observability.Tracer
 
 	// Optional overrides for unit tests.
 	Now                     func() time.Time
@@ -84,6 +85,7 @@ type Processor struct {
 	outlook                 *outlook.Service
 	logger                  *slog.Logger
 	metrics                 *observability.Registry
+	tracer                  *observability.Tracer
 	nowFn                   func() time.Time
 	orgLoader               OrgStatusLoader
 	keyLoader               KeyStatusLoader
@@ -165,6 +167,7 @@ func NewProcessor(deps Deps) *Processor {
 		outlook:                 outlookSvc,
 		logger:                  logger,
 		metrics:                 metrics,
+		tracer:                  deps.Tracer,
 		nowFn:                   nowFn,
 		orgLoader:               orgLoader,
 		keyLoader:               keyLoader,
@@ -247,16 +250,33 @@ func (p *Processor) ServeMux() *asynq.ServeMux {
 	return mux
 }
 
+func (p *Processor) activeTracer() *observability.Tracer {
+	if p != nil && p.tracer != nil {
+		return p.tracer
+	}
+	return observability.DefaultTracer()
+}
+
 func (p *Processor) observabilityMiddleware(next asynq.Handler) asynq.Handler {
 	return asynq.HandlerFunc(func(ctx context.Context, task *asynq.Task) error {
-		start := time.Now()
-		err := next.ProcessTask(ctx, task)
-		duration := time.Since(start)
-
 		queue := TaskQueue[task.Type()]
 		if queue == "" {
 			queue = "unknown"
 		}
+
+		ctx, span := p.activeTracer().StartSpan(
+			ctx,
+			"worker."+task.Type(),
+			observability.SpanKindConsumer,
+			observability.StringAttr("blakpath.queue", queue),
+			observability.StringAttr("blakpath.task", task.Type()),
+			observability.StringAttr("blakpath.service", "worker"),
+		)
+		defer span.End(observability.StatusError, "panic")
+
+		start := time.Now()
+		err := next.ProcessTask(ctx, task)
+		duration := time.Since(start)
 
 		outcome := observability.WorkerJobProcessed
 		countMetric := "WorkerJobsProcessed"
@@ -270,6 +290,18 @@ func (p *Processor) observabilityMiddleware(next asynq.Handler) asynq.Handler {
 				outcome = observability.WorkerJobFailed
 				countMetric = "WorkerJobsFailed"
 			}
+		}
+
+		span.SetAttributes(observability.StringAttr("blakpath.outcome", string(outcome)))
+		if err != nil {
+			errType := "task_failed"
+			if outcome == observability.WorkerJobRetried {
+				errType = "task_retried"
+			}
+			span.SetAttributes(observability.StringAttr("error.type", errType))
+			span.End(observability.StatusError, errType)
+		} else {
+			span.End(observability.StatusOK, "")
 		}
 
 		if p.metrics != nil {

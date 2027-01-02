@@ -1,5 +1,5 @@
 import { relations } from 'drizzle-orm';
-import { index, pgTable, text, timestamp } from 'drizzle-orm/pg-core';
+import { foreignKey, index, pgTable, text, timestamp } from 'drizzle-orm/pg-core';
 import {
   organisationId as organisationIdCol,
   primaryId,
@@ -53,6 +53,11 @@ export const reviews = pgTable(
     ...softDelete,
   },
   (table) => [
+    foreignKey({
+      name: 'reviews_org_application_same_org_fk',
+      columns: [table.organisationId, table.applicationId],
+      foreignColumns: [applications.organisationId, applications.id],
+    }).onDelete('cascade'),
     index('reviews_org_application_idx').on(table.organisationId, table.applicationId),
     index('reviews_org_reviewer_status_idx').on(
       table.organisationId,

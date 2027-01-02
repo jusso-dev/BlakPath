@@ -262,6 +262,7 @@ BlakPath/
 | [`docs/audit-monthly-review.md`](docs/audit-monthly-review.md)               | Monthly tenant audit-log review checklist                                                    |
 | [`docs/threat-model.md`](docs/threat-model.md)                               | Assets, trust boundaries, STRIDE analysis, mitigations, fail-secure                          |
 | [`docs/privacy-architecture.md`](docs/privacy-architecture.md)               | Data minimisation, sovereignty, envelope encryption, AI boundaries                           |
+| [`docs/privacy-impact-assessment.md`](docs/privacy-impact-assessment.md)     | Privacy Impact Assessment (APP 1–13 / OAIC) & Indigenous Data Sovereignty governance charter |
 | [`docs/incident-response.md`](docs/incident-response.md)                     | Incident response, Commonwealth NDB & state MNDB assessment, community notification protocol |
 | [`docs/privileged-access-policy.md`](docs/privileged-access-policy.md)       | Zero standing access, JIT AWS/EKS/RDS elevation, break-glass & quarterly access-review SOP   |
 | [`docs/privacy-roles-and-training.md`](docs/privacy-roles-and-training.md)   | Named privacy/security roles, onboarding contacts, and privacy & cultural-safety training    |

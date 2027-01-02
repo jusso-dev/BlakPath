@@ -1,11 +1,13 @@
 import { relations } from 'drizzle-orm';
 import {
   boolean,
+  foreignKey,
   integer,
   index,
   pgTable,
   text,
   timestamp,
+  unique,
   uniqueIndex,
 } from 'drizzle-orm/pg-core';
 import {
@@ -72,6 +74,7 @@ export const meetings = pgTable(
     ...softDelete,
   },
   (table) => [
+    unique('meetings_org_id_id_unique').on(table.organisationId, table.id),
     index('meetings_org_start_idx').on(table.organisationId, table.scheduledStart),
     index('meetings_org_status_idx').on(table.organisationId, table.status),
   ],
@@ -96,6 +99,16 @@ export const meetingAgendaItems = pgTable(
     ...timestamps,
   },
   (table) => [
+    foreignKey({
+      name: 'meeting_agenda_items_org_meeting_same_org_fk',
+      columns: [table.organisationId, table.meetingId],
+      foreignColumns: [meetings.organisationId, meetings.id],
+    }).onDelete('cascade'),
+    foreignKey({
+      name: 'meeting_agenda_items_org_application_same_org_fk',
+      columns: [table.organisationId, table.applicationId],
+      foreignColumns: [applications.organisationId, applications.id],
+    }).onDelete('cascade'),
     index('meeting_agenda_items_org_meeting_idx').on(
       table.organisationId,
       table.meetingId,
@@ -132,6 +145,11 @@ export const meetingAttendance = pgTable(
     ...timestamps,
   },
   (table) => [
+    foreignKey({
+      name: 'meeting_attendance_org_meeting_same_org_fk',
+      columns: [table.organisationId, table.meetingId],
+      foreignColumns: [meetings.organisationId, meetings.id],
+    }).onDelete('cascade'),
     index('meeting_attendance_org_meeting_idx').on(table.organisationId, table.meetingId),
     uniqueIndex('meeting_attendance_meeting_user_unique').on(
       table.meetingId,
@@ -171,6 +189,16 @@ export const conflictDeclarations = pgTable(
     ...timestamps,
   },
   (table) => [
+    foreignKey({
+      name: 'conflict_declarations_org_application_same_org_fk',
+      columns: [table.organisationId, table.applicationId],
+      foreignColumns: [applications.organisationId, applications.id],
+    }).onDelete('cascade'),
+    foreignKey({
+      name: 'conflict_declarations_org_meeting_same_org_fk',
+      columns: [table.organisationId, table.meetingId],
+      foreignColumns: [meetings.organisationId, meetings.id],
+    }).onDelete('set null'),
     index('conflict_declarations_org_application_idx').on(
       table.organisationId,
       table.applicationId,

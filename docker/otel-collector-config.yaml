@@ -1,13 +1,18 @@
-# Minimal OpenTelemetry Collector configuration for BlakPath.
+# OpenTelemetry / AWS Distro for OpenTelemetry (ADOT) Collector configuration for BlakPath.
 #
-# Receives OTLP (gRPC + HTTP) from the web and worker, batches, and exports.
-# Locally this just logs to stdout via the debug exporter. In production, point
-# the exporter at your managed observability backend (still within
-# ap-southeast-2 for data residency) — replace the `debug` exporter accordingly.
+# Receives OTLP (gRPC :4317 + HTTP :4318) from the Go web server (`blakpath-server`)
+# and Go worker (`blakpath-worker`), enforces defence-in-depth PII attribute scrubbing,
+# batches, and exports.
+#
+# Local development exports to stdout via the `debug` exporter.
+# In production on EKS in ap-southeast-2, enable the commented `awsxray` and
+# `awsemf` exporters below (both strictly locked to `region: ap-southeast-2` for
+# Australian data residency) and wire them into the service pipelines.
 #
 # Privacy note: traces/metrics must NOT carry applicant PII or evidence content.
-# Attribute scrubbing is enforced at the SDK level in the app; this collector is
-# a transport, not a store of record.
+# The Go tracer (`backend/internal/observability/otel.go`) enforces a strict
+# non-PII attribute allowlist before any span leaves the process; this collector
+# provides defence-in-depth scrubbing and is a transport, not a store of record.
 
 receivers:
   otlp:
@@ -25,21 +30,52 @@ processors:
     check_interval: 1s
     limit_percentage: 80
     spike_limit_percentage: 25
-  # Defence in depth: drop attributes that could carry sensitive identifiers if
-  # the app ever leaks one. These are best-effort; the app must not emit PII.
+  # Defence in depth: drop attributes that could carry applicant PII or
+  # evidence metadata if any client ever leaks one. The Go application enforces
+  # a strict non-PII allowlist at the tracer level.
   attributes/scrub:
     actions:
       - key: applicant.name
         action: delete
       - key: applicant.dob
         action: delete
+      - key: applicant.email
+        action: delete
+      - key: email
+        action: delete
+      - key: user.email
+        action: delete
+      - key: phone
+        action: delete
       - key: evidence.content
+        action: delete
+      - key: evidence.filename
         action: delete
 
 exporters:
   debug:
     verbosity: normal
-  # Example production exporter (disabled locally):
+  # Production AWS ADOT exporters locked to ap-southeast-2 (disabled locally).
+  # Enable these in the production EKS ADOT DaemonSet/Deployment ConfigMap and
+  # replace `debug` in the traces/metrics pipelines below:
+  #
+  # awsxray:
+  #   region: ap-southeast-2
+  #   index_all_attributes: false
+  #   indexed_attributes:
+  #     - http.route
+  #     - blakpath.queue
+  #     - blakpath.task
+  #     - blakpath.outcome
+  #
+  # awsemf:
+  #   region: ap-southeast-2
+  #   namespace: BlakPath
+  #   log_group_name: /aws/eks/blakpath/metrics
+  #   log_stream_name: adot-collector
+  #   dimension_rollup_option: NoDimensionRollup
+  #
+  # Optional internal OTLP/HTTP forwarder (must remain inside ap-southeast-2):
   # otlphttp/backend:
   #   endpoint: https://otel.internal.ap-southeast-2.example
   #   headers:
@@ -56,10 +92,12 @@ service:
       receivers: [otlp]
       processors: [memory_limiter, attributes/scrub, batch]
       exporters: [debug]
+      # Production: exporters: [awsxray]
     metrics:
       receivers: [otlp]
       processors: [memory_limiter, batch]
       exporters: [debug]
+      # Production: exporters: [awsemf]
     logs:
       receivers: [otlp]
       processors: [memory_limiter, attributes/scrub, batch]

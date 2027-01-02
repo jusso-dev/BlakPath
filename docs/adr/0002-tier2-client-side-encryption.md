@@ -309,3 +309,91 @@ rotation job, escrow, or any UI. Those are the follow-up issues.
   Tier 2 values. Keeping the classes small keeps this cheap.
 - Tier 2 adds no server-side KMS calls. Tier 1 still applies to the rows
   that hold the ciphertext.
+
+## Addendum (Go + Vite React 19 SPA & Implementation Issue Breakdown)
+
+This addendum records the browser-security posture verified on the production
+**Go 1.26 HTTP/SPA server + Vite 6 / React 19** stack and defines the concrete
+implementation issue breakdown to execute once the Indigenous Data Sovereignty
+governance group (`#43`, [`docs/privacy-impact-assessment.md`](../privacy-impact-assessment.md))
+endorses Tier 2.
+
+### Browser security prerequisites verified in the Go + Vite stack
+
+| Prerequisite                                                      | Verified state in Go + Vite React 19 stack                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Remaining hardening before Tier 2 ships                                                                                                                                                                         |
+| ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Strict nonce CSP (zero `'unsafe-inline'`/`'unsafe-eval'` scripts) | **Verified.** `backend/internal/middleware/csp.go` (`BuildCSP` / `CSP`) issues a per-request cryptographic nonce and emits `script-src 'self' 'nonce-<n>' 'strict-dynamic'`, `object-src 'none'`, `base-uri 'none'`, `frame-ancestors 'none'`, `form-action 'self'`, and `upgrade-insecure-requests` over HTTPS. `'unsafe-eval'` is never emitted outside local dev. `backend/cmd/server/spa.go` (`injectCSPNonce`) stamps the live nonce onto Vite's emitted `<script type="module">` and `<link rel="stylesheet">` tags. Zod v4 runs with `jitless: true` so runtime schema validation requires no dynamic code evaluation. | Add `require-trusted-types-for 'script'` on Tier 2 unlock/view routes; omit the S3 quarantine upload origin from `connect-src` on dedicated key-management routes.                                              |
+| Baseline browser isolation headers                                | **Verified.** `backend/internal/middleware/headers.go` (`SecurityHeaders`) sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Cross-Origin-Opener-Policy: same-origin`, `Referrer-Policy: strict-origin-when-cross-origin`, `Strict-Transport-Security`, and restrictive `Permissions-Policy`.                                                                                                                                                                                                                                                                                                                 | Confirm zero third-party scripts, analytics, error-replay, or chat widgets remain absent on all authenticated routes.                                                                                           |
+| WebCrypto `crypto.subtle` only                                    | **Verified in prototype & unit suite.** `src/lib/encryption/tier2-prototype.ts` and `tests/unit/tier2-prototype.test.ts` use `globalThis.crypto.subtle` exclusively (ECDH P-256, HKDF-SHA-256, PBKDF2-HMAC-SHA-256 ≥ 600,000 iterations, AES-256-GCM, and RSA-OAEP-SHA-256 4096-bit for escrow wrapping) with zero bespoke crypto primitives and zero third-party browser crypto libraries.                                                                                                                                                                                                                                   | Add an ESLint import-boundary rule restricting the production Tier 2 crypto module to zero runtime dependencies.                                                                                                |
+| Subresource Integrity (SRI) & pinned Vite hashed assets           | **Baseline verified.** Vite production builds emit content-hashed immutable bundles under `frontend/dist/assets/*` served directly by the Go binary with zero third-party CDN script loads.                                                                                                                                                                                                                                                                                                                                                                                                                                   | Emit a build-time SRI manifest (SHA-384 `integrity` attributes on entry scripts/styles) and publish the release digest of the Tier 2 crypto chunk alongside SBOM/provenance artefacts (`docs/supply-chain.md`). |
+
+### Explicit eligible data classes & feature losses (summary for governance sign-off)
+
+- **Proposed eligible classes (text-only, tenant opt-in):**
+  1. Restricted genealogy notes (`family_links.notes` when marked Tier 2).
+  2. Culturally restricted staff / Elder annotations (`application_notes` with restricted visibility).
+  3. Culturally restricted plain-text notes (UTF-8 only, client-validated and size-capped).
+- **Explicitly excluded classes (remain Tier 1):** identity evidence binaries
+  (PDFs, images, Office files — must remain Tier 1 so server-side ClamAV
+  `zINSTREAM` scanning fails closed), decision outcomes and rationales,
+  applicant-shared notes, CoA certificates, and Outlook calendar sync items.
+- **Deliberate feature losses accepted per eligible class:**
+  - **No server-side search:** excluded from full-text search and HMAC blind
+    indexes; ciphertext carries zero deterministic searchable tokens.
+  - **No server-side ClamAV malware scan:** restricted strictly to UTF-8 plain
+    text validated and size-capped in the browser and rendered as plain text
+    only (never HTML or downloadable binaries), preserving fail-secure posture.
+  - **Excluded from certificates, exports, Outlook sync, and email:** CoA
+    certificates never include Tier 2 fields; CSV/PDF exports emit a neutral
+    placeholder (`"Restricted note — open in BlakPath"`); Outlook calendar sync
+    descriptions and outbound email bodies never receive Tier 2 content.
+
+### Concrete implementation issue breakdown (post-#43 governance endorsement)
+
+No production code below may merge until the governance sign-off gate is
+completed. Once endorsed, implementation decomposes into six bounded issues:
+
+1. **Schema & FORCE RLS migration (`tier2_org_keys`, `tier2_staff_keys`,
+   `tier2_org_key_grants`, `tier2_escrow_deposits`):**
+   - Tenant-scoped tables with `organisation_id NOT NULL`, composite
+     org-leading unique indexes, `ENABLE + FORCE ROW LEVEL SECURITY` under
+     `tenant_isolation` (`public.blakpath_current_org_id()`), monotonic epoch
+     `key_version` checks, and optional ciphertext envelope columns / markers on
+     endorsed note tables.
+2. **Go backend ciphertext-only API & audit events:**
+   - Endpoints under `/api/tier2/*` for staff key enrolment, org public key &
+     active epoch lookup, joiner grant issuance, atomic/resumable epoch rotation
+     commits, and escrow deposit metadata registration.
+   - Enforces step-up MFA, RBAC permissions, `TenantScope.WithTx`, strict JSON
+     shape/size validation (never inspecting or logging plaintext), and zero-PII
+     hash-chained audit entries (`tier2.staff_enrolled`, `tier2.grant_issued`,
+     `tier2.epoch_rotated`, `tier2.escrow_deposited`).
+3. **Vite React 19 WebCrypto module & staff enrolment UI:**
+   - Production `frontend/src/lib/tier2/` module (zero third-party runtime
+     dependencies, WebCrypto only) plus in-memory non-extractable session key
+     store with 15-minute idle lock and sign-out clearance.
+   - Enrolment flow detecting WebAuthn PRF support with automatic fallback to a
+     distinct Tier 2 passphrase (≥ 600,000 PBKDF2-SHA-256 iterations, never the
+     account login password) and plain-language recovery card.
+4. **Joiner grant & leaver resumable epoch-rotation UI:**
+   - Joiner approval dialog displaying a human-readable out-of-band fingerprint
+     (short word/number groups) with explicit confirmation before wrapping the
+     org private key.
+   - Resumable browser-side rotation runner for leaver revocation: mints `vN+1`,
+     re-grants remaining staff + escrow, re-seals notes in checkpointed batches
+     that survive tab reloads, directs new writes to `vN+1`, and retires `vN`
+     once every row is migrated.
+5. **Dual-control RSA-4096 escrow integration (`#123`):**
+   - Reuses the offline escrow vault (`infra/aws/escrow-vault.example.yaml`,
+     `RSA_4096` / `RSAES_OAEP_SHA_256`, Officer A + Officer B dual control) for
+     optional Tier 2 org private key deposits, enforcing recorded tenant consent
+     and mandatory immediate `vN -> vN+1` rotation after any escrow recovery
+     (mirroring `docs/key-escrow-runbook.md` step 7 and verified in
+     `tests/unit/tier2-prototype.test.ts`).
+6. **Governance endorsement & independent cryptographic review gate (`#43`, `#45`):**
+   - Written sign-off from the Indigenous Data Sovereignty governance group
+     (`docs/privacy-impact-assessment.md`) confirming eligible classes,
+     feature-loss acceptance, and escrow policy.
+   - Independent cryptographic review of the WebCrypto ECIES + RSA-4096 escrow
+     composition and CSP/Trusted Types posture within the `#45` penetration test
+     before enabling Tier 2 for production tenants.

@@ -1,5 +1,13 @@
 import { relations } from 'drizzle-orm';
-import { index, pgTable, text, timestamp, uniqueIndex } from 'drizzle-orm/pg-core';
+import {
+  foreignKey,
+  index,
+  pgTable,
+  text,
+  timestamp,
+  unique,
+  uniqueIndex,
+} from 'drizzle-orm/pg-core';
 import {
   organisationId as organisationIdCol,
   primaryId,
@@ -57,6 +65,17 @@ export const decisions = pgTable(
     ...softDelete,
   },
   (table) => [
+    unique('decisions_org_id_id_unique').on(table.organisationId, table.id),
+    foreignKey({
+      name: 'decisions_org_application_same_org_fk',
+      columns: [table.organisationId, table.applicationId],
+      foreignColumns: [applications.organisationId, applications.id],
+    }).onDelete('cascade'),
+    foreignKey({
+      name: 'decisions_org_meeting_same_org_fk',
+      columns: [table.organisationId, table.meetingId],
+      foreignColumns: [meetings.organisationId, meetings.id],
+    }).onDelete('set null'),
     index('decisions_org_application_idx').on(table.organisationId, table.applicationId),
     index('decisions_application_id_idx').on(table.applicationId),
     index('decisions_org_meeting_idx').on(table.organisationId, table.meetingId),
@@ -83,6 +102,11 @@ export const decisionVotes = pgTable(
     ...timestamps,
   },
   (table) => [
+    foreignKey({
+      name: 'decision_votes_org_decision_same_org_fk',
+      columns: [table.organisationId, table.decisionId],
+      foreignColumns: [decisions.organisationId, decisions.id],
+    }).onDelete('cascade'),
     uniqueIndex('decision_votes_decision_voter_unique').on(
       table.decisionId,
       table.voterUserId,

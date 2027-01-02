@@ -307,6 +307,16 @@ func main() {
 		os.Exit(1)
 	}
 
+	tracer := observability.NewTracerFromEnv("blakpath-server", logger)
+	observability.SetDefaultTracer(tracer)
+	defer func() {
+		flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := tracer.Shutdown(flushCtx); err != nil {
+			logger.Warn("otel tracer shutdown error", "err", err)
+		}
+	}()
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -368,10 +378,17 @@ func main() {
 		defer cancel()
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			logger.Error("server shutdown error", "err", err)
+			_ = tracer.Shutdown(shutdownCtx)
 			os.Exit(1)
+		}
+		if err := tracer.Shutdown(shutdownCtx); err != nil {
+			logger.Warn("otel tracer shutdown error", "err", err)
 		}
 	case err := <-errCh:
 		logger.Error("server error", "err", err)
+		flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = tracer.Shutdown(flushCtx)
+		cancel()
 		os.Exit(1)
 	}
 }

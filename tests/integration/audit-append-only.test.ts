@@ -78,6 +78,7 @@ integration('audit append-only guards', () => {
           `ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM ${APP_ROLE}`,
         )
         .catch(() => undefined);
+      await admin.unsafe(`DROP OWNED BY ${APP_ROLE}`).catch(() => undefined);
       await admin.unsafe(`DROP ROLE IF EXISTS ${APP_ROLE}`).catch(() => undefined);
     } finally {
       for (const trigger of AUDIT_APPEND_ONLY_TRIGGERS) {
@@ -94,6 +95,7 @@ integration('audit append-only guards', () => {
 
   it('lets the application role insert and blocks update, delete and truncate for owner and app', async () => {
     await applyAuditAppendOnlyGuard((statement) => admin.unsafe(statement));
+    await admin.unsafe(`DROP OWNED BY ${APP_ROLE}`).catch(() => undefined);
     await admin.unsafe(`DROP ROLE IF EXISTS ${APP_ROLE}`).catch(() => undefined);
     await admin.unsafe(`CREATE ROLE ${APP_ROLE} LOGIN PASSWORD '${APP_PASSWORD}'`);
     await applyAuditAppPrivileges(admin, { role: APP_ROLE, required: true });
@@ -125,20 +127,45 @@ integration('audit append-only guards', () => {
     appUrl.username = APP_ROLE;
     appUrl.password = APP_PASSWORD;
     app = postgres(appUrl.toString(), { max: 1 });
+
+    // Under FORCE ROW LEVEL SECURITY (migration 0062), inserting a tenant-scoped
+    // audit_events row without binding transaction-local app.org_id must fail closed.
+    await expect(
+      app`
+        insert into audit_events (
+          id, organisation_id, action, resource_type, result, hash, prev_hash
+        ) values (
+          ${uuidv7()},
+          ${orgId},
+          'record.viewed',
+          'application',
+          'success',
+          'unscoped-hash',
+          'genesis-hash'
+        )
+      `,
+    ).rejects.toMatchObject({
+      code: '42501',
+      message: expect.stringMatching(/row-level security policy/i),
+    });
+
     const childId = uuidv7();
-    await app`
-      insert into audit_events (
-        id, organisation_id, action, resource_type, result, hash, prev_hash
-      ) values (
-        ${childId},
-        ${orgId},
-        'record.viewed',
-        'application',
-        'success',
-        'child-hash',
-        'genesis-hash'
-      )
-    `;
+    await app.begin(async (tx) => {
+      await tx`SELECT set_config('app.org_id', ${orgId}, true)`;
+      await tx`
+        insert into audit_events (
+          id, organisation_id, action, resource_type, result, hash, prev_hash
+        ) values (
+          ${childId},
+          ${orgId},
+          'record.viewed',
+          'application',
+          'success',
+          'child-hash',
+          'genesis-hash'
+        )
+      `;
+    });
 
     await expectRolledBack(
       app,

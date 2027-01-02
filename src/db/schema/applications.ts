@@ -1,5 +1,14 @@
 import { relations, sql } from 'drizzle-orm';
-import { index, jsonb, pgTable, text, timestamp, uniqueIndex } from 'drizzle-orm/pg-core';
+import {
+  foreignKey,
+  index,
+  jsonb,
+  pgTable,
+  text,
+  timestamp,
+  unique,
+  uniqueIndex,
+} from 'drizzle-orm/pg-core';
 import {
   organisationId as organisationIdCol,
   primaryId,
@@ -117,6 +126,7 @@ export const applications = pgTable(
     ...softDelete,
   },
   (table) => [
+    unique('applications_org_id_id_unique').on(table.organisationId, table.id),
     uniqueIndex('applications_org_reference_bidx_unique').on(
       table.organisationId,
       table.referenceBidx,
@@ -192,6 +202,11 @@ export const applicationAssignments = pgTable(
     ...timestamps,
   },
   (table) => [
+    foreignKey({
+      name: 'application_assignments_org_application_same_org_fk',
+      columns: [table.organisationId, table.applicationId],
+      foreignColumns: [applications.organisationId, applications.id],
+    }).onDelete('cascade'),
     index('application_assignments_org_application_idx').on(
       table.organisationId,
       table.applicationId,
@@ -233,6 +248,11 @@ export const applicationStatusHistory = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
+    foreignKey({
+      name: 'application_status_history_org_application_same_org_fk',
+      columns: [table.organisationId, table.applicationId],
+      foreignColumns: [applications.organisationId, applications.id],
+    }).onDelete('cascade'),
     index('application_status_history_org_application_idx').on(
       table.organisationId,
       table.applicationId,
@@ -265,6 +285,11 @@ export const applicationNotes = pgTable(
     ...softDelete,
   },
   (table) => [
+    foreignKey({
+      name: 'application_notes_org_application_same_org_fk',
+      columns: [table.organisationId, table.applicationId],
+      foreignColumns: [applications.organisationId, applications.id],
+    }).onDelete('cascade'),
     index('application_notes_org_application_idx').on(
       table.organisationId,
       table.applicationId,

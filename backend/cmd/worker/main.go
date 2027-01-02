@@ -51,6 +51,9 @@ func main() {
 	logger := newLogger(cfg.LogLevel).With(slog.String("component", "worker"))
 	slog.SetDefault(logger)
 
+	tracer := observability.NewTracerFromEnv("blakpath-worker", logger)
+	observability.SetDefaultTracer(tracer)
+
 	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stopSignals()
 
@@ -142,6 +145,7 @@ func main() {
 		OutlookService: outlookSvc,
 		Logger:         logger,
 		Metrics:        metricsReg,
+		Tracer:         tracer,
 	})
 	if err != nil {
 		logger.Error("failed to initialise worker server", slog.String("err", err.Error()))
@@ -189,6 +193,11 @@ func main() {
 		sched.Shutdown()
 		srv.Shutdown()
 		<-heartbeatDone
+		flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := tracer.Shutdown(flushCtx); err != nil {
+			logger.Warn("otel tracer shutdown error", slog.String("err", err.Error()))
+		}
+		cancel()
 		close(done)
 	}()
 

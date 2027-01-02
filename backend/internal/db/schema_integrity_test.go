@@ -742,3 +742,319 @@ func TestGovernanceRecordsSurviveUserDelete(t *testing.T) {
 		t.Fatalf("DELETE unreferenced user failed: %v", err)
 	}
 }
+
+func TestSameTenantCompositeForeignKeysRejectCrossOrgLinks(t *testing.T) {
+	pool := openIsolationTestPool(t)
+	ctx := context.Background()
+
+	orgA := NewUUIDv7()
+	orgB := NewUUIDv7()
+	userID := NewUUIDv7()
+
+	appA := NewUUIDv7()
+	meetingA := NewUUIDv7()
+
+	appB := NewUUIDv7()
+	meetingB := NewUUIDv7()
+	decisionB := NewUUIDv7()
+
+	suffix := orgA[:8]
+
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = pool.Exec(cleanupCtx, `DELETE FROM organisations WHERE id = ANY($1)`, []string{orgA, orgB})
+		_, _ = pool.Exec(cleanupCtx, `DELETE FROM users WHERE id = $1`, userID)
+	})
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO organisations (id, legal_name, slug, status)
+		VALUES
+			($1, 'Composite FK Org A', $2, 'active'),
+			($3, 'Composite FK Org B', $4, 'active')
+	`, orgA, "comp-fk-a-"+suffix, orgB, "comp-fk-b-"+suffix); err != nil {
+		t.Fatalf("insert ephemeral organisations: %v", err)
+	}
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO users (id, name, email, email_verified)
+		VALUES ($1, 'Composite FK Actor', $2, true)
+	`, userID, fmt.Sprintf("comp-fk-%s@example.test", suffix)); err != nil {
+		t.Fatalf("insert ephemeral user: %v", err)
+	}
+
+	// Seed valid parents in Org A (for cross-org secondary-FK tests) and Org B (target of cross-org links).
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO applications (id, organisation_id, reference, applicant_name)
+		VALUES
+			($1, $2, $3, 'Org A Applicant'),
+			($4, $5, $6, 'Org B Applicant')
+	`, appA, orgA, "COMP-A-"+suffix, appB, orgB, "COMP-B-"+suffix); err != nil {
+		t.Fatalf("insert applications: %v", err)
+	}
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO meetings (id, organisation_id, title, scheduled_start)
+		VALUES
+			($1, $2, 'Org A Meeting', now()),
+			($3, $4, 'Org B Meeting', now())
+	`, meetingA, orgA, meetingB, orgB); err != nil {
+		t.Fatalf("insert meetings: %v", err)
+	}
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO decisions (id, organisation_id, application_id, meeting_id, proposed_outcome)
+		VALUES ($1, $2, $3, $4, 'confirmed')
+	`, decisionB, orgB, appB, meetingB); err != nil {
+		t.Fatalf("insert Org B decision: %v", err)
+	}
+
+	// Every cross-tenant child INSERT (organisation_id = orgA referencing Org B's parent)
+	// MUST fail at the Postgres FK layer with SQLSTATE 23503 even as superuser bypassing RLS.
+	crossOrgCases := []struct {
+		name           string
+		wantConstraint string
+		sql            string
+		args           []any
+	}{
+		{
+			name:           "application_assignments_cross_org_application",
+			wantConstraint: "application_assignments_org_application_same_org_fk",
+			sql: `
+				INSERT INTO application_assignments (id, organisation_id, application_id, assignee_user_id)
+				VALUES ($1, $2, $3, $4)
+			`,
+			args: []any{NewUUIDv7(), orgA, appB, userID},
+		},
+		{
+			name:           "application_notes_cross_org_application",
+			wantConstraint: "application_notes_org_application_same_org_fk",
+			sql: `
+				INSERT INTO application_notes (id, organisation_id, application_id, body)
+				VALUES ($1, $2, $3, 'cross-org note')
+			`,
+			args: []any{NewUUIDv7(), orgA, appB},
+		},
+		{
+			name:           "application_status_history_cross_org_application",
+			wantConstraint: "application_status_history_org_application_same_org_fk",
+			sql: `
+				INSERT INTO application_status_history (id, organisation_id, application_id, to_status, action)
+				VALUES ($1, $2, $3, 'submitted', 'submit')
+			`,
+			args: []any{NewUUIDv7(), orgA, appB},
+		},
+		{
+			name:           "evidence_cross_org_application",
+			wantConstraint: "evidence_org_application_same_org_fk",
+			sql: `
+				INSERT INTO evidence (id, organisation_id, application_id, file_name, declared_content_type, size_bytes)
+				VALUES ($1, $2, $3, 'doc.pdf', 'application/pdf', 128)
+			`,
+			args: []any{NewUUIDv7(), orgA, appB},
+		},
+		{
+			name:           "evidence_requests_cross_org_application",
+			wantConstraint: "evidence_requests_org_application_same_org_fk",
+			sql: `
+				INSERT INTO evidence_requests (id, organisation_id, application_id, description)
+				VALUES ($1, $2, $3, 'cross-org evidence request')
+			`,
+			args: []any{NewUUIDv7(), orgA, appB},
+		},
+		{
+			name:           "reviews_cross_org_application",
+			wantConstraint: "reviews_org_application_same_org_fk",
+			sql: `
+				INSERT INTO reviews (id, organisation_id, application_id, content)
+				VALUES ($1, $2, $3, 'cross-org review')
+			`,
+			args: []any{NewUUIDv7(), orgA, appB},
+		},
+		{
+			name:           "decisions_cross_org_application",
+			wantConstraint: "decisions_org_application_same_org_fk",
+			sql: `
+				INSERT INTO decisions (id, organisation_id, application_id, proposed_outcome)
+				VALUES ($1, $2, $3, 'confirmed')
+			`,
+			args: []any{NewUUIDv7(), orgA, appB},
+		},
+		{
+			name:           "decisions_cross_org_meeting",
+			wantConstraint: "decisions_org_meeting_same_org_fk",
+			sql: `
+				INSERT INTO decisions (id, organisation_id, application_id, meeting_id, proposed_outcome)
+				VALUES ($1, $2, $3, $4, 'confirmed')
+			`,
+			args: []any{NewUUIDv7(), orgA, appA, meetingB},
+		},
+		{
+			name:           "meeting_agenda_items_cross_org_meeting",
+			wantConstraint: "meeting_agenda_items_org_meeting_same_org_fk",
+			sql: `
+				INSERT INTO meeting_agenda_items (id, organisation_id, meeting_id, application_id)
+				VALUES ($1, $2, $3, $4)
+			`,
+			args: []any{NewUUIDv7(), orgA, meetingB, appA},
+		},
+		{
+			name:           "meeting_agenda_items_cross_org_application",
+			wantConstraint: "meeting_agenda_items_org_application_same_org_fk",
+			sql: `
+				INSERT INTO meeting_agenda_items (id, organisation_id, meeting_id, application_id)
+				VALUES ($1, $2, $3, $4)
+			`,
+			args: []any{NewUUIDv7(), orgA, meetingA, appB},
+		},
+		{
+			name:           "meeting_attendance_cross_org_meeting",
+			wantConstraint: "meeting_attendance_org_meeting_same_org_fk",
+			sql: `
+				INSERT INTO meeting_attendance (id, organisation_id, meeting_id, user_id, present)
+				VALUES ($1, $2, $3, $4, true)
+			`,
+			args: []any{NewUUIDv7(), orgA, meetingB, userID},
+		},
+		{
+			name:           "conflict_declarations_cross_org_meeting",
+			wantConstraint: "conflict_declarations_org_meeting_same_org_fk",
+			sql: `
+				INSERT INTO conflict_declarations (id, organisation_id, application_id, meeting_id, declared_by_user_id)
+				VALUES ($1, $2, $3, $4, $5)
+			`,
+			args: []any{NewUUIDv7(), orgA, appA, meetingB, userID},
+		},
+		{
+			name:           "conflict_declarations_cross_org_application",
+			wantConstraint: "conflict_declarations_org_application_same_org_fk",
+			sql: `
+				INSERT INTO conflict_declarations (id, organisation_id, application_id, declared_by_user_id)
+				VALUES ($1, $2, $3, $4)
+			`,
+			args: []any{NewUUIDv7(), orgA, appB, userID},
+		},
+		{
+			name:           "decision_votes_cross_org_decision",
+			wantConstraint: "decision_votes_org_decision_same_org_fk",
+			sql: `
+				INSERT INTO decision_votes (id, organisation_id, decision_id, voter_user_id, choice)
+				VALUES ($1, $2, $3, $4, 'for')
+			`,
+			args: []any{NewUUIDv7(), orgA, decisionB, userID},
+		},
+		{
+			name:           "certificates_cross_org_application",
+			wantConstraint: "certificates_org_application_same_org_fk",
+			sql: `
+				INSERT INTO certificates (id, organisation_id, application_id, decision_id, reference, verification_code)
+				VALUES ($1, $2, $3, $4, $5, $6)
+			`,
+			args: []any{NewUUIDv7(), orgA, appB, decisionB, "CERT-XA-" + suffix, "verify-xa-" + suffix},
+		},
+		{
+			name:           "certificates_cross_org_decision",
+			wantConstraint: "certificates_org_decision_same_org_fk",
+			sql: `
+				INSERT INTO certificates (id, organisation_id, application_id, decision_id, reference, verification_code)
+				VALUES ($1, $2, $3, $4, $5, $6)
+			`,
+			args: []any{NewUUIDv7(), orgA, appA, decisionB, "CERT-XD-" + suffix, "verify-xd-" + suffix},
+		},
+	}
+
+	for _, tc := range crossOrgCases {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			_, err := pool.Exec(ctx, tc.sql, tc.args...)
+			pgErr := assertPgSQLState(t, err, "23503", tc.name)
+			if pgErr.ConstraintName != tc.wantConstraint {
+				t.Fatalf("%s: got constraint %q, want %q", tc.name, pgErr.ConstraintName, tc.wantConstraint)
+			}
+		})
+	}
+
+	// Valid same-tenant child rows (organisation_id = orgB) MUST succeed,
+	// including nullable parent references (evidence.application_id IS NULL, conflict_declarations.meeting_id IS NULL).
+	t.Run("allow_same_org_child_rows", func(t *testing.T) {
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO application_assignments (id, organisation_id, application_id, assignee_user_id)
+			VALUES ($1, $2, $3, $4)
+		`, NewUUIDv7(), orgB, appB, userID); err != nil {
+			t.Fatalf("same-org application_assignments insert failed: %v", err)
+		}
+
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO application_notes (id, organisation_id, application_id, body)
+			VALUES ($1, $2, $3, 'same-org note')
+		`, NewUUIDv7(), orgB, appB); err != nil {
+			t.Fatalf("same-org application_notes insert failed: %v", err)
+		}
+
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO evidence (id, organisation_id, application_id, file_name, declared_content_type, size_bytes)
+			VALUES
+				($1, $2, $3, 'linked.pdf', 'application/pdf', 256),
+				($4, $2, NULL, 'unlinked-form.pdf', 'application/pdf', 256)
+		`, NewUUIDv7(), orgB, appB, NewUUIDv7()); err != nil {
+			t.Fatalf("same-org evidence insert failed: %v", err)
+		}
+
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO reviews (id, organisation_id, application_id, content)
+			VALUES ($1, $2, $3, 'same-org review')
+		`, NewUUIDv7(), orgB, appB); err != nil {
+			t.Fatalf("same-org reviews insert failed: %v", err)
+		}
+
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO meeting_agenda_items (id, organisation_id, meeting_id, application_id)
+			VALUES ($1, $2, $3, $4)
+		`, NewUUIDv7(), orgB, meetingB, appB); err != nil {
+			t.Fatalf("same-org meeting_agenda_items insert failed: %v", err)
+		}
+
+		conflictWithMeetingID := NewUUIDv7()
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO conflict_declarations (id, organisation_id, application_id, meeting_id, declared_by_user_id)
+			VALUES
+				($1, $2, $3, $4, $5),
+				($6, $2, $3, NULL, $5)
+		`, conflictWithMeetingID, orgB, appB, meetingB, userID, NewUUIDv7()); err != nil {
+			t.Fatalf("same-org conflict_declarations insert failed: %v", err)
+		}
+
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO decision_votes (id, organisation_id, decision_id, voter_user_id, choice)
+			VALUES ($1, $2, $3, $4, 'for')
+		`, NewUUIDv7(), orgB, decisionB, userID); err != nil {
+			t.Fatalf("same-org decision_votes insert failed: %v", err)
+		}
+
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO certificates (id, organisation_id, application_id, decision_id, reference, verification_code)
+			VALUES ($1, $2, $3, $4, $5, $6)
+		`, NewUUIDv7(), orgB, appB, decisionB, "CERT-OK-"+suffix, "verify-ok-"+suffix); err != nil {
+			t.Fatalf("same-org certificates insert failed: %v", err)
+		}
+
+		// Deleting the meeting MUST null out meeting_id on conflict_declarations and decisions
+		// without violating organisation_id NOT NULL (ON DELETE SET NULL ("meeting_id")).
+		if _, err := pool.Exec(ctx, `DELETE FROM meetings WHERE id = $1`, meetingB); err != nil {
+			t.Fatalf("DELETE same-org meeting failed: %v", err)
+		}
+
+		var conflictMeetingAfter, decisionMeetingAfter *string
+		if err := pool.QueryRow(ctx, `SELECT meeting_id::text FROM conflict_declarations WHERE id = $1`, conflictWithMeetingID).Scan(&conflictMeetingAfter); err != nil {
+			t.Fatalf("query conflict_declarations after meeting delete: %v", err)
+		}
+		if conflictMeetingAfter != nil {
+			t.Fatalf("conflict_declarations.meeting_id = %q after meeting delete, want NULL", *conflictMeetingAfter)
+		}
+		if err := pool.QueryRow(ctx, `SELECT meeting_id::text FROM decisions WHERE id = $1`, decisionB).Scan(&decisionMeetingAfter); err != nil {
+			t.Fatalf("query decisions after meeting delete: %v", err)
+		}
+		if decisionMeetingAfter != nil {
+			t.Fatalf("decisions.meeting_id = %q after meeting delete, want NULL", *decisionMeetingAfter)
+		}
+	})
+}
