@@ -5,6 +5,7 @@ import { useState } from 'react';
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
+import { useHydrated } from '@/lib/hooks/use-hydrated';
 
 /**
  * Withdraw is a human choice by the applicant. The record stays. Nothing here
@@ -16,6 +17,7 @@ export function WithdrawApplication({ applicationId }: { applicationId: string }
   const [confirmed, setConfirmed] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
+  const hydrated = useHydrated();
 
   async function onSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -72,11 +74,16 @@ export function WithdrawApplication({ applicationId }: { applicationId: string }
           type="checkbox"
           className="border-input mt-1 size-4 rounded"
           checked={confirmed}
+          disabled={!hydrated || pending}
           onChange={(event) => setConfirmed(event.target.checked)}
         />
         <span>I want to withdraw this application</span>
       </label>
-      <Button type="submit" variant="outline" disabled={pending || !confirmed}>
+      <Button
+        type="submit"
+        variant="outline"
+        disabled={!hydrated || pending || !confirmed}
+      >
         {pending ? 'Withdrawing…' : 'Withdraw this application'}
       </Button>
     </form>

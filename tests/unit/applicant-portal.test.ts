@@ -15,6 +15,7 @@ import {
   projectApplicantSummary,
   type PortalApplicationSource,
   type PortalDecisionSource,
+  type PortalFileSource,
   type PortalHistorySource,
   type PortalNoteSource,
   type PortalRequestSource,
@@ -31,6 +32,7 @@ function application(
     reference: 'APP-OWN-CASE',
     applicantName: 'Dev Applicant',
     applicantUserId: actor,
+    createdByUserId: actor,
     status: 'awaiting_evidence',
     ...overrides,
   };
@@ -41,6 +43,7 @@ function project(overrides: {
   history?: readonly PortalHistorySource[];
   notes?: readonly PortalNoteSource[];
   requests?: readonly PortalRequestSource[];
+  files?: readonly PortalFileSource[];
   decisions?: readonly PortalDecisionSource[];
   actorUserId?: string;
 }) {
@@ -50,6 +53,7 @@ function project(overrides: {
     history: overrides.history ?? [],
     notes: overrides.notes ?? [],
     requests: overrides.requests ?? [],
+    files: overrides.files ?? [],
     decisions: overrides.decisions ?? [],
   });
 }
@@ -82,6 +86,47 @@ describe('applicant portal projection', () => {
     expect(
       projectApplicantSummary(actor, application({ applicantUserId: null })),
     ).toBeNull();
+  });
+
+  it('says what happened to each file, and leaves out uploads that never finished', () => {
+    const file = (id: string, status: string, day: number): PortalFileSource => ({
+      id,
+      fileName: `${id}.pdf`,
+      status,
+      fulfilsRequestId: id === 'checked' ? 'req' : null,
+      createdAt: new Date(Date.UTC(2026, 8, day)),
+    });
+    const view = project({
+      files: [
+        file('unfinished', 'pending', 1),
+        file('waiting', 'quarantined', 2),
+        file('checked', 'clean', 3),
+        file('unsafe', 'infected', 4),
+        file('wrong-type', 'rejected', 5),
+      ],
+    });
+    expect(view?.sentFiles.map((sent) => [sent.id, sent.state, sent.requestId])).toEqual([
+      ['wrong-type', 'refused', null],
+      ['unsafe', 'refused', null],
+      ['checked', 'received', 'req'],
+      ['waiting', 'checking', null],
+    ]);
+    expect(view?.sentFiles[2]?.stateLabel).toBe('Received by the organisation');
+    // Nobody there has been told about it until the application itself is sent.
+    const draft = project({
+      application: { status: 'draft' },
+      files: [file('checked', 'clean', 3)],
+    });
+    expect(draft?.sentFiles[0]?.stateLabel).toBe('Added to your application');
+  });
+
+  it('can be sent only while it is a draft', () => {
+    expect(project({ application: { status: 'draft' } })?.canSend).toBe(true);
+    expect(project({ application: { status: 'submitted' } })?.canSend).toBe(false);
+    // Staff started this one for them, so the organisation already has it.
+    expect(
+      project({ application: { status: 'draft', createdByUserId: other } })?.canSend,
+    ).toBe(false);
   });
 
   it('keeps shared notes and open requests, and drops staff notes and closed requests', () => {

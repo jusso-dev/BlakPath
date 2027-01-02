@@ -4,6 +4,7 @@ import {
   applicationStatusHistory,
   applications,
   decisions,
+  evidence,
   evidenceRequests,
 } from '@/db/schema';
 import { currentScope } from '@/db/tenant-db';
@@ -22,6 +23,7 @@ import {
   type ApplicantPortalSummary,
   type ApplicantPortalView,
   type PortalDecisionSource,
+  type PortalFileSource,
   type PortalHistorySource,
   type PortalNoteSource,
   type PortalRequestSource,
@@ -47,6 +49,7 @@ export async function listOwnApplications(): Promise<ApplicantPortalSummary[]> {
       reference: applications.reference,
       applicantName: applications.applicantName,
       applicantUserId: applications.applicantUserId,
+      createdByUserId: applications.createdByUserId,
       status: applications.status,
     })
     .from(applications)
@@ -87,6 +90,7 @@ export async function getApplicantPortal(
       reference: applications.reference,
       applicantName: applications.applicantName,
       applicantUserId: applications.applicantUserId,
+      createdByUserId: applications.createdByUserId,
       status: applications.status,
     })
     .from(applications)
@@ -111,7 +115,7 @@ export async function getApplicantPortal(
     throw new AuthorizationError('POLICY_DENIED');
   }
 
-  const [history, sealedNotes, requests, sealedOutcomes] = await Promise.all([
+  const [history, sealedNotes, requests, files, sealedOutcomes] = await Promise.all([
     scope.db
       .select({
         id: applicationStatusHistory.id,
@@ -159,6 +163,27 @@ export async function getApplicantPortal(
           eq(evidenceRequests.status, 'open'),
         ),
       ),
+    // Only what this person sent. Files staff recorded or a form collected are
+    // the organisation's to describe.
+    scope.db
+      .select({
+        id: evidence.id,
+        fileName: evidence.fileName,
+        status: evidence.status,
+        fulfilsRequestId: evidence.fulfilsRequestId,
+        createdAt: evidence.createdAt,
+      })
+      .from(evidence)
+      .where(
+        scope.where(
+          evidence.organisationId,
+          eq(evidence.applicationId, applicationId),
+          eq(evidence.uploadedByUserId, ctx.userId),
+          isNull(evidence.receiptChannel),
+          isNull(evidence.anonymisedAt),
+          isNull(evidence.deletedAt),
+        ),
+      ),
     scope.db
       .select({
         id: decisions.id,
@@ -190,6 +215,7 @@ export async function getApplicantPortal(
     history: history satisfies readonly PortalHistorySource[],
     notes: notes satisfies readonly PortalNoteSource[],
     requests: requests satisfies readonly PortalRequestSource[],
+    files: files satisfies readonly PortalFileSource[],
     decisions: outcomes satisfies readonly PortalDecisionSource[],
   });
   if (!view) {

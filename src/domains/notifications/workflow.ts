@@ -55,6 +55,12 @@ export type WorkflowEvent =
       readonly actorUserId: string;
     }
   | {
+      /** An applicant sent in an application they started themselves. */
+      readonly kind: 'submitted';
+      readonly applicationId: string;
+      readonly actorUserId: string;
+    }
+  | {
       readonly kind: 'evidence_clean';
       readonly applicationId: string;
       readonly evidenceId: string;
@@ -276,6 +282,23 @@ export function planWorkflowNotifications(
           event.applicationId,
         ),
       ];
+    }
+    case 'submitted': {
+      return readers(
+        staff,
+        audience,
+        (member) => hasPermission(asSubject(member), 'application:update-intake'),
+        new Set([event.actorUserId]),
+      ).map((member) =>
+        notice(
+          member,
+          'workflow.submitted',
+          'A new application has arrived',
+          'Someone sent an application through the portal. Open BlakPath to start intake. This message does not include case details.',
+          'application',
+          event.applicationId,
+        ),
+      );
     }
     case 'evidence_clean': {
       return readers(

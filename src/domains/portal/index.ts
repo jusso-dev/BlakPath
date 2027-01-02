@@ -6,6 +6,7 @@ export {
   type ApplicantPortalSummary,
   type ApplicantPortalView,
   type ApplicantRecordedOutcome,
+  type ApplicantSentFile,
   type ApplicantSharedNote,
   type ApplicantTimelineEntry,
 } from './projection';
