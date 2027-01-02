@@ -17,6 +17,7 @@ import { createNotification } from './service';
 import {
   isOverdueEvidenceRequest,
   planMeetingNotifications,
+  planTaskAssignedNotification,
   planWorkflowNotifications,
   type CaseAudience,
   type MeetingChange,
@@ -277,6 +278,24 @@ export async function notifyMeetingChange(input: {
       { err, organisationId, kind: change.kind },
       'meeting notification failed',
     );
+    return 0;
+  }
+}
+
+/** Tell someone a task was given to them. Never throws: it is already theirs. */
+export async function notifyTaskAssigned(input: {
+  readonly organisationId: string;
+  readonly correlationId: string;
+  readonly taskId: string;
+  readonly assigneeUserId: string;
+}): Promise<number> {
+  const { organisationId, correlationId, taskId, assigneeUserId } = input;
+  try {
+    const staff = await loadStaff(organisationId);
+    const planned = planTaskAssignedNotification(taskId, assigneeUserId, staff);
+    return await deliver(organisationId, correlationId, planned);
+  } catch (err) {
+    logger.error({ err, organisationId, taskId }, 'task notification failed');
     return 0;
   }
 }

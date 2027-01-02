@@ -1,5 +1,6 @@
 import { hasAny, hasPermission, type Subject } from '@/lib/permissions/check';
 import type { Permission } from '@/lib/permissions/catalog';
+import { TASK_READ } from '@/domains/tasks/permissions';
 import {
   canReadAnyApplication,
   canReadAssignedApplication,
@@ -250,6 +251,26 @@ export function planMeetingNotifications(
             change.meetingId,
           ),
     );
+}
+
+/** Tell someone a task was given to them. The task's own words stay on the board. */
+export function planTaskAssignedNotification(
+  taskId: string,
+  assigneeUserId: string,
+  staff: readonly StaffMember[],
+): PlannedNotification[] {
+  const member = staff.find((candidate) => candidate.userId === assigneeUserId);
+  if (!member || !hasAny(asSubject(member), TASK_READ)) return [];
+  return [
+    notice(
+      member,
+      'task.assigned',
+      'A task was given to you',
+      'Open the work board to see it.',
+      'task',
+      taskId,
+    ),
+  ];
 }
 
 /**

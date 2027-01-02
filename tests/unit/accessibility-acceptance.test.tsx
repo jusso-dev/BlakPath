@@ -141,10 +141,14 @@ describe('WCAG 2.2 AA acceptance & keyboard interaction coverage (#19)', () => {
             title: 'Verify family statement',
             status: 'todo',
             priority: 'high',
+            description: null,
+            assigneeUserId: 'user-1',
             assigneeName: 'Kylie',
+            assigneeLeft: false,
             dueAt: '2026-12-01T00:00:00.000Z',
           },
         ]}
+        canEdit
       />,
     );
 

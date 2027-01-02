@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   DndContext,
   KeyboardSensor,
@@ -14,7 +14,6 @@ import {
 } from '@dnd-kit/core';
 import {
   SortableContext,
-  arrayMove,
   sortableKeyboardCoordinates,
   useSortable,
   verticalListSortingStrategy,
@@ -25,7 +24,16 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { useHydrated } from '@/lib/hooks/use-hydrated';
 import {
+  formatDue,
+  PRIORITY_LABELS,
+  TaskEditor,
+  type TaskFields,
+  type TaskPerson,
+} from '@/components/board/task-editor';
+import {
   BOARD_COLUMNS,
+  dropCard,
+  isDoneColumn,
   type BoardColumn,
   type BoardPriority,
 } from '@/domains/tasks/board';
@@ -42,27 +50,22 @@ import { cn } from '@/lib/utils';
  * `done` marks a task finished — it never scores or determines a person.
  */
 
-export interface BoardTask {
+export interface BoardTask extends TaskFields {
   id: string;
-  title: string;
   status: BoardColumn;
-  priority: BoardPriority;
-  assigneeName?: string | null;
-  dueAt?: string | null;
+  assigneeName: string | null;
+  /** Whoever holds it is no longer an active member. */
+  assigneeLeft: boolean;
 }
+
+/** A task as the API returns it, without anyone's name. */
+type SavedTask = TaskFields & { id: string; status: BoardColumn };
 
 const COLUMN_LABELS: Record<BoardColumn, string> = {
   todo: 'To do',
   in_progress: 'In progress',
   blocked: 'Blocked',
   done: 'Done',
-};
-
-const PRIORITY_LABELS: Record<BoardPriority, string> = {
-  low: 'Low',
-  normal: 'Normal',
-  high: 'High',
-  urgent: 'Urgent',
 };
 
 /** Priority chip styling. Colour is never the only signal — the label names it. */
@@ -73,26 +76,68 @@ const PRIORITY_CHIP: Record<BoardPriority, string> = {
   urgent: 'bg-primary text-primary-foreground',
 };
 
-function formatDue(dueAt: string): string {
-  // Pinned locale: server and browser defaults differ; unpinned formatting
-  // caused hydration mismatch elsewhere (form invitations).
-  return new Date(dueAt).toLocaleDateString('en-AU', {
-    day: 'numeric',
-    month: 'short',
-    year: 'numeric',
-  });
+/** Who holds a task, saying so when they have left. */
+function holder(task: BoardTask): string {
+  const name = task.assigneeName ?? 'Someone';
+  return task.assigneeLeft ? `${name} (no longer has access)` : name;
 }
 
-function TaskCard({
-  task,
-  onMove,
-}: {
-  task: BoardTask;
+function isOverdue(task: BoardTask): boolean {
+  return (
+    task.dueAt !== null &&
+    !isDoneColumn(task.status) &&
+    new Date(task.dueAt).getTime() < Date.now()
+  );
+}
+
+type OpenCards = ReadonlyMap<string, BoardColumn>;
+
+const editButtonId = (taskId: string) => `edit-task-${taskId}`;
+const columnHeadingId = (status: BoardColumn) => `board-column-${status}`;
+
+/** What a card needs from the board. */
+interface CardActions {
+  canEdit: boolean;
+  people: readonly TaskPerson[];
+  /** Open cards, with the column each was in when it was opened. */
+  editing: OpenCards;
+  onEdit: (task: BoardTask) => void;
+  onCancel: (taskId: string) => void;
   onMove: (taskId: string, status: BoardColumn) => void;
-}) {
+  onRefused: () => Promise<void>;
+  onSaved: (taskId: string, fields: TaskFields) => void;
+  onDeleted: (taskId: string) => void;
+}
+
+function TaskCard({ task, actions }: { task: BoardTask; actions: CardActions }) {
+  const { canEdit, people, onEdit, onMove } = actions;
+  const editing = actions.editing.has(task.id);
+  const hydrated = useHydrated();
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } =
-    useSortable({ id: task.id });
+    useSortable({ id: task.id, disabled: !canEdit || editing });
   const moveId = `move-task-${task.id}`;
+  // The server and the browser can disagree about the time, so wait for the browser.
+  const overdue = hydrated && isOverdue(task);
+
+  if (editing) {
+    return (
+      <li
+        ref={setNodeRef}
+        className="border-border bg-surface rounded-md border p-3 text-left shadow-sm"
+      >
+        <TaskEditor
+          taskId={task.id}
+          saved={task}
+          people={people}
+          holderName={holder(task)}
+          onRefused={actions.onRefused}
+          onSaved={(fields) => actions.onSaved(task.id, fields)}
+          onDeleted={() => actions.onDeleted(task.id)}
+          onCancel={() => actions.onCancel(task.id)}
+        />
+      </li>
+    );
+  }
 
   return (
     <li
@@ -104,9 +149,11 @@ function TaskCard({
       )}
     >
       <div
-        {...attributes}
-        {...listeners}
-        className="focus-visible:ring-ring focus-visible:ring-offset-background cursor-grab rounded-sm focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:outline-none active:cursor-grabbing"
+        {...(canEdit ? { ...attributes, ...listeners } : {})}
+        className={cn(
+          'focus-visible:ring-ring focus-visible:ring-offset-background rounded-sm focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:outline-none',
+          canEdit && 'cursor-grab active:cursor-grabbing',
+        )}
       >
         <p className="text-primary text-sm font-medium">{task.title}</p>
         <div className="mt-2 flex flex-wrap items-center gap-2">
@@ -118,31 +165,65 @@ function TaskCard({
           >
             {PRIORITY_LABELS[task.priority]}
           </span>
-          {task.assigneeName ? (
-            <span className="text-muted-foreground text-xs">{task.assigneeName}</span>
+          {task.assigneeUserId ? (
+            <span
+              className={cn(
+                'text-xs',
+                task.assigneeLeft
+                  ? 'text-destructive font-medium'
+                  : 'text-muted-foreground',
+              )}
+            >
+              {holder(task)}
+            </span>
           ) : null}
           {task.dueAt ? (
-            <span className="text-muted-foreground text-xs">
-              Due {formatDue(task.dueAt)}
+            <span
+              className={cn(
+                'text-xs',
+                overdue ? 'text-destructive font-medium' : 'text-muted-foreground',
+              )}
+            >
+              {overdue ? 'Overdue, was due' : 'Due'} {formatDue(task.dueAt)}
             </span>
           ) : null}
         </div>
+        {task.description ? (
+          <p className="text-muted-foreground mt-2 line-clamp-3 text-xs break-words whitespace-pre-wrap">
+            {task.description}
+          </p>
+        ) : null}
       </div>
-      <Label htmlFor={moveId} className="sr-only">
-        Move {task.title} to
-      </Label>
-      <select
-        id={moveId}
-        value={task.status}
-        onChange={(event) => onMove(task.id, event.target.value as BoardColumn)}
-        className="border-input bg-surface text-foreground mt-1 h-9 rounded-md border px-2 text-sm"
-      >
-        {BOARD_COLUMNS.map((status) => (
-          <option key={status} value={status}>
-            {COLUMN_LABELS[status]}
-          </option>
-        ))}
-      </select>
+      {canEdit ? (
+        <div className="flex items-center gap-2">
+          <Label htmlFor={moveId} className="sr-only">
+            Move {task.title} to
+          </Label>
+          <select
+            id={moveId}
+            value={task.status}
+            onChange={(event) => onMove(task.id, event.target.value as BoardColumn)}
+            className="border-input bg-surface text-foreground h-9 min-w-0 flex-1 rounded-md border px-2 text-sm"
+          >
+            {BOARD_COLUMNS.map((status) => (
+              <option key={status} value={status}>
+                {COLUMN_LABELS[status]}
+              </option>
+            ))}
+          </select>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={!hydrated}
+            aria-label={`Edit ${task.title}`}
+            id={editButtonId(task.id)}
+            onClick={() => onEdit(task)}
+          >
+            Edit
+          </Button>
+        </div>
+      ) : null}
     </li>
   );
 }
@@ -150,11 +231,11 @@ function TaskCard({
 function Column({
   status,
   tasks,
-  onMove,
+  actions,
 }: {
   status: BoardColumn;
   tasks: BoardTask[];
-  onMove: (taskId: string, status: BoardColumn) => void;
+  actions: CardActions;
 }) {
   const { setNodeRef, isOver } = useDroppable({ id: status });
 
@@ -168,7 +249,13 @@ function Column({
       )}
     >
       <header className="flex items-center justify-between">
-        <h2 className="text-primary text-sm font-semibold">{COLUMN_LABELS[status]}</h2>
+        <h2
+          id={columnHeadingId(status)}
+          tabIndex={-1}
+          className="text-primary text-sm font-semibold"
+        >
+          {COLUMN_LABELS[status]}
+        </h2>
         <span className="text-muted-foreground text-xs">{tasks.length}</span>
       </header>
       <SortableContext
@@ -177,7 +264,7 @@ function Column({
       >
         <ul className="flex min-h-16 flex-col gap-2">
           {tasks.map((task) => (
-            <TaskCard key={task.id} task={task} onMove={onMove} />
+            <TaskCard key={task.id} task={task} actions={actions} />
           ))}
         </ul>
       </SortableContext>
@@ -185,20 +272,39 @@ function Column({
   );
 }
 
-/** Group tasks by column, preserving their incoming order. */
-function groupByColumn(tasks: BoardTask[]): Record<BoardColumn, BoardTask[]> {
+/**
+ * Group tasks by column, preserving their incoming order. An open card stays where
+ * it was opened: moving it would rebuild its form and lose what was typed.
+ */
+function groupByColumn(
+  tasks: BoardTask[],
+  editing: OpenCards,
+): Record<BoardColumn, BoardTask[]> {
   const grouped: Record<BoardColumn, BoardTask[]> = {
     todo: [],
     in_progress: [],
     blocked: [],
     done: [],
   };
-  for (const task of tasks) grouped[task.status].push(task);
+  for (const task of tasks) grouped[editing.get(task.id) ?? task.status].push(task);
   return grouped;
 }
 
-export function TaskBoard({ initialTasks }: { initialTasks: BoardTask[] }) {
+export function TaskBoard({
+  initialTasks,
+  people = [],
+  canEdit = false,
+}: {
+  initialTasks: BoardTask[];
+  /** Who a task can be given to. */
+  people?: readonly TaskPerson[];
+  /** May add, move, change and delete tasks. */
+  canEdit?: boolean;
+}) {
   const [tasks, setTasks] = useState<BoardTask[]>(initialTasks);
+  const [editing, setEditing] = useState<OpenCards>(new Map());
+  /** Where the keyboard goes once a card closes. */
+  const [focusNext, setFocusNext] = useState<{ id: string } | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const [newTaskTitle, setNewTaskTitle] = useState('');
@@ -210,7 +316,16 @@ export function TaskBoard({ initialTasks }: { initialTasks: BoardTask[] }) {
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
 
-  const columns = useMemo(() => groupByColumn(tasks), [tasks]);
+  const columns = useMemo(() => groupByColumn(tasks, editing), [tasks, editing]);
+
+  useEffect(() => {
+    if (focusNext) document.getElementById(focusNext.id)?.focus();
+  }, [focusNext]);
+
+  function closeCard(taskId: string, focusId: string) {
+    setEditing((open) => new Map([...open].filter(([id]) => id !== taskId)));
+    setFocusNext({ id: focusId });
+  }
 
   const announcements: Announcements = {
     onDragStart({ active }) {
@@ -301,46 +416,67 @@ export function TaskBoard({ initialTasks }: { initialTasks: BoardTask[] }) {
 
     const previous = tasks;
 
-    setTasks((current) => {
-      const moved = current.find((task) => task.id === activeId);
-      if (!moved) return current;
-
-      // Remove the card, then re-insert it at the drop location.
-      const without = current.filter((task) => task.id !== activeId);
-      const destination = without.filter((task) => task.status === toColumn);
-      const overIndex = destination.findIndex((task) => task.id === overId);
-
-      const updatedCard: BoardTask = { ...moved, status: toColumn };
-
-      if (fromColumn === toColumn) {
-        // Reorder within a column: use arrayMove for a stable result.
-        const columnTasks = current.filter((task) => task.status === toColumn);
-        const oldIndex = columnTasks.findIndex((task) => task.id === activeId);
-        const newIndex = columnTasks.findIndex((task) => task.id === overId);
-        if (oldIndex === -1 || newIndex === -1) return current;
-        const reordered = arrayMove(columnTasks, oldIndex, newIndex);
-        const others = current.filter((task) => task.status !== toColumn);
-        return [...others, ...reordered];
-      }
-
-      const insertAt = overIndex === -1 ? destination.length : overIndex;
-      destination.splice(insertAt, 0, updatedCard);
-      const others = without.filter((task) => task.status !== toColumn);
-      return [...others, ...destination];
-    });
-
-    // Compute the destination neighbours from the post-move ordering.
-    const nextColumn = tasks
-      .filter((task) => task.id !== activeId && task.status === toColumn)
-      .map((task) => task.id);
-    let insertIndex = nextColumn.indexOf(overId);
-    if (insertIndex === -1) insertIndex = nextColumn.length;
-    const beforeId = insertIndex > 0 ? nextColumn[insertIndex - 1] : undefined;
-    const afterId = insertIndex < nextColumn.length ? nextColumn[insertIndex] : undefined;
+    const dropped = dropCard(tasks, activeId, toColumn, overId);
+    if (!dropped) return;
+    setTasks(dropped.cards);
 
     setMessage(null);
-    void persistMove(activeId, toColumn, beforeId, afterId, previous);
+    void persistMove(activeId, toColumn, dropped.beforeId, dropped.afterId, previous);
   }
+
+  /** Put a name to whoever holds a task the API returned. */
+  function named(task: SavedTask, known: readonly BoardTask[]): BoardTask {
+    const { id, status, title, description, priority, assigneeUserId, dueAt } = task;
+    const fields = { id, status, title, description, priority, assigneeUserId, dueAt };
+    const person = people.find((candidate) => candidate.userId === assigneeUserId);
+    if (!assigneeUserId || person) {
+      return { ...fields, assigneeName: person?.name ?? null, assigneeLeft: false };
+    }
+    // Not someone it could be given to now, so keep what the board knew of them.
+    const before = known.find((candidate) => candidate.assigneeUserId === assigneeUserId);
+    return {
+      ...fields,
+      assigneeName: before?.assigneeName ?? null,
+      assigneeLeft: before?.assigneeLeft ?? false,
+    };
+  }
+
+  /** Fetch the board again after a clash, keeping any open editor open. */
+  async function refreshTasks() {
+    const response = await fetch('/api/tasks', { cache: 'no-store' });
+    if (!response.ok) throw new Error('Unable to load tasks.');
+    const { tasks: latest } = (await response.json()) as { tasks: SavedTask[] };
+    setTasks((current) => latest.map((task) => named(task, current)));
+  }
+
+  const actions: CardActions = {
+    canEdit,
+    people,
+    editing,
+    onEdit: (task) => {
+      setMessage(null);
+      setEditing((open) => new Map(open).set(task.id, task.status));
+    },
+    onCancel: (taskId) => closeCard(taskId, editButtonId(taskId)),
+    onMove: moveTaskWithControl,
+    onRefused: refreshTasks,
+    onSaved: (taskId, fields) => {
+      setTasks((current) =>
+        current.map((task) =>
+          task.id === taskId
+            ? named({ ...fields, id: task.id, status: task.status }, current)
+            : task,
+        ),
+      );
+      closeCard(taskId, editButtonId(taskId));
+      setMessage(`${fields.title} saved.`);
+    },
+    onDeleted: (taskId) => {
+      closeCard(taskId, columnHeadingId(editing.get(taskId) ?? 'todo'));
+      setTasks((current) => current.filter((task) => task.id !== taskId));
+      setMessage('Task deleted.');
+    },
+  };
 
   async function createNewTask(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -359,10 +495,8 @@ export function TaskBoard({ initialTasks }: { initialTasks: BoardTask[] }) {
         body: JSON.stringify({ title }),
       });
       if (!response.ok) throw new Error('Unable to create task.');
-      const { task } = (await response.json()) as {
-        task: Omit<BoardTask, 'assigneeName'> & { dueAt: string | null };
-      };
-      setTasks((current) => [...current, { ...task, assigneeName: null }]);
+      const { task } = (await response.json()) as { task: SavedTask };
+      setTasks((current) => [...current, named(task, current)]);
       setNewTaskTitle('');
       setAdding(false);
     } catch {
@@ -376,16 +510,11 @@ export function TaskBoard({ initialTasks }: { initialTasks: BoardTask[] }) {
     const task = tasks.find((candidate) => candidate.id === taskId);
     if (!task || task.status === status) return;
     const previous = tasks;
-    const destinationTail = tasks
-      .filter((candidate) => candidate.id !== taskId && candidate.status === status)
-      .at(-1)?.id;
-    setTasks((current) =>
-      current.map((candidate) =>
-        candidate.id === taskId ? { ...candidate, status } : candidate,
-      ),
-    );
+    const dropped = dropCard(tasks, taskId, status);
+    if (!dropped) return;
+    setTasks(dropped.cards);
     setMessage(`Moving ${task.title} to ${COLUMN_LABELS[status]}…`);
-    void persistMove(taskId, status, destinationTail, undefined, previous).then(
+    void persistMove(taskId, status, dropped.beforeId, undefined, previous).then(
       (persisted) => {
         if (persisted) {
           setMessage(`${task.title} moved to ${COLUMN_LABELS[status]}.`);
@@ -400,10 +529,12 @@ export function TaskBoard({ initialTasks }: { initialTasks: BoardTask[] }) {
         <div>
           <h2 className="font-semibold">Keep work moving</h2>
           <p className="text-muted-foreground text-sm">
-            Add a task, then drag it to the column that shows its progress.
+            {canEdit
+              ? 'Add a task, then use Edit to say who is doing it and when it is due. To move it, drag it or choose a column from its menu.'
+              : 'You can see the board. Your role does not change it.'}
           </p>
         </div>
-        {!adding ? (
+        {canEdit && !adding ? (
           <Button
             type="button"
             size="sm"
@@ -451,19 +582,19 @@ export function TaskBoard({ initialTasks }: { initialTasks: BoardTask[] }) {
           </div>
         </form>
       ) : null}
-      {message ? (
-        <p
-          role="status"
-          className={cn(
-            'text-sm font-medium',
-            /^(Could not|We could not|Give the task)/.test(message)
-              ? 'text-destructive'
-              : 'text-muted-foreground',
-          )}
-        >
-          {message}
-        </p>
-      ) : null}
+      {/* Always on the page, so a screen reader notices when its words change. */}
+      <p
+        role="status"
+        className={cn(
+          'text-sm font-medium',
+          !message && 'sr-only',
+          message && /^(Could not|We could not|Give the task)/.test(message)
+            ? 'text-destructive'
+            : 'text-muted-foreground',
+        )}
+      >
+        {message}
+      </p>
       <DndContext
         id="task-board-dnd"
         accessibility={{ announcements }}
@@ -477,7 +608,7 @@ export function TaskBoard({ initialTasks }: { initialTasks: BoardTask[] }) {
               key={status}
               status={status}
               tasks={columns[status]}
-              onMove={moveTaskWithControl}
+              actions={actions}
             />
           ))}
         </div>
