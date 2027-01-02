@@ -256,12 +256,8 @@ export async function resourceHardBlock(): Promise<boolean> {
   return platform?.enabled ?? false;
 }
 
-function throwIfBlocked(
-  conflicts: CalendarEventRow[],
-  force: boolean | undefined,
-  hardBlock: boolean,
-): void {
-  if (conflicts.length > 0 && hardBlock && !force) {
+function throwIfBlocked(conflicts: CalendarEventRow[], hardBlock: boolean): void {
+  if (conflicts.length > 0 && hardBlock) {
     throw new CalendarConflictError(conflicts);
   }
 }
@@ -277,7 +273,13 @@ export async function createCalendarEvent(
     const meetingRows = await scope.db
       .select({ id: meetings.id, organisationId: meetings.organisationId })
       .from(meetings)
-      .where(scope.where(meetings.organisationId, eq(meetings.id, input.meetingId)))
+      .where(
+        scope.where(
+          meetings.organisationId,
+          eq(meetings.id, input.meetingId),
+          isNull(meetings.deletedAt),
+        ),
+      )
       .limit(1);
     if (!scope.assertOwned(meetingRows[0])) {
       throw new AuthorizationError('POLICY_DENIED');
@@ -297,7 +299,7 @@ export async function createCalendarEvent(
   return scope.db.transaction(async (tx) => {
     await lockResource(tx, booking);
     const conflicts = await resourceConflicts(tx, booking);
-    throwIfBlocked(conflicts, input.force, hardBlock);
+    throwIfBlocked(conflicts, hardBlock);
     const inserted = await tx
       .insert(calendarEvents)
       .values(
@@ -448,7 +450,7 @@ export async function updateCalendarEvent(
     const conflicts = await resourceConflicts(tx, booking, id);
     // A clash that was already there does not stop someone fixing the title.
     if (!sameBooking(booking, existing)) {
-      throwIfBlocked(conflicts, input.force, hardBlock);
+      throwIfBlocked(conflicts, hardBlock);
     }
     const updated = await tx
       .update(calendarEvents)
@@ -544,11 +546,18 @@ export async function addAttendee(eventId: string, raw: AddAttendeeInput) {
     }
   }
   return scope.db.transaction(async (tx) => {
-    await tx
+    const locked = await tx
       .select({ id: calendarEvents.id })
       .from(calendarEvents)
-      .where(scope.where(calendarEvents.organisationId, eq(calendarEvents.id, eventId)))
+      .where(
+        scope.where(
+          calendarEvents.organisationId,
+          eq(calendarEvents.id, eventId),
+          isNull(calendarEvents.deletedAt),
+        ),
+      )
       .for('update');
+    if (!locked[0]) throw new AuthorizationError('POLICY_DENIED');
     const existingRows = await tx
       .select({ id: calendarEventAttendees.id })
       .from(calendarEventAttendees)
@@ -601,8 +610,20 @@ export async function removeAttendee(attendeeId: string): Promise<void> {
   if (!isUuid(attendeeId)) throw new AuthorizationError('POLICY_DENIED');
   const scope = currentScope();
   const rows = await scope.db
-    .select()
+    .select({
+      id: calendarEventAttendees.id,
+      organisationId: calendarEventAttendees.organisationId,
+      eventId: calendarEventAttendees.eventId,
+    })
     .from(calendarEventAttendees)
+    .innerJoin(
+      calendarEvents,
+      and(
+        eq(calendarEvents.id, calendarEventAttendees.eventId),
+        eq(calendarEvents.organisationId, scope.organisationId),
+        isNull(calendarEvents.deletedAt),
+      ),
+    )
     .where(
       scope.where(
         calendarEventAttendees.organisationId,
@@ -703,11 +724,18 @@ export async function addReminder(eventId: string, raw: AddReminderInput) {
   if (!event) throw new AuthorizationError('POLICY_DENIED');
   const scope = currentScope();
   return scope.db.transaction(async (tx) => {
-    await tx
+    const locked = await tx
       .select({ id: calendarEvents.id })
       .from(calendarEvents)
-      .where(scope.where(calendarEvents.organisationId, eq(calendarEvents.id, eventId)))
+      .where(
+        scope.where(
+          calendarEvents.organisationId,
+          eq(calendarEvents.id, eventId),
+          isNull(calendarEvents.deletedAt),
+        ),
+      )
       .for('update');
+    if (!locked[0]) throw new AuthorizationError('POLICY_DENIED');
     const existingRows = await tx
       .select({ id: calendarEventReminders.id })
       .from(calendarEventReminders)
@@ -809,8 +837,21 @@ export async function respondAttendee(
   if (!isUuid(attendeeId)) throw new AuthorizationError('POLICY_DENIED');
   const scope = currentScope();
   const rows = await scope.db
-    .select()
+    .select({
+      id: calendarEventAttendees.id,
+      organisationId: calendarEventAttendees.organisationId,
+      eventId: calendarEventAttendees.eventId,
+      userId: calendarEventAttendees.userId,
+    })
     .from(calendarEventAttendees)
+    .innerJoin(
+      calendarEvents,
+      and(
+        eq(calendarEvents.id, calendarEventAttendees.eventId),
+        eq(calendarEvents.organisationId, scope.organisationId),
+        isNull(calendarEvents.deletedAt),
+      ),
+    )
     .where(
       scope.where(
         calendarEventAttendees.organisationId,
@@ -865,7 +906,7 @@ export async function respondAttendee(
  * [now − 2h, now + 7d] (matching the 10,080-minute max lead) and the notify
  * time (start − minutesBefore) has passed. A repeating event is due for each of
  * its dates in turn.
- * Each due reminder notifies every attendee holding a user account who has not
+ * Each due reminder notifies every active member attendee who has not
  * declined, via the notification system (which also queues the email copy), then
  * marks the reminder sent so it fires once for that date.
  *
@@ -947,8 +988,16 @@ export async function processReminderSweep(input: {
     });
     if (dates.length === 0) continue;
     const attendees = await scope.db
-      .select()
+      .select({ userId: calendarEventAttendees.userId })
       .from(calendarEventAttendees)
+      .innerJoin(
+        memberships,
+        and(
+          eq(memberships.organisationId, organisationId),
+          eq(memberships.userId, calendarEventAttendees.userId),
+          eq(memberships.status, 'active'),
+        ),
+      )
       .where(
         and(
           eq(calendarEventAttendees.organisationId, organisationId),
@@ -985,6 +1034,9 @@ export async function processReminderSweep(input: {
         and(
           eq(calendarEventReminders.organisationId, organisationId),
           eq(calendarEventReminders.id, item.reminderId),
+          item.sentAt === null
+            ? isNull(calendarEventReminders.sentAt)
+            : eq(calendarEventReminders.sentAt, item.sentAt),
         ),
       );
   }

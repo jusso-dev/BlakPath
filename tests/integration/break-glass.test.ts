@@ -282,4 +282,65 @@ integration('break-glass grant, expiry, review, and read-only scope', () => {
       reason: 'break_glass.grant_not_live',
     });
   });
+
+  it('rejects malformed request ids cleanly and handles non-finite audit limits', async () => {
+    await expect(
+      runtime.breakGlass.activateBreakGlass({
+        requestId: 'not-a-uuid',
+        activatingUserId: operatorId,
+        correlationId: randomUUID(),
+      }),
+    ).rejects.toBeInstanceOf(runtime.breakGlass.BreakGlassError);
+
+    await expect(
+      runtime.breakGlass.resolveBreakGlassContext({
+        requestId: 'not-a-uuid',
+        userId: operatorId,
+        correlationId: randomUUID(),
+        reqId: randomUUID(),
+      }),
+    ).rejects.toBeInstanceOf(runtime.breakGlass.BreakGlassError);
+
+    await expect(
+      runtime.tenancy.runWithTenantContext(
+        {
+          organisationId,
+          userId: approverId,
+          membershipId: randomUUID(),
+          permissions: new Set(['break-glass:approve']),
+          roles: ['organisation-admin'],
+          sessionId: randomUUID(),
+          correlationId: randomUUID(),
+          requestId: randomUUID(),
+        },
+        () => runtime.breakGlass.approveBreakGlass('not-a-uuid'),
+      ),
+    ).rejects.toMatchObject({ code: 'POLICY_DENIED' });
+
+    const grantId = randomUUID();
+    await runtime.db.insert(runtime.schema.breakGlassRequests).values({
+      id: grantId,
+      organisationId,
+      supportCaseRef: 'SUP-NAN-LIMIT',
+      requestedByUserId: operatorId,
+      purpose: 'Audit limit check',
+      scope: 'Read audit log',
+      status: 'active',
+      stepUpVerified: true,
+      expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+      activatedAt: new Date(),
+      reviewDueAt: new Date(Date.now() + 7 * 86_400_000),
+      tenantNotifiedAt: new Date(),
+    });
+    const ctx = await runtime.breakGlass.resolveBreakGlassContext({
+      requestId: grantId,
+      userId: operatorId,
+      correlationId: randomUUID(),
+      reqId: randomUUID(),
+    });
+    const rows = await runtime.tenancy.runWithTenantContext(ctx, () =>
+      runtime.breakGlass.listBreakGlassAudit(Number.NaN),
+    );
+    expect(Array.isArray(rows)).toBe(true);
+  });
 });

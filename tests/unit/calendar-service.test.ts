@@ -430,4 +430,27 @@ describe('calendar service hardening', () => {
     );
     expect(updated.responseStatus).toBe('accepted');
   });
+
+  it('refuses force: true when calendar-resource-hard-block is enabled', async () => {
+    const existing = makeEventRow({ resource: 'Hall' });
+    script.results.push(
+      [{ organisationId: ORG_ID, enabled: true }], // hard-block flag enabled
+      [existing], // conflicting booking in resourceConflicts
+    );
+
+    await expect(
+      runWithTenantContext(makeCtx(['calendar:create']), () =>
+        createCalendarEvent({
+          title: 'Clashing clinic',
+          resource: 'Hall',
+          startAt: new Date('2026-10-20T00:15:00.000Z'),
+          force: true,
+        }),
+      ),
+    ).rejects.toMatchObject({
+      name: 'CalendarConflictError',
+      code: 'RESOURCE_CONFLICT',
+    });
+    expect(script.audits).toHaveLength(0);
+  });
 });

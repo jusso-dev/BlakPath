@@ -1,4 +1,5 @@
 import { and, desc, eq, inArray, isNotNull, isNull, lt } from 'drizzle-orm';
+import { z } from 'zod';
 import { db } from '@/db/client';
 import {
   auditEvents,
@@ -85,6 +86,11 @@ const BREAK_GLASS_READ_PERMISSIONS: readonly Permission[] = [
 ];
 
 const REVIEWABLE_STATUSES = ['active', 'expired', 'revoked'] as const;
+const uuidSchema = z.uuid();
+
+function isUuid(value: string): boolean {
+  return uuidSchema.safeParse(value).success;
+}
 
 /** Generic, non-leaking failure for an unusable grant. */
 export class BreakGlassError extends Error {
@@ -307,6 +313,9 @@ export async function activateBreakGlass(params: {
   activatingUserId: string;
   correlationId: string;
 }): Promise<BreakGlassRow> {
+  if (!isUuid(params.requestId)) {
+    throw new BreakGlassError();
+  }
   const rows = await db
     .select()
     .from(breakGlassRequests)
@@ -373,13 +382,21 @@ export async function activateBreakGlass(params: {
 
   // The grant is not usable until `tenantNotifiedAt` is set (see
   // resolveBreakGlassContext). Setting it and both audit events commit together.
-  return db.transaction(async (tx) => {
+  // If the tenant revoked the grant while notifications ran, leave
+  // `tenantNotifiedAt` unset, persist the audit events for the completed
+  // transition and notifications, and throw outside the transaction.
+  const notifiedRow = await db.transaction(async (tx) => {
     const notified = await tx
       .update(breakGlassRequests)
       .set({ tenantNotifiedAt: new Date() })
-      .where(eq(breakGlassRequests.id, activated.id))
+      .where(
+        and(
+          eq(breakGlassRequests.id, activated.id),
+          eq(breakGlassRequests.status, 'active'),
+        ),
+      )
       .returning();
-    const row = expectRow(notified[0], 'break-glass request');
+    const row = notified[0] ?? null;
 
     for (const action of [
       'break_glass.activated',
@@ -389,9 +406,9 @@ export async function activateBreakGlass(params: {
         {
           action,
           resourceType: 'break_glass_request',
-          resourceId: row.id,
+          resourceId: activated.id,
           result: 'success',
-          organisationId: row.organisationId,
+          organisationId: activated.organisationId,
           actorUserId: params.activatingUserId,
           actingRole: 'platform-operator',
           sessionId: null,
@@ -406,6 +423,8 @@ export async function activateBreakGlass(params: {
     }
     return row;
   });
+  if (!notifiedRow) throw new BreakGlassError();
+  return notifiedRow;
 }
 
 /** Grants raised by this operator. No other operator's requests are included. */
@@ -424,6 +443,7 @@ export async function listOwnBreakGlassRequests(
  * ------------------------------------------------------------------------ */
 
 async function loadInTenant(id: string): Promise<BreakGlassRow | null> {
+  if (!isUuid(id)) return null;
   const scope = currentScope();
   const rows = await scope.db
     .select()
@@ -692,6 +712,9 @@ export async function resolveBreakGlassContext(params: {
   ipAddress?: string | undefined;
   userAgent?: string | undefined;
 }): Promise<TenantContext> {
+  if (!isUuid(params.requestId)) {
+    throw new BreakGlassError();
+  }
   const rows = await db
     .select()
     .from(breakGlassRequests)
@@ -764,7 +787,9 @@ export async function listBreakGlassAudit(limit = 50): Promise<BreakGlassAuditIt
   if (!ctx.breakGlass) throw new AuthorizationError('POLICY_DENIED');
   requirePermission(subjectFromContext(ctx), 'audit:view');
 
-  const safeLimit = Math.min(Math.max(Math.floor(limit), 1), 100);
+  const safeLimit = Number.isFinite(limit)
+    ? Math.min(Math.max(Math.floor(limit), 1), 100)
+    : 50;
   const scope = currentScope();
   const rows = await scope.db
     .select({
