@@ -232,9 +232,18 @@ export function permissionsForAction(action: ApplicationAction): readonly Permis
   return TRANSITIONS[action].permissions;
 }
 
-/** Every action a person may choose from `from`, in declared order. */
+/**
+ * Every action a person may choose directly on a case from `from`, in declared
+ * order. `unschedule_committee` is driven by agenda/meeting cancellation, and
+ * `record_decision` is driven atomically by `finaliseDecision` so a case cannot
+ * become `decided` without a finalised human decision and conflict-of-interest
+ * check.
+ */
 export function availableActions(from: ApplicationStatus): ApplicationAction[] {
   return (Object.keys(TRANSITIONS) as ApplicationAction[]).filter(
-    (action) => action !== 'unschedule_committee' && canTransition(action, from),
+    (action) =>
+      action !== 'unschedule_committee' &&
+      action !== 'record_decision' &&
+      canTransition(action, from),
   );
 }

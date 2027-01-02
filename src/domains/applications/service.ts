@@ -1030,6 +1030,12 @@ export async function transitionApplication(
   action: ApplicationAction,
   rawInput: TransitionApplicationInput = {},
 ): Promise<ApplicationRow> {
+  if (action === 'record_decision') {
+    throw new AuthorizationError(
+      'POLICY_DENIED',
+      'Finalise a committee decision to record this outcome.',
+    );
+  }
   let applied: AppliedApplicationTransition;
   try {
     applied = await currentScope().db.transaction(async (tx) => {

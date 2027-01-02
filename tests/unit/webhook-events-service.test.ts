@@ -20,7 +20,7 @@ const state = vi.hoisted(() => ({
 vi.mock('@/db/tenant-db', () => {
   function chain() {
     const builder: Record<string, unknown> = {};
-    for (const method of ['from', 'where', 'orderBy', 'limit', 'set']) {
+    for (const method of ['from', 'where', 'orderBy', 'limit', 'set', 'for']) {
       builder[method] = () => builder;
     }
     builder.returning = () => Promise.resolve(state.results.shift() ?? []);
@@ -121,9 +121,15 @@ beforeEach(() => {
   state.inserted = [];
 });
 
+const CERT_ID = '00000000-0000-4000-8000-000000000101';
+const APP_ID = '00000000-0000-4000-8000-000000000201';
+const DECISION_ID = '00000000-0000-4000-8000-000000000301';
+
 /** A signed certificate as the versioned claim read returns it. */
 const SIGNED_CERT = {
-  id: 'cert-1',
+  id: CERT_ID,
+  applicationId: APP_ID,
+  decisionId: DECISION_ID,
   status: 'signed',
   deletedAt: null,
   versionText: '2026-10-14 00:00:00+00',
@@ -142,27 +148,28 @@ describe('certificate revocation webhook', () => {
     const revokedAt = new Date('2026-10-14T00:00:00Z');
     state.results.push(
       [{ ...SIGNED_CERT }],
+      [], // no active conflicts
       [
         {
-          id: 'cert-1',
+          id: CERT_ID,
           status: 'revoked',
           reference: 'COA-1',
-          applicationId: 'app-1',
+          applicationId: APP_ID,
           revokedAt,
         },
       ],
     );
 
-    await revokeCertificate('cert-1', { reason: 'Issued in error — sensitive detail' });
+    await revokeCertificate(CERT_ID, { reason: 'Issued in error — sensitive detail' });
 
     expect(emit).toHaveBeenCalledOnce();
     expect(state.emitted[0]).toEqual({
       organisationId: 'org-a',
       event: 'certificate.revoked',
       payload: {
-        certificateId: 'cert-1',
+        certificateId: CERT_ID,
         reference: 'COA-1',
-        applicationId: 'app-1',
+        applicationId: APP_ID,
         revokedAt: revokedAt.toISOString(),
       },
       correlationId: 'corr-1',
@@ -172,6 +179,24 @@ describe('certificate revocation webhook', () => {
     emit.mockRestore();
   });
 
+  it('refuses revoking when the actor has an active conflict of interest on the case', async () => {
+    const { revokeCertificate } = await import('@/domains/certificates/service');
+    state.permissions = new Set(['certificate:revoke']);
+    state.results.push([{ ...SIGNED_CERT }], [{ userId: 'staff-a' }]);
+
+    await expect(
+      revokeCertificate(CERT_ID, { reason: 'Issued in error' }),
+    ).rejects.toMatchObject({ code: 'CONFLICT_OF_INTEREST' });
+    expect(state.audits).toEqual([
+      expect.objectContaining({
+        action: 'certificate.revoked',
+        resourceId: CERT_ID,
+        result: 'denied',
+        reason: 'certificate.conflict_of_interest',
+      }),
+    ]);
+  });
+
   it('does not emit when the conditional revoke loses a race', async () => {
     const webhooks = await import('@/domains/webhooks');
     const emit = vi
@@ -179,11 +204,11 @@ describe('certificate revocation webhook', () => {
       .mockImplementation(async () => {});
     const { revokeCertificate } = await import('@/domains/certificates/service');
     state.permissions = new Set(['certificate:revoke']);
-    // Read sees a signed row; the versioned update then matches nothing.
-    state.results.push([{ ...SIGNED_CERT }], []);
+    // Read sees a signed row; no conflicts; the versioned update then matches nothing.
+    state.results.push([{ ...SIGNED_CERT }], [], []);
 
     await expect(
-      revokeCertificate('cert-1', { reason: 'Issued in error' }),
+      revokeCertificate(CERT_ID, { reason: 'Issued in error' }),
     ).rejects.toThrow(/already revoked or changed/);
     expect(emit).not.toHaveBeenCalled();
     expect(state.audits).toEqual([]);
@@ -193,7 +218,8 @@ describe('certificate revocation webhook', () => {
 
 describe('certificate re-issue', () => {
   const DECISION = {
-    id: 'decision-1',
+    id: DECISION_ID,
+    applicationId: APP_ID,
     status: 'finalised',
     finalOutcome: 'confirmed',
     meetingId: null,
@@ -211,25 +237,32 @@ describe('certificate re-issue', () => {
   const SIGNED = {
     ...SIGNED_CERT,
     reference: 'COA-1',
-    applicationId: 'app-1',
-    decisionId: 'decision-1',
   };
 
   function queueReads() {
     state.results.push(
-      [{ ...SIGNED }],
-      [DECISION],
-      [{ applicantName: 'Pat Example', intake: {} }],
-      [TEMPLATE],
-      [{ legalName: 'Example Org', tradingName: null, abn: null }],
-      [],
+      [{ ...SIGNED }], // loadCertificateClaim
+      [DECISION], // decision row
+      [{ id: DECISION_ID }], // latest finalised decision
+      [{ applicantName: 'Pat Example', intake: {}, status: 'decided' }], // application row
+      [], // no active conflicts
+      [TEMPLATE], // current certificate template
+      [{ legalName: 'Example Org', tradingName: null, abn: null }], // organisation
+      [], // organisation settings
+    );
+  }
+
+  function queueTxStateCheck() {
+    state.results.push(
+      [{ status: 'decided' }], // tx: application FOR SHARE
+      [{ id: DECISION_ID, status: 'finalised', finalOutcome: 'confirmed' }], // tx: latest decision
     );
   }
 
   it('requires both certificate:generate and certificate:revoke', async () => {
     const { reissueCertificate } = await import('@/domains/certificates/service');
     state.permissions = new Set(['certificate:revoke']);
-    await expect(reissueCertificate('cert-1')).rejects.toMatchObject({
+    await expect(reissueCertificate(CERT_ID)).rejects.toMatchObject({
       code: 'PERMISSION_DENIED',
     });
   });
@@ -245,6 +278,7 @@ describe('certificate re-issue', () => {
     state.permissions = new Set(['certificate:generate', 'certificate:revoke']);
     const revokedAt = new Date('2026-10-14T00:00:00Z');
     queueReads();
+    queueTxStateCheck();
     // Revoke, insert the replacement, then link the revoked row to it.
     state.results.push(
       [{ ...SIGNED, status: 'revoked', revokedAt }],
@@ -252,15 +286,15 @@ describe('certificate re-issue', () => {
       [{ ...SIGNED, status: 'revoked', revokedAt }],
     );
 
-    const replacement = await reissueCertificate('cert-1');
+    const replacement = await reissueCertificate(CERT_ID);
     expect(replacement).toMatchObject({ id: 'cert-2', status: 'draft' });
 
     const row = state.inserted[0] as Record<string, unknown>;
     expect(row).toMatchObject({
       status: 'draft',
-      supersedesCertificateId: 'cert-1',
+      supersedesCertificateId: CERT_ID,
       templateId: 'template-1',
-      decisionId: 'decision-1',
+      decisionId: DECISION_ID,
       organisationId: 'org-a',
     });
     expect(typeof row.holderNameHash).toBe('string');
@@ -277,9 +311,9 @@ describe('certificate re-issue', () => {
     expect(state.emitted[0]).toMatchObject({
       event: 'certificate.revoked',
       payload: {
-        certificateId: 'cert-1',
+        certificateId: CERT_ID,
         reference: 'COA-1',
-        applicationId: 'app-1',
+        applicationId: APP_ID,
         revokedAt: revokedAt.toISOString(),
         supersededByCertificateId: row.id,
       },
@@ -296,9 +330,10 @@ describe('certificate re-issue', () => {
     const { reissueCertificate } = await import('@/domains/certificates/service');
     state.permissions = new Set(['certificate:generate', 'certificate:revoke']);
     queueReads();
+    queueTxStateCheck();
     state.results.push([]);
 
-    await expect(reissueCertificate('cert-1')).rejects.toThrow(
+    await expect(reissueCertificate(CERT_ID)).rejects.toThrow(
       /already revoked or changed/,
     );
     expect(state.inserted).toEqual([]);
@@ -311,7 +346,7 @@ describe('certificate re-issue', () => {
     const { reissueCertificate } = await import('@/domains/certificates/service');
     state.permissions = new Set(['certificate:generate', 'certificate:revoke']);
     state.results.push([{ ...SIGNED, status: 'draft' }]);
-    await expect(reissueCertificate('cert-1')).rejects.toMatchObject({
+    await expect(reissueCertificate(CERT_ID)).rejects.toMatchObject({
       code: 'POLICY_DENIED',
     });
   });
@@ -322,10 +357,12 @@ describe('certificate re-issue', () => {
     state.results.push(
       [{ ...SIGNED }],
       [DECISION],
-      [{ applicantName: 'Pat Example', intake: {} }],
-      [],
+      [{ id: DECISION_ID }],
+      [{ applicantName: 'Pat Example', intake: {}, status: 'decided' }],
+      [], // no active conflicts
+      [], // no published template
     );
-    await expect(reissueCertificate('cert-1')).rejects.toMatchObject({
+    await expect(reissueCertificate(CERT_ID)).rejects.toMatchObject({
       name: 'CertificateTemplateRequiredError',
     });
   });

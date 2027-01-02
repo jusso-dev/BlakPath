@@ -682,14 +682,25 @@ async function seedTenant(label: 'a' | 'b'): Promise<Tenant> {
     present: true,
     note: `Attendance ${canary}`,
   });
-  await db.insert(s.conflictDeclarations).values({
-    ...own,
-    id: ids.conflict,
-    applicationId: ids.agendaCase,
-    meetingId: ids.meeting,
-    declaredByUserId: actorUserId,
-    reason: `Conflict ${canary}`,
-  });
+  await db.insert(s.conflictDeclarations).values([
+    {
+      ...own,
+      id: ids.conflict,
+      applicationId: ids.agendaCase,
+      meetingId: ids.meeting,
+      // Separation of duties: someone other than the declarant clears a conflict.
+      declaredByUserId: ids.staffUser,
+      reason: `Conflict ${canary}`,
+    },
+    {
+      ...own,
+      id: randomUUID(),
+      applicationId: ids.agendaCase,
+      meetingId: ids.meeting,
+      declaredByUserId: actorUserId,
+      reason: `Actor conflict ${canary}`,
+    },
+  ]);
   const decided = {
     ...own,
     proposedOutcome: 'confirmed' as const,

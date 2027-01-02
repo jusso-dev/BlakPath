@@ -27,6 +27,7 @@ type Runtime = Awaited<ReturnType<typeof loadRuntime>>;
 integration('committee meetings', () => {
   let runtime: Runtime;
   let context: TenantContext;
+  let otherChair: TenantContext;
   let deniedPack: TenantContext;
   let organisationId: string;
   let userId: string;
@@ -35,14 +36,24 @@ integration('committee meetings', () => {
     runtime = await loadRuntime();
     organisationId = randomUUID();
     userId = randomUUID();
+    const otherUserId = randomUUID();
     const membershipId = randomUUID();
+    const otherMembershipId = randomUUID();
     const suffix = randomUUID().slice(0, 8);
-    await runtime.db.insert(runtime.schema.users).values({
-      id: userId,
-      name: 'Committee Integration Member',
-      email: `meeting-${suffix}@example.test`,
-      emailVerified: true,
-    });
+    await runtime.db.insert(runtime.schema.users).values([
+      {
+        id: userId,
+        name: 'Committee Integration Member',
+        email: `meeting-${suffix}@example.test`,
+        emailVerified: true,
+      },
+      {
+        id: otherUserId,
+        name: 'Committee Second Chair',
+        email: `meeting-other-${suffix}@example.test`,
+        emailVerified: true,
+      },
+    ]);
     await runtime.db.insert(runtime.schema.organisations).values({
       id: organisationId,
       legalName: 'Meeting Integration Organisation',
@@ -51,12 +62,20 @@ integration('committee meetings', () => {
     });
     const { ensureOrganisationKey } = await import('@/domains/organisation-keys');
     await ensureOrganisationKey(organisationId);
-    await runtime.db.insert(runtime.schema.memberships).values({
-      id: membershipId,
-      organisationId,
-      userId,
-      status: 'active',
-    });
+    await runtime.db.insert(runtime.schema.memberships).values([
+      {
+        id: membershipId,
+        organisationId,
+        userId,
+        status: 'active',
+      },
+      {
+        id: otherMembershipId,
+        organisationId,
+        userId: otherUserId,
+        status: 'active',
+      },
+    ]);
     const permissions = [
       'application:create',
       'application:read-any',
@@ -76,6 +95,14 @@ integration('committee meetings', () => {
       membershipId,
       permissions: new Set(permissions),
       roles: ['committee-chair'],
+      sessionId: randomUUID(),
+      correlationId: randomUUID(),
+      requestId: randomUUID(),
+    };
+    otherChair = {
+      ...context,
+      userId: otherUserId,
+      membershipId: otherMembershipId,
       sessionId: randomUUID(),
       correlationId: randomUUID(),
       requestId: randomUUID(),
@@ -176,7 +203,13 @@ integration('committee meetings', () => {
     );
     const active = conflicts.find((row) => row.status === 'declared');
     if (!active) throw new Error('expected a declared conflict');
-    await tenancy.runWithTenantContext(context, () => meetings.clearConflict(active.id));
+    // Separation of duties: the declarant cannot clear their own conflict.
+    await expect(
+      tenancy.runWithTenantContext(context, () => meetings.clearConflict(active.id)),
+    ).rejects.toMatchObject({ code: 'SEPARATION_OF_DUTIES' });
+    await tenancy.runWithTenantContext(otherChair, () =>
+      meetings.clearConflict(active.id),
+    );
 
     await tenancy.runWithTenantContext(context, () =>
       decisions.castVote(proposed.id, { choice: 'for' }),
@@ -286,7 +319,7 @@ integration('committee meetings', () => {
     );
     expect(opened.listed.find((row) => row.id === meeting.id)?.minutes).toBe(minutesText);
 
-    const cleared = await tenancy.runWithTenantContext(context, () =>
+    const cleared = await tenancy.runWithTenantContext(otherChair, () =>
       meetings.clearConflict(declared.id),
     );
     expect(cleared.reason).toBe(reasonText);
