@@ -106,6 +106,16 @@ func TestTenantScopeBreakGlassReadOnlyGuards(t *testing.T) {
 	if _, err := bgScope.BeginTx(bgCtx, pgx.TxOptions{}); !errors.Is(err, ErrBreakGlassReadOnly) {
 		t.Fatalf("bgScope.BeginTx(zero) = %v, want ErrBreakGlassReadOnly", err)
 	}
+	withTxCalled := false
+	if err := bgScope.WithTx(bgCtx, func(pgx.Tx) error {
+		withTxCalled = true
+		return nil
+	}); !errors.Is(err, ErrBreakGlassReadOnly) {
+		t.Fatalf("bgScope.WithTx = %v, want ErrBreakGlassReadOnly", err)
+	}
+	if withTxCalled {
+		t.Fatal("bgScope.WithTx invoked callback under break-glass read-only scope")
+	}
 }
 
 func TestTenantScopeAssertOwned(t *testing.T) {
@@ -297,4 +307,145 @@ func TestPostgresCrossTenantIsolationSeededOrgs(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTenantScopeTransactionLocalOrgID(t *testing.T) {
+	dsn := os.Getenv("DATABASE_URL")
+	if dsn == "" {
+		dsn = defaultIsolationTestDSN
+	}
+	dialCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	// Use a single-connection pool so post-commit/post-rollback checks reuse the
+	// exact same Postgres backend session, proving set_config(..., true) is
+	// strictly transaction-local (RDS-Proxy-safe) and never leaks across txs.
+	pool, err := NewPool(dialCtx, &config.Config{
+		DatabaseURL:     dsn,
+		DatabasePoolMax: 1,
+	}, RoleWeb)
+	if err != nil {
+		t.Skipf("Postgres not reachable at %s: %v", dsn, err)
+	}
+	t.Cleanup(pool.Close)
+
+	ctx := context.Background()
+	orgA := NewUUIDv7()
+	orgB := NewUUIDv7()
+	scopeA := ScopeFor(pool, orgA)
+	scopeB := ScopeFor(pool, orgB)
+
+	assertPoolOrgIDEmpty := func(t *testing.T, phase string) {
+		t.Helper()
+		var got string
+		if err := pool.QueryRow(ctx, `SELECT COALESCE(current_setting('app.org_id', true), '')`).Scan(&got); err != nil {
+			t.Fatalf("%s: read current_setting outside tx: %v", phase, err)
+		}
+		if got != "" {
+			t.Fatalf("%s: app.org_id leaked outside tx = %q, want empty", phase, got)
+		}
+	}
+
+	t.Run("Begin_Commit_resets_GUC", func(t *testing.T) {
+		tx, err := scopeA.Begin(ctx)
+		if err != nil {
+			t.Fatalf("scopeA.Begin: %v", err)
+		}
+		var got string
+		if err := tx.QueryRow(ctx, `SELECT current_setting('app.org_id', true)`).Scan(&got); err != nil {
+			_ = tx.Rollback(ctx)
+			t.Fatalf("query current_setting inside Begin: %v", err)
+		}
+		if got != orgA {
+			_ = tx.Rollback(ctx)
+			t.Fatalf("inside Begin: app.org_id = %q, want %q", got, orgA)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatalf("tx.Commit: %v", err)
+		}
+		assertPoolOrgIDEmpty(t, "after Begin Commit")
+	})
+
+	t.Run("Begin_Rollback_resets_GUC", func(t *testing.T) {
+		tx, err := scopeB.Begin(ctx)
+		if err != nil {
+			t.Fatalf("scopeB.Begin: %v", err)
+		}
+		var got string
+		if err := tx.QueryRow(ctx, `SELECT current_setting('app.org_id', true)`).Scan(&got); err != nil {
+			_ = tx.Rollback(ctx)
+			t.Fatalf("query current_setting inside Begin: %v", err)
+		}
+		if got != orgB {
+			_ = tx.Rollback(ctx)
+			t.Fatalf("inside Begin: app.org_id = %q, want %q", got, orgB)
+		}
+		if err := tx.Rollback(ctx); err != nil {
+			t.Fatalf("tx.Rollback: %v", err)
+		}
+		assertPoolOrgIDEmpty(t, "after Begin Rollback")
+	})
+
+	t.Run("BeginTx_ReadOnly_sets_and_resets_GUC", func(t *testing.T) {
+		// Verify under break-glass read-only scope as well.
+		bgCtx := WithTenantContext(ctx, &TenantContext{
+			OrganisationID:   orgA,
+			UserID:           NewUUIDv7(),
+			BreakGlassID:     NewUUIDv7(),
+			BreakGlassReason: "verify read-only app.org_id",
+		})
+		bgScope, err := ScopeFromContext(bgCtx, pool)
+		if err != nil {
+			t.Fatalf("ScopeFromContext: %v", err)
+		}
+		tx, err := bgScope.BeginTx(bgCtx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+		if err != nil {
+			t.Fatalf("bgScope.BeginTx(ReadOnly): %v", err)
+		}
+		var got string
+		if err := tx.QueryRow(bgCtx, `SELECT current_setting('app.org_id', true)`).Scan(&got); err != nil {
+			_ = tx.Rollback(bgCtx)
+			t.Fatalf("query current_setting inside BeginTx(ReadOnly): %v", err)
+		}
+		if got != orgA {
+			_ = tx.Rollback(bgCtx)
+			t.Fatalf("inside BeginTx(ReadOnly): app.org_id = %q, want %q", got, orgA)
+		}
+		if err := tx.Commit(bgCtx); err != nil {
+			t.Fatalf("ReadOnly tx.Commit: %v", err)
+		}
+		assertPoolOrgIDEmpty(t, "after BeginTx(ReadOnly) Commit")
+	})
+
+	t.Run("WithTx_Commit_and_Rollback_reset_GUC", func(t *testing.T) {
+		if err := scopeA.WithTx(ctx, func(tx pgx.Tx) error {
+			var got string
+			if err := tx.QueryRow(ctx, `SELECT current_setting('app.org_id', true)`).Scan(&got); err != nil {
+				return err
+			}
+			if got != orgA {
+				t.Fatalf("inside WithTx (commit): app.org_id = %q, want %q", got, orgA)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("scopeA.WithTx commit: %v", err)
+		}
+		assertPoolOrgIDEmpty(t, "after WithTx Commit")
+
+		sentinel := errors.New("intentional rollback")
+		err := scopeB.WithTx(ctx, func(tx pgx.Tx) error {
+			var got string
+			if err := tx.QueryRow(ctx, `SELECT current_setting('app.org_id', true)`).Scan(&got); err != nil {
+				return err
+			}
+			if got != orgB {
+				t.Fatalf("inside WithTx (rollback): app.org_id = %q, want %q", got, orgB)
+			}
+			return sentinel
+		})
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("scopeB.WithTx rollback = %v, want %v", err, sentinel)
+		}
+		assertPoolOrgIDEmpty(t, "after WithTx Rollback")
+	})
 }

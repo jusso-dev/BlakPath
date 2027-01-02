@@ -166,6 +166,21 @@ func TestConsentRecordsImmutabilityTrigger(t *testing.T) {
 			sql:  `UPDATE consent_records SET notes = NULL WHERE id = $1`,
 			args: []any{consentID},
 		},
+		{
+			name: "wording_snapshot_to_null",
+			sql:  `UPDATE consent_records SET wording_snapshot = NULL WHERE id = $1`,
+			args: []any{consentID},
+		},
+		{
+			name: "witness_name_to_null",
+			sql:  `UPDATE consent_records SET witness_name = NULL WHERE id = $1`,
+			args: []any{consentID},
+		},
+		{
+			name: "guardian_name_to_null",
+			sql:  `UPDATE consent_records SET guardian_name = NULL WHERE id = $1`,
+			args: []any{consentID},
+		},
 	}
 
 	for _, tc := range immutableCases {
@@ -175,22 +190,64 @@ func TestConsentRecordsImmutabilityTrigger(t *testing.T) {
 		})
 	}
 
-	// 4. Allowed updates: notes encryption rewrap (plaintext -> enc: and JSON v2 envelope),
-	// plus withdrawal/expiry status updates MUST succeed.
+	// 3b. Previously NULL encrypted columns MUST NOT be populated after insert,
+	// even with a ciphertext envelope.
+	nullFieldsConsentID := NewUUIDv7()
 	if _, err := pool.Exec(ctx, `
-		UPDATE consent_records
-		SET notes = 'enc:v1:sealed-consent-note', updated_at = now()
-		WHERE id = $1
-	`, consentID); err != nil {
-		t.Fatalf("rewrap notes plaintext -> enc: failed: %v", err)
+		INSERT INTO consent_records (
+			id, organisation_id, subject_user_id, recorded_by_user_id,
+			purpose, method, status
+		) VALUES (
+			$1, $2, $3, $4,
+			'evidence-handling', 'verbal_witnessed', 'granted'
+		)
+	`, nullFieldsConsentID, orgID, subjectUserID, recorderUserID); err != nil {
+		t.Fatalf("insert consent_records row with null encrypted fields: %v", err)
 	}
 
+	for _, col := range []string{"notes", "wording_snapshot", "witness_name", "guardian_name"} {
+		t.Run("reject_null_to_ciphertext_"+col, func(t *testing.T) {
+			_, err := pool.Exec(ctx, fmt.Sprintf(
+				`UPDATE consent_records SET %s = '{"v":2,"kid":"local#1","iv":"iv","tag":"tag","wrappedDek":"dek","ciphertext":"ct"}' WHERE id = $1`,
+				col,
+			), nullFieldsConsentID)
+			assertPgSQLState(t, err, "42501", "UPDATE NULL "+col+" to ciphertext")
+		})
+	}
+
+	// 4. Allowed updates: encryption backfill/rewrap (plaintext -> enc: and JSON v2 envelope)
+	// across all four tenant-encrypted columns (notes, wording_snapshot, witness_name, guardian_name),
+	// plus withdrawal/expiry status updates MUST succeed.
+	for _, col := range []string{"notes", "wording_snapshot", "witness_name", "guardian_name"} {
+		t.Run("allow_rewrap_"+col, func(t *testing.T) {
+			if _, err := pool.Exec(ctx, fmt.Sprintf(
+				`UPDATE consent_records SET %s = 'enc:v1:sealed-%s', updated_at = now() WHERE id = $1`,
+				col, col,
+			), consentID); err != nil {
+				t.Fatalf("rewrap %s plaintext -> enc: failed: %v", col, err)
+			}
+
+			if _, err := pool.Exec(ctx, fmt.Sprintf(
+				`UPDATE consent_records SET %s = '{"v":2,"kid":"local#1","iv":"iv","tag":"tag","wrappedDek":"dek","ciphertext":"ct-%s"}', updated_at = now() WHERE id = $1`,
+				col, col,
+			), consentID); err != nil {
+				t.Fatalf("rewrap %s enc: -> v2 json envelope failed: %v", col, err)
+			}
+		})
+	}
+
+	// Combined multi-column backfill/rewrap (matching backfillConsent) MUST succeed.
 	if _, err := pool.Exec(ctx, `
 		UPDATE consent_records
-		SET notes = '{"v":2,"kid":"local#1","iv":"iv","tag":"tag","wrappedDek":"dek","ciphertext":"ct"}', updated_at = now()
+		SET
+			notes = '{"v":2,"kid":"local#2","iv":"iv","tag":"tag","wrappedDek":"dek","ciphertext":"ct-notes-2"}',
+			wording_snapshot = '{"v":2,"kid":"local#2","iv":"iv","tag":"tag","wrappedDek":"dek","ciphertext":"ct-wording-2"}',
+			witness_name = '{"v":2,"kid":"local#2","iv":"iv","tag":"tag","wrappedDek":"dek","ciphertext":"ct-witness-2"}',
+			guardian_name = '{"v":2,"kid":"local#2","iv":"iv","tag":"tag","wrappedDek":"dek","ciphertext":"ct-guardian-2"}',
+			updated_at = now()
 		WHERE id = $1
 	`, consentID); err != nil {
-		t.Fatalf("rewrap notes enc: -> v2 json envelope failed: %v", err)
+		t.Fatalf("multi-column rewrap update failed: %v", err)
 	}
 
 	if _, err := pool.Exec(ctx, `

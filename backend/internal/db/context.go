@@ -144,24 +144,70 @@ func (s *TenantScope) QueryRow(ctx context.Context, sql string, args ...any) pgx
 	return s.Pool.QueryRow(ctx, sql, args...)
 }
 
-// Begin starts a read-write transaction unless the scope is break-glass
-// read-only, in which case ErrBreakGlassReadOnly is returned.
+func (s *TenantScope) setTxOrgID(ctx context.Context, tx pgx.Tx) error {
+	if s.OrgID == "" {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `SELECT set_config('app.org_id', $1, true)`, s.OrgID); err != nil {
+		_ = tx.Rollback(ctx)
+		return err
+	}
+	return nil
+}
+
+// Begin starts a read-write transaction scoped to this tenant (setting the
+// transaction-local `app.org_id` GUC for RDS-Proxy-safe RLS enforcement)
+// unless the scope is break-glass read-only, in which case
+// ErrBreakGlassReadOnly is returned.
 func (s *TenantScope) Begin(ctx context.Context) (pgx.Tx, error) {
 	if err := s.AssertWritable(); err != nil {
 		return nil, err
 	}
-	return s.Pool.Begin(ctx)
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.setTxOrgID(ctx, tx); err != nil {
+		return nil, err
+	}
+	return tx, nil
 }
 
-// BeginTx starts a transaction with explicit options. Read-write transactions
-// are refused with ErrBreakGlassReadOnly under a break-glass grant.
+// BeginTx starts a transaction with explicit options, setting the
+// transaction-local `app.org_id` GUC for RDS-Proxy-safe RLS enforcement.
+// Read-write transactions are refused with ErrBreakGlassReadOnly under a
+// break-glass grant.
 func (s *TenantScope) BeginTx(ctx context.Context, txOptions pgx.TxOptions) (pgx.Tx, error) {
 	if txOptions.AccessMode != pgx.ReadOnly {
 		if err := s.AssertWritable(); err != nil {
 			return nil, err
 		}
 	}
-	return s.Pool.BeginTx(ctx, txOptions)
+	tx, err := s.Pool.BeginTx(ctx, txOptions)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.setTxOrgID(ctx, tx); err != nil {
+		return nil, err
+	}
+	return tx, nil
+}
+
+// WithTx executes fn inside a tenant-scoped read-write transaction with the
+// transaction-local `app.org_id` GUC set. It commits when fn returns nil and
+// rolls back on error or panic.
+func (s *TenantScope) WithTx(ctx context.Context, fn func(pgx.Tx) error) error {
+	tx, err := s.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = tx.Rollback(ctx)
+	}()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // NewUUIDv7 generates a time-ordered UUIDv7 string matching the Postgres schema.

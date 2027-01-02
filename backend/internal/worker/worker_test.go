@@ -947,3 +947,126 @@ func TestSweepCalendarRemindersDeterministicOrderingAnd7DayWindow(t *testing.T) 
 		t.Fatalf("expected future remC to remain unsent, got sentC=%v", sentC)
 	}
 }
+
+func TestExportClaimHeartbeatAdvancesUpdatedAtAndStopsCleanly(t *testing.T) {
+	pool := openWorkerTestPool(t)
+	ctx := context.Background()
+
+	orgID := db.NewUUIDv7()
+	exportID := db.NewUUIDv7()
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM organisations WHERE id = $1`, orgID)
+	})
+
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO organisations (id, legal_name, slug, status)
+		 VALUES ($1, 'Export Heartbeat Org', $2, 'active')`,
+		orgID, "exp-hb-"+orgID[len(orgID)-8:],
+	); err != nil {
+		t.Fatalf("insert org: %v", err)
+	}
+
+	staleAt := time.Now().UTC().Add(-20 * time.Minute)
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO export_requests (
+			id, organisation_id, type, status, started_at, attempts, created_at, updated_at
+		) VALUES ($1, $2, 'applications', 'processing', $3, 1, $3, $3)`,
+		exportID, orgID, staleAt,
+	); err != nil {
+		t.Fatalf("insert export_request: %v", err)
+	}
+
+	proc := NewProcessor(Deps{
+		Pool:                    pool,
+		ExportHeartbeatInterval: 25 * time.Millisecond,
+	})
+
+	hbCtx, cancel := context.WithCancel(ctx)
+	stop := proc.startExportHeartbeat(hbCtx, orgID, exportID)
+	defer stop()
+
+	// Wait for heartbeat to advance updated_at past staleAt and advance across ticks.
+	readUpdatedAt := func() time.Time {
+		t.Helper()
+		var ts time.Time
+		if err := pool.QueryRow(ctx,
+			`SELECT updated_at FROM export_requests WHERE organisation_id = $1 AND id = $2`,
+			orgID, exportID,
+		).Scan(&ts); err != nil {
+			t.Fatalf("select updated_at: %v", err)
+		}
+		return ts
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	var firstBeat time.Time
+	for time.Now().Before(deadline) {
+		ts := readUpdatedAt()
+		if ts.After(staleAt.Add(time.Minute)) {
+			firstBeat = ts
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if firstBeat.IsZero() {
+		t.Fatalf("export heartbeat did not advance updated_at from %v", staleAt)
+	}
+
+	// Confirm a subsequent tick continues advancing updated_at while processing.
+	var secondBeat time.Time
+	deadline2 := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline2) {
+		ts := readUpdatedAt()
+		if ts.After(firstBeat) {
+			secondBeat = ts
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if secondBeat.IsZero() {
+		t.Fatalf("export heartbeat did not continue advancing updated_at beyond %v", firstBeat)
+	}
+
+	// While heartbeat keeps updated_at fresh, a stale-reclaim query must NOT steal the export
+	// even though started_at is 20 minutes old (> 15m stale window).
+	now := time.Now().UTC()
+	tag, err := pool.Exec(ctx,
+		`UPDATE export_requests
+		 SET status = 'processing', started_at = $1, attempts = attempts + 1, updated_at = $1
+		 WHERE organisation_id = $2 AND id = $3
+		   AND (status = 'pending' OR (status = 'processing' AND updated_at < $4))`,
+		now, orgID, exportID, now.Add(-exportClaimStaleWindow),
+	)
+	if err != nil {
+		t.Fatalf("stale reclaim check: %v", err)
+	}
+	if tag.RowsAffected() != 0 {
+		t.Fatalf("expected active heartbeating export not to be stolen, got RowsAffected=%d", tag.RowsAffected())
+	}
+
+	// Cancel context and stop cleanly; updated_at must stop advancing.
+	cancel()
+	stop()
+	frozen := readUpdatedAt()
+	time.Sleep(120 * time.Millisecond)
+	afterStop := readUpdatedAt()
+	if !afterStop.Equal(frozen) {
+		t.Fatalf("heartbeat kept updating after cancel/stop: before=%v after=%v", frozen, afterStop)
+	}
+
+	// Once status transitions out of 'processing' (e.g. 'ready'), a running heartbeat must not touch updated_at.
+	readyAt := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Microsecond)
+	if _, err := pool.Exec(ctx,
+		`UPDATE export_requests SET status = 'ready', updated_at = $1 WHERE organisation_id = $2 AND id = $3`,
+		readyAt, orgID, exportID,
+	); err != nil {
+		t.Fatalf("mark export ready: %v", err)
+	}
+	stop2 := proc.startExportHeartbeat(ctx, orgID, exportID)
+	time.Sleep(100 * time.Millisecond)
+	stop2()
+	readyAfter := readUpdatedAt()
+	if !readyAfter.Equal(readyAt) {
+		t.Fatalf("heartbeat modified updated_at on non-processing export: want=%v got=%v", readyAt, readyAfter)
+	}
+}

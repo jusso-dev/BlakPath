@@ -230,6 +230,9 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 	// Public REST API v1 (Bearer bp_...)
 	r.Get("/api/v1/applications", h.handleV1ListApplications)
 	r.Get("/api/v1/applications/{id}", h.handleV1GetApplication)
+	r.Get("/api/v1/decisions", h.handleV1ListDecisions)
+	r.Get("/api/v1/meetings", h.handleV1ListMeetings)
+	r.Get("/api/v1/statistics", h.handleV1GetStatistics)
 
 	// MCP (JSON-RPC 2.0 over HTTP, read-only)
 	r.Get("/api/mcp", h.handleMCPGet)

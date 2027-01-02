@@ -346,3 +346,447 @@ func (h *Handler) handleV1GetApplication(w http.ResponseWriter, r *http.Request)
 	}
 	middleware.WriteJSON(w, http.StatusOK, detail)
 }
+
+var (
+	validDecisionStatuses = map[string]struct{}{
+		"proposed":  {},
+		"finalised": {},
+		"withdrawn": {},
+	}
+
+	validMeetingStatuses = map[string]struct{}{
+		"scheduled":   {},
+		"in_progress": {},
+		"completed":   {},
+		"cancelled":   {},
+	}
+)
+
+// ListDecisionsQuery holds validated pagination and filter options for GET /api/v1/decisions.
+type ListDecisionsQuery struct {
+	ApplicationID string
+	Status        string
+	Cursor        string
+	Limit         int
+	Offset        int
+}
+
+// V1DecisionSummary is the safe recorded-decision view returned by GET /api/v1/decisions.
+// PRODUCT INVARIANT: Contains only recorded human decision metadata — zero
+// automated-determination, score, confidence, or deliberation-rationale fields.
+type V1DecisionSummary struct {
+	ID              string     `json:"id"`
+	ApplicationID   string     `json:"applicationId"`
+	MeetingID       *string    `json:"meetingId"`
+	ProposedOutcome string     `json:"proposedOutcome"`
+	FinalOutcome    *string    `json:"finalOutcome"`
+	Status          string     `json:"status"`
+	FinalisedAt     *time.Time `json:"finalisedAt"`
+	CreatedAt       time.Time  `json:"createdAt"`
+}
+
+// ListDecisionsResult is the paginated response shape for GET /api/v1/decisions.
+type ListDecisionsResult struct {
+	Items      []V1DecisionSummary `json:"items"`
+	Limit      int                 `json:"limit"`
+	Offset     int                 `json:"offset"`
+	NextCursor *string             `json:"nextCursor"`
+}
+
+// ParseListDecisionsQuery validates GET /api/v1/decisions query parameters prior
+// to API key auth so malformed params always yield 400 VALIDATION_ERROR.
+func ParseListDecisionsQuery(r *http.Request) (ListDecisionsQuery, error) {
+	q := r.URL.Query()
+	out := ListDecisionsQuery{
+		ApplicationID: strings.TrimSpace(q.Get("applicationId")),
+		Status:        strings.TrimSpace(q.Get("status")),
+		Cursor:        strings.TrimSpace(q.Get("cursor")),
+		Limit:         50,
+		Offset:        0,
+	}
+	if out.ApplicationID != "" && !db.IsUUID(out.ApplicationID) {
+		return out, db.ErrValidation()
+	}
+	if out.Status != "" {
+		if _, ok := validDecisionStatuses[out.Status]; !ok {
+			return out, db.ErrValidation()
+		}
+	}
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		n, err := strconv.Atoi(rawLimit)
+		if err != nil || n < 1 || n > 100 {
+			return out, db.ErrValidation()
+		}
+		out.Limit = n
+	}
+	if rawOffset := strings.TrimSpace(q.Get("offset")); rawOffset != "" {
+		n, err := strconv.Atoi(rawOffset)
+		if err != nil || n < 0 || n > 10_000 {
+			return out, db.ErrValidation()
+		}
+		out.Offset = n
+	}
+	if out.Cursor != "" {
+		if _, _, err := decodeAppCursor(out.Cursor); err != nil {
+			return out, db.ErrValidation()
+		}
+	}
+	return out, nil
+}
+
+// ListMeetingsQuery holds validated pagination and filter options for GET /api/v1/meetings.
+type ListMeetingsQuery struct {
+	Status string
+	Cursor string
+	Limit  int
+	Offset int
+}
+
+// V1MeetingSummary is the non-confidential scheduling view returned by GET /api/v1/meetings.
+// Confidential deliberation fields (minutes, notes, quorum_note) are NEVER projected.
+type V1MeetingSummary struct {
+	ID             string     `json:"id"`
+	Title          string     `json:"title"`
+	ScheduledStart time.Time  `json:"scheduledStart"`
+	ScheduledEnd   *time.Time `json:"scheduledEnd"`
+	Location       *string    `json:"location"`
+	Status         string     `json:"status"`
+	QuorumPresent  *bool      `json:"quorumPresent"`
+	CreatedAt      time.Time  `json:"createdAt"`
+}
+
+// ListMeetingsResult is the paginated response shape for GET /api/v1/meetings.
+type ListMeetingsResult struct {
+	Items      []V1MeetingSummary `json:"items"`
+	Limit      int                `json:"limit"`
+	Offset     int                `json:"offset"`
+	NextCursor *string            `json:"nextCursor"`
+}
+
+// ParseListMeetingsQuery validates GET /api/v1/meetings query parameters prior
+// to API key auth so malformed params always yield 400 VALIDATION_ERROR.
+func ParseListMeetingsQuery(r *http.Request) (ListMeetingsQuery, error) {
+	q := r.URL.Query()
+	out := ListMeetingsQuery{
+		Status: strings.TrimSpace(q.Get("status")),
+		Cursor: strings.TrimSpace(q.Get("cursor")),
+		Limit:  50,
+		Offset: 0,
+	}
+	if out.Status != "" {
+		if _, ok := validMeetingStatuses[out.Status]; !ok {
+			return out, db.ErrValidation()
+		}
+	}
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		n, err := strconv.Atoi(rawLimit)
+		if err != nil || n < 1 || n > 100 {
+			return out, db.ErrValidation()
+		}
+		out.Limit = n
+	}
+	if rawOffset := strings.TrimSpace(q.Get("offset")); rawOffset != "" {
+		n, err := strconv.Atoi(rawOffset)
+		if err != nil || n < 0 || n > 10_000 {
+			return out, db.ErrValidation()
+		}
+		out.Offset = n
+	}
+	if out.Cursor != "" {
+		if _, _, err := decodeAppCursor(out.Cursor); err != nil {
+			return out, db.ErrValidation()
+		}
+	}
+	return out, nil
+}
+
+func canReadV1Decisions(tc *db.TenantContext) bool {
+	if tc == nil {
+		return false
+	}
+	return tc.HasPermission(string(permissions.PermApplicationReadAny)) ||
+		tc.HasPermission(string(permissions.PermDecisionPropose)) ||
+		tc.HasPermission(string(permissions.PermDecisionVote)) ||
+		tc.HasPermission(string(permissions.PermDecisionFinalise))
+}
+
+func canReadV1Meetings(tc *db.TenantContext) bool {
+	if tc == nil {
+		return false
+	}
+	return tc.HasPermission(string(permissions.PermMeetingPackAccess)) ||
+		tc.HasPermission(string(permissions.PermMeetingCreate)) ||
+		tc.HasPermission(string(permissions.PermMeetingAgendaManage))
+}
+
+func canReadV1Statistics(tc *db.TenantContext) bool {
+	if tc == nil {
+		return false
+	}
+	return tc.HasPermission(string(permissions.PermReportView)) ||
+		tc.HasPermission(string(permissions.PermApplicationReadAny))
+}
+
+func (h *Handler) recordV1ReadAudit(ctx context.Context, tc *db.TenantContext, result, reason, endpoint string, count *int) {
+	if h.pool == nil || tc == nil {
+		return
+	}
+	data := map[string]any{
+		"keyId":    tc.UserID,
+		"endpoint": endpoint,
+	}
+	allow := []string{"keyId", "endpoint"}
+	if count != nil {
+		data["count"] = *count
+		allow = append(allow, "count")
+	}
+	r := reason
+	_, _ = audit.RecordAudit(db.WithTenantContext(ctx, tc), h.pool, audit.EventInput{
+		Action:       "search.performed",
+		ResourceType: "api_key",
+		ResourceID:   &tc.UserID,
+		Result:       result,
+		Reason:       &r,
+		After: &audit.MetaInput{
+			Data:  data,
+			Allow: allow,
+		},
+	})
+}
+
+func (h *Handler) listDecisionsForTenant(ctx context.Context, tc *db.TenantContext, q ListDecisionsQuery) (ListDecisionsResult, error) {
+	if !canReadV1Decisions(tc) {
+		h.recordV1ReadAudit(ctx, tc, audit.ResultDenied, "v1.scope_denied", "/api/v1/decisions", nil)
+		return ListDecisionsResult{}, db.ErrForbidden()
+	}
+
+	var (
+		clauses []string
+		args    []any
+	)
+	addArg := func(v any) string {
+		args = append(args, v)
+		return fmt.Sprintf("$%d", len(args))
+	}
+
+	clauses = append(clauses, "organisation_id = "+addArg(tc.OrganisationID))
+	clauses = append(clauses, "deleted_at IS NULL")
+
+	if q.ApplicationID != "" {
+		clauses = append(clauses, "application_id = "+addArg(q.ApplicationID))
+	}
+	if q.Status != "" {
+		clauses = append(clauses, "status = "+addArg(q.Status))
+	}
+	if q.Cursor != "" {
+		curTS, curID, err := decodeAppCursor(q.Cursor)
+		if err != nil {
+			return ListDecisionsResult{}, db.ErrValidation()
+		}
+		tsArg := addArg(curTS)
+		idArg := addArg(curID)
+		clauses = append(clauses, fmt.Sprintf("(created_at < %s OR (created_at = %s AND id < %s))", tsArg, tsArg, idArg))
+	}
+
+	limitArg := addArg(q.Limit + 1)
+	sqlQuery := `SELECT id, application_id, meeting_id, proposed_outcome, final_outcome, status, finalised_at, created_at
+		FROM decisions
+		WHERE ` + strings.Join(clauses, " AND ") + `
+		ORDER BY created_at DESC, id DESC
+		LIMIT ` + limitArg
+	if q.Cursor == "" && q.Offset > 0 {
+		sqlQuery += " OFFSET " + addArg(q.Offset)
+	}
+
+	rows, err := h.pool.Query(ctx, sqlQuery, args...)
+	if err != nil {
+		return ListDecisionsResult{}, err
+	}
+	defer rows.Close()
+
+	items := make([]V1DecisionSummary, 0, q.Limit)
+	for rows.Next() {
+		var d V1DecisionSummary
+		if err := rows.Scan(
+			&d.ID, &d.ApplicationID, &d.MeetingID, &d.ProposedOutcome,
+			&d.FinalOutcome, &d.Status, &d.FinalisedAt, &d.CreatedAt,
+		); err != nil {
+			return ListDecisionsResult{}, err
+		}
+		items = append(items, d)
+	}
+	if err := rows.Err(); err != nil {
+		return ListDecisionsResult{}, err
+	}
+
+	var nextCursor *string
+	if len(items) > q.Limit {
+		items = items[:q.Limit]
+		tail := items[len(items)-1]
+		c := encodeAppCursor(tail.CreatedAt, tail.ID)
+		nextCursor = &c
+	}
+
+	cnt := len(items)
+	h.recordV1ReadAudit(ctx, tc, audit.ResultSuccess, "v1.decisions_listed", "/api/v1/decisions", &cnt)
+
+	return ListDecisionsResult{
+		Items:      items,
+		Limit:      q.Limit,
+		Offset:     q.Offset,
+		NextCursor: nextCursor,
+	}, nil
+}
+
+func (h *Handler) listMeetingsForTenant(ctx context.Context, tc *db.TenantContext, q ListMeetingsQuery) (ListMeetingsResult, error) {
+	if !canReadV1Meetings(tc) {
+		h.recordV1ReadAudit(ctx, tc, audit.ResultDenied, "v1.scope_denied", "/api/v1/meetings", nil)
+		return ListMeetingsResult{}, db.ErrForbidden()
+	}
+
+	var (
+		clauses []string
+		args    []any
+	)
+	addArg := func(v any) string {
+		args = append(args, v)
+		return fmt.Sprintf("$%d", len(args))
+	}
+
+	clauses = append(clauses, "organisation_id = "+addArg(tc.OrganisationID))
+	clauses = append(clauses, "deleted_at IS NULL")
+
+	if q.Status != "" {
+		clauses = append(clauses, "status = "+addArg(q.Status))
+	}
+	if q.Cursor != "" {
+		curTS, curID, err := decodeAppCursor(q.Cursor)
+		if err != nil {
+			return ListMeetingsResult{}, db.ErrValidation()
+		}
+		tsArg := addArg(curTS)
+		idArg := addArg(curID)
+		clauses = append(clauses, fmt.Sprintf("(scheduled_start < %s OR (scheduled_start = %s AND id < %s))", tsArg, tsArg, idArg))
+	}
+
+	limitArg := addArg(q.Limit + 1)
+	// Deliberately NEVER select confidential minutes, notes, or quorum_note.
+	sqlQuery := `SELECT id, title, scheduled_start, scheduled_end, location, status, quorum_present, created_at
+		FROM meetings
+		WHERE ` + strings.Join(clauses, " AND ") + `
+		ORDER BY scheduled_start DESC, id DESC
+		LIMIT ` + limitArg
+	if q.Cursor == "" && q.Offset > 0 {
+		sqlQuery += " OFFSET " + addArg(q.Offset)
+	}
+
+	rows, err := h.pool.Query(ctx, sqlQuery, args...)
+	if err != nil {
+		return ListMeetingsResult{}, err
+	}
+	defer rows.Close()
+
+	items := make([]V1MeetingSummary, 0, q.Limit)
+	for rows.Next() {
+		var m V1MeetingSummary
+		if err := rows.Scan(
+			&m.ID, &m.Title, &m.ScheduledStart, &m.ScheduledEnd,
+			&m.Location, &m.Status, &m.QuorumPresent, &m.CreatedAt,
+		); err != nil {
+			return ListMeetingsResult{}, err
+		}
+		items = append(items, m)
+	}
+	if err := rows.Err(); err != nil {
+		return ListMeetingsResult{}, err
+	}
+
+	var nextCursor *string
+	if len(items) > q.Limit {
+		items = items[:q.Limit]
+		tail := items[len(items)-1]
+		c := encodeAppCursor(tail.ScheduledStart, tail.ID)
+		nextCursor = &c
+	}
+
+	cnt := len(items)
+	h.recordV1ReadAudit(ctx, tc, audit.ResultSuccess, "v1.meetings_listed", "/api/v1/meetings", &cnt)
+
+	return ListMeetingsResult{
+		Items:      items,
+		Limit:      q.Limit,
+		Offset:     q.Offset,
+		NextCursor: nextCursor,
+	}, nil
+}
+
+func (h *Handler) getStatisticsForTenant(ctx context.Context, tc *db.TenantContext) (map[string]any, error) {
+	if !canReadV1Statistics(tc) {
+		h.recordV1ReadAudit(ctx, tc, audit.ResultDenied, "v1.scope_denied", "/api/v1/statistics", nil)
+		return nil, db.ErrForbidden()
+	}
+	stats, err := h.readOrganisationStats(ctx, tc.OrganisationID)
+	if err != nil {
+		return nil, err
+	}
+	h.recordV1ReadAudit(ctx, tc, audit.ResultSuccess, "v1.statistics_viewed", "/api/v1/statistics", nil)
+	return stats, nil
+}
+
+// GET /api/v1/decisions — list recorded committee decisions via Bearer bp_... API key.
+func (h *Handler) handleV1ListDecisions(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	query, err := ParseListDecisionsQuery(r)
+	if err != nil {
+		middleware.WriteError(w, r, err)
+		return
+	}
+	tc, err := h.ResolveAPIKey(ctx, r, middleware.RequestLimits.API)
+	if err != nil {
+		middleware.WriteError(w, r, err)
+		return
+	}
+	res, err := h.listDecisionsForTenant(db.WithTenantContext(ctx, tc), tc, query)
+	if err != nil {
+		middleware.WriteError(w, r, err)
+		return
+	}
+	middleware.WriteJSON(w, http.StatusOK, res)
+}
+
+// GET /api/v1/meetings — list non-confidential meeting scheduling metadata via Bearer bp_... API key.
+func (h *Handler) handleV1ListMeetings(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	query, err := ParseListMeetingsQuery(r)
+	if err != nil {
+		middleware.WriteError(w, r, err)
+		return
+	}
+	tc, err := h.ResolveAPIKey(ctx, r, middleware.RequestLimits.API)
+	if err != nil {
+		middleware.WriteError(w, r, err)
+		return
+	}
+	res, err := h.listMeetingsForTenant(db.WithTenantContext(ctx, tc), tc, query)
+	if err != nil {
+		middleware.WriteError(w, r, err)
+		return
+	}
+	middleware.WriteJSON(w, http.StatusOK, res)
+}
+
+// GET /api/v1/statistics — return aggregate tenant counts matching MCP organisation_stats (zero PII).
+func (h *Handler) handleV1GetStatistics(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	tc, err := h.ResolveAPIKey(ctx, r, middleware.RequestLimits.API)
+	if err != nil {
+		middleware.WriteError(w, r, err)
+		return
+	}
+	stats, err := h.getStatisticsForTenant(db.WithTenantContext(ctx, tc), tc)
+	if err != nil {
+		middleware.WriteError(w, r, err)
+		return
+	}
+	middleware.WriteJSON(w, http.StatusOK, stats)
+}

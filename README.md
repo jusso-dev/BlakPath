@@ -263,6 +263,9 @@ BlakPath/
 | [`docs/threat-model.md`](docs/threat-model.md)                               | Assets, trust boundaries, STRIDE analysis, mitigations, fail-secure                          |
 | [`docs/privacy-architecture.md`](docs/privacy-architecture.md)               | Data minimisation, sovereignty, envelope encryption, AI boundaries                           |
 | [`docs/incident-response.md`](docs/incident-response.md)                     | Incident response, Commonwealth NDB & state MNDB assessment, community notification protocol |
+| [`docs/privileged-access-policy.md`](docs/privileged-access-policy.md)       | Zero standing access, JIT AWS/EKS/RDS elevation, break-glass & quarterly access-review SOP   |
+| [`docs/privacy-roles-and-training.md`](docs/privacy-roles-and-training.md)   | Named privacy/security roles, onboarding contacts, and privacy & cultural-safety training    |
+| [`docs/security-assurance-roadmap.md`](docs/security-assurance-roadmap.md)   | Independent pentest scope, ASD Essential Eight self-assessment, and ISO/SOC 2/IRAP roadmap   |
 | [`docs/subprocessors.md`](docs/subprocessors.md)                             | Public sub-processor register and Australian data residency commitments                      |
 | [`docs/offboarding.md`](docs/offboarding.md)                                 | Erasure, offboarding, and how long deleted data remains in locked backups                    |
 | [`docs/customer-held-keys.md`](docs/customer-held-keys.md)                   | Client trust pack: key custody modes, revocation, crypto-shredding, auditor checks           |

@@ -15,6 +15,7 @@ import (
 	"math"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hibiken/asynq"
@@ -36,13 +37,15 @@ import (
 )
 
 const (
-	webhookMaxAttempts    = 8
-	webhookRequestTimeout = 10 * time.Second
-	exportTTL             = 7 * 24 * time.Hour
-	backfillBatchSize     = 100
-	anonymisedPlaceholder = "[ANONYMISED]"
-	keyValidationPurpose  = "key-validation"
-	clamScanTimeout       = 30 * time.Second
+	webhookMaxAttempts             = 8
+	webhookRequestTimeout          = 10 * time.Second
+	exportTTL                      = 7 * 24 * time.Hour
+	defaultExportHeartbeatInterval = 30 * time.Second
+	exportClaimStaleWindow         = 15 * time.Minute
+	backfillBatchSize              = 100
+	anonymisedPlaceholder          = "[ANONYMISED]"
+	keyValidationPurpose           = "key-validation"
+	clamScanTimeout                = 30 * time.Second
 )
 
 // ScanStreamFunc abstracts storage.ScanStream for unit tests.
@@ -60,32 +63,34 @@ type Deps struct {
 	Metrics  *observability.Registry
 
 	// Optional overrides for unit tests.
-	Now               func() time.Time
-	OrgLoader         OrgStatusLoader
-	KeyLoader         KeyStatusLoader
-	ScanStream        ScanStreamFunc
-	WebhookHTTPClient *http.Client
-	HostResolver      integrations.HostResolver
-	OutlookService    *outlook.Service
+	Now                     func() time.Time
+	OrgLoader               OrgStatusLoader
+	KeyLoader               KeyStatusLoader
+	ScanStream              ScanStreamFunc
+	WebhookHTTPClient       *http.Client
+	HostResolver            integrations.HostResolver
+	OutlookService          *outlook.Service
+	ExportHeartbeatInterval time.Duration
 }
 
 // Processor implements all 15 Asynq queue handlers and pre-processor gates.
 type Processor struct {
-	pool        *pgxpool.Pool
-	cfg         *config.Config
-	s3          *storage.S3Client
-	crypto      *tenantcrypto.Service
-	email       *email.Sender
-	enqueuer    *Enqueuer
-	outlook     *outlook.Service
-	logger      *slog.Logger
-	metrics     *observability.Registry
-	nowFn       func() time.Time
-	orgLoader   OrgStatusLoader
-	keyLoader   KeyStatusLoader
-	scanStream  ScanStreamFunc
-	webhookHTTP *http.Client
-	resolver    integrations.HostResolver
+	pool                    *pgxpool.Pool
+	cfg                     *config.Config
+	s3                      *storage.S3Client
+	crypto                  *tenantcrypto.Service
+	email                   *email.Sender
+	enqueuer                *Enqueuer
+	outlook                 *outlook.Service
+	logger                  *slog.Logger
+	metrics                 *observability.Registry
+	nowFn                   func() time.Time
+	orgLoader               OrgStatusLoader
+	keyLoader               KeyStatusLoader
+	scanStream              ScanStreamFunc
+	webhookHTTP             *http.Client
+	resolver                integrations.HostResolver
+	exportHeartbeatInterval time.Duration
 }
 
 // NewProcessor creates a Processor with production defaults.
@@ -145,22 +150,28 @@ func NewProcessor(deps Deps) *Processor {
 		})
 	}
 
+	hbInterval := deps.ExportHeartbeatInterval
+	if hbInterval <= 0 {
+		hbInterval = defaultExportHeartbeatInterval
+	}
+
 	return &Processor{
-		pool:        deps.Pool,
-		cfg:         deps.Config,
-		s3:          deps.S3,
-		crypto:      deps.Crypto,
-		email:       deps.Email,
-		enqueuer:    deps.Enqueuer,
-		outlook:     outlookSvc,
-		logger:      logger,
-		metrics:     metrics,
-		nowFn:       nowFn,
-		orgLoader:   orgLoader,
-		keyLoader:   keyLoader,
-		scanStream:  scanFn,
-		webhookHTTP: webhookClient,
-		resolver:    resolver,
+		pool:                    deps.Pool,
+		cfg:                     deps.Config,
+		s3:                      deps.S3,
+		crypto:                  deps.Crypto,
+		email:                   deps.Email,
+		enqueuer:                deps.Enqueuer,
+		outlook:                 outlookSvc,
+		logger:                  logger,
+		metrics:                 metrics,
+		nowFn:                   nowFn,
+		orgLoader:               orgLoader,
+		keyLoader:               keyLoader,
+		scanStream:              scanFn,
+		webhookHTTP:             webhookClient,
+		resolver:                resolver,
+		exportHeartbeatInterval: hbInterval,
 	}
 }
 
@@ -1248,6 +1259,56 @@ func SafeCSVCell(val string) string {
 	}
 }
 
+// startExportHeartbeat periodically refreshes export_requests.updated_at while
+// an export job is actively processing so stale-claim checks never steal or
+// abandon a live long-running export. Calling the returned stop function (or
+// cancelling ctx) terminates the goroutine cleanly and waits for it to exit.
+func (p *Processor) startExportHeartbeat(ctx context.Context, orgID, exportID string) func() {
+	if p == nil || p.pool == nil {
+		return func() {}
+	}
+	interval := p.exportHeartbeatInterval
+	if interval <= 0 {
+		interval = defaultExportHeartbeatInterval
+	}
+	hbCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-hbCtx.Done():
+				return
+			case <-ticker.C:
+				if hbCtx.Err() != nil {
+					return
+				}
+				if _, err := p.pool.Exec(hbCtx,
+					`UPDATE export_requests
+					 SET updated_at = now()
+					 WHERE organisation_id = $1 AND id = $2 AND status = 'processing'`,
+					orgID, exportID,
+				); err != nil && hbCtx.Err() == nil {
+					p.logger.Warn("export claim heartbeat failed",
+						slog.String("organisationId", orgID),
+						slog.String("exportRequestId", exportID),
+						slog.String("err", err.Error()),
+					)
+				}
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			cancel()
+			<-done
+		})
+	}
+}
+
 func (p *Processor) handleExportGenerate(ctx context.Context, task *asynq.Task) error {
 	var payload ExportPayload
 	if err := json.Unmarshal(task.Payload(), &payload); err != nil || payload.ExportRequestID == "" {
@@ -1266,9 +1327,9 @@ func (p *Processor) handleExportGenerate(ctx context.Context, task *asynq.Task) 
 		`UPDATE export_requests
 		 SET status = 'processing', started_at = $1, attempts = attempts + 1, updated_at = $1
 		 WHERE organisation_id = $2 AND id = $3
-		   AND (status = 'pending' OR (status = 'processing' AND started_at < $4))
+		   AND (status = 'pending' OR (status = 'processing' AND updated_at < $4))
 		 RETURNING type, attempts`,
-		now, payload.OrganisationID, payload.ExportRequestID, now.Add(-15*time.Minute),
+		now, payload.OrganisationID, payload.ExportRequestID, now.Add(-exportClaimStaleWindow),
 	).Scan(&reportType, &attempts)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
@@ -1276,6 +1337,9 @@ func (p *Processor) handleExportGenerate(ctx context.Context, task *asynq.Task) 
 	if err != nil {
 		return err
 	}
+
+	stopHeartbeat := p.startExportHeartbeat(ctx, payload.OrganisationID, payload.ExportRequestID)
+	defer stopHeartbeat()
 
 	var buf bytes.Buffer
 	// UTF-8 BOM for Excel compatibility.
@@ -1389,6 +1453,10 @@ func (p *Processor) handleExportGenerate(ctx context.Context, task *asynq.Task) 
 		p.markExportFailed(ctx, payload.OrganisationID, payload.ExportRequestID, "storage_write_failed")
 		return err
 	}
+
+	// Stop heartbeat before committing final 'ready' status so no concurrent
+	// heartbeat update contends with the completion transaction.
+	stopHeartbeat()
 
 	doneAt := p.now()
 	expiresAt := doneAt.Add(exportTTL)
