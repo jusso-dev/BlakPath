@@ -65,6 +65,7 @@ export {
   ExternalReferenceConflictError,
   addNote,
   applyApplicationTransition,
+  assertCanAccessApplication,
   assignApplication,
   bulkAssignApplications,
   createApplication,

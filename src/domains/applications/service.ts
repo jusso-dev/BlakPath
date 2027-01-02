@@ -39,7 +39,10 @@ import { auditReason } from '@/domains/audit/hash';
 import { recordAudit } from '@/domains/audit/service';
 import { isActiveStaff } from '@/domains/memberships/staff';
 import { requireTenantContext, type TenantContext } from '@/lib/tenancy/context';
+import { ClientSafeError } from '@/lib/http/error-response';
+import type { Permission } from '@/lib/permissions/catalog';
 import {
+  hasPermission,
   requireAny,
   requirePermission,
   subjectFromContext,
@@ -49,7 +52,10 @@ import { AuthorizationError } from '@/lib/permissions/errors';
 import { notifyWorkflowEvent } from '@/domains/notifications/dispatch';
 import { isPubliclyAcceptingApplications } from '@/domains/organisations/public-applications';
 import { applicantMayActOnCase } from '@/lib/auth/landing';
-import { isApplicantOnlyRoleSet } from '@/lib/permissions/roles';
+import {
+  APPLICANT_PORTAL_ROLE_SLUGS,
+  isApplicantOnlyRoleSet,
+} from '@/lib/permissions/roles';
 import { applicationIntakeAuditMeta } from './audit-meta';
 import { applicationSearchMac } from '@/lib/encryption/blind-index';
 import {
@@ -212,6 +218,9 @@ function liveApplication(where: SQL): SQL {
   return and(where, isNull(applications.deletedAt)) as SQL;
 }
 
+const APPLICATION_UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 /**
  * Load a single application within scope plus the exact `version` text a
  * conditional update must match, or return null. One statement so status and
@@ -221,6 +230,7 @@ async function loadApplicationClaimOn(
   executor: DbExecutor,
   id: string,
 ): Promise<{ row: ApplicationRow; versionText: string } | null> {
+  if (!APPLICATION_UUID_PATTERN.test(id)) return null;
   const scope = currentScope();
   const rows = await executor
     .select(versionedSelection(applications))
@@ -246,9 +256,12 @@ async function loadApplication(id: string): Promise<ApplicationRow | null> {
 }
 
 /** Load the user ids with an ACTIVE assignment on an application. */
-async function activeAssigneeIds(applicationId: string): Promise<string[]> {
+async function activeAssigneeIdsOn(
+  executor: DbExecutor,
+  applicationId: string,
+): Promise<string[]> {
   const scope = currentScope();
-  const rows = await scope.db
+  const rows = await executor
     .select({ assigneeUserId: applicationAssignments.assigneeUserId })
     .from(applicationAssignments)
     .where(
@@ -259,6 +272,10 @@ async function activeAssigneeIds(applicationId: string): Promise<string[]> {
       ),
     );
   return rows.map((r) => r.assigneeUserId);
+}
+
+async function activeAssigneeIds(applicationId: string): Promise<string[]> {
+  return activeAssigneeIdsOn(currentScope().db, applicationId);
 }
 
 /** Client must already belong to the active tenant. Returns the owned id. */
@@ -297,10 +314,13 @@ async function assertActiveAssignee(userId: string): Promise<void> {
 }
 
 /** Load user ids in the team owning the application's client, if any. */
-async function clientTeamMemberIds(application: ApplicationRow): Promise<string[]> {
-  if (!application.clientId) return [];
+async function clientTeamMemberIdsOn(
+  executor: DbExecutor,
+  clientId: string | null,
+): Promise<string[]> {
+  if (!clientId) return [];
   const scope = currentScope();
-  const rows = await scope.db
+  const rows = await executor
     .select({ userId: teamMemberships.userId })
     .from(clients)
     .innerJoin(
@@ -313,11 +333,78 @@ async function clientTeamMemberIds(application: ApplicationRow): Promise<string[
     .where(
       scope.where(
         clients.organisationId,
-        eq(clients.id, application.clientId),
+        eq(clients.id, clientId),
         isNull(clients.deletedAt),
       ),
     );
   return [...new Set(rows.map((r) => r.userId))];
+}
+
+async function clientTeamMemberIds(application: ApplicationRow): Promise<string[]> {
+  return clientTeamMemberIdsOn(currentScope().db, application.clientId);
+}
+
+/**
+ * Non-PII check: may `subject` access this application under the contextual
+ * read policy (read-any, read-own, active assignment, or client team)?
+ * Actors with `application:read-any` short-circuit with zero extra queries.
+ */
+async function canAccessApplicationOn(
+  executor: DbExecutor,
+  subject: Subject,
+  application: {
+    id: string;
+    applicantUserId: string | null;
+    clientId: string | null;
+  },
+): Promise<boolean> {
+  if (readsAllApplications(subject)) return true;
+  if (
+    hasPermission(subject, 'application:read-own') &&
+    application.applicantUserId === subject.userId
+  ) {
+    return true;
+  }
+  if (!hasPermission(subject, 'application:read-assigned')) return false;
+  const [assigneeUserIds, teamMemberUserIds] = await Promise.all([
+    activeAssigneeIdsOn(executor, application.id),
+    clientTeamMemberIdsOn(executor, application.clientId),
+  ]);
+  return canReadApplication(subject, {
+    applicantUserId: application.applicantUserId,
+    assigneeUserIds,
+    teamMemberUserIds,
+  });
+}
+
+/**
+ * Verify that an application exists in the active tenant and the caller may
+ * access it under the application read policy, without decrypting applicant
+ * PII or logging a `viewed` event. Throws a non-leaking `POLICY_DENIED`.
+ */
+export async function assertCanAccessApplication(id: string): Promise<void> {
+  const ctx = requireTenantContext();
+  const subject = subjectFromContext(ctx);
+  if (!APPLICATION_UUID_PATTERN.test(id)) {
+    throw new AuthorizationError('POLICY_DENIED');
+  }
+  const scope = currentScope();
+  const rows = await scope.db
+    .select({
+      id: applications.id,
+      organisationId: applications.organisationId,
+      applicantUserId: applications.applicantUserId,
+      clientId: applications.clientId,
+    })
+    .from(applications)
+    .where(
+      liveApplication(scope.where(applications.organisationId, eq(applications.id, id))),
+    )
+    .limit(1);
+  const owned = scope.assertOwned(rows[0]);
+  if (!owned || !(await canAccessApplicationOn(scope.db, subject, owned))) {
+    throw new AuthorizationError('POLICY_DENIED');
+  }
 }
 
 /**
@@ -414,7 +501,18 @@ export async function getApplicationCaseRecord(
 /** List active applicant-role accounts that intake staff may link to a new case. */
 export async function listApplicationParticipants(): Promise<ApplicationParticipant[]> {
   const ctx = requireTenantContext();
-  requirePermission(subjectFromContext(ctx), 'application:create');
+  const subject = subjectFromContext(ctx);
+  requirePermission(subject, 'application:create');
+  const hasApplicantRole = ctx.roles.some((slug) =>
+    (APPLICANT_PORTAL_ROLE_SLUGS as readonly string[]).includes(slug),
+  );
+  if (
+    isApplicantOnlyRoleSet(ctx.roles) ||
+    (hasApplicantRole && !hasPermission(subject, 'application:update-intake'))
+  ) {
+    throw new AuthorizationError('POLICY_DENIED');
+  }
+  requireAny(subject, ['application:read-any', 'application:update-intake']);
   const scope = currentScope();
   return scope.db
     .selectDistinct({ userId: users.id, name: users.name, email: users.email })
@@ -576,12 +674,17 @@ export async function updateIntake(
   rawInput: UpdateIntakeInput,
 ): Promise<ApplicationRow> {
   const ctx = requireTenantContext();
-  requirePermission(subjectFromContext(ctx), 'application:update-intake');
+  const subject = subjectFromContext(ctx);
+  requirePermission(subject, 'application:update-intake');
 
   const input = updateIntakeSchema.parse(rawInput);
-  const loaded = await loadApplicationClaimOn(currentScope().db, id);
+  const scope = currentScope();
+  const loaded = await loadApplicationClaimOn(scope.db, id);
   if (!loaded) throw new AuthorizationError('POLICY_DENIED');
   const existing = loaded.row;
+  if (!(await canAccessApplicationOn(scope.db, subject, existing))) {
+    throw new AuthorizationError('POLICY_DENIED');
+  }
   const { expected = {} } = input;
   if (
     (expected.applicantName !== undefined &&
@@ -592,7 +695,6 @@ export async function updateIntake(
     throw new ConcurrencyConflictError(INTAKE_CHANGED);
   }
 
-  const scope = currentScope();
   const sealed = await sealApplicationFields(scope.organisationId, id, {
     ...(input.applicantName !== undefined ? { applicantName: input.applicantName } : {}),
     ...(input.intake !== undefined ? { intake: input.intake } : {}),
@@ -906,6 +1008,22 @@ class ApplicantNotOwnerError extends AuthorizationError {
  * Throws {@link ApplicationWorkflowError} when the move is illegal from the
  * status read inside this call.
  */
+const OWN_ONLY_TRANSITION_PERMISSIONS: ReadonlySet<Permission> = new Set([
+  'application:read-own',
+  'evidence:upload-own',
+]);
+
+/**
+ * Transition permissions that authorise organisation-wide committee or
+ * records lifecycle actions rather than case-assigned officer work.
+ */
+const ORG_WIDE_TRANSITION_PERMISSIONS: ReadonlySet<Permission> = new Set([
+  'meeting:agenda-manage',
+  'meeting:create',
+  'decision:finalise',
+  'retention:manage',
+]);
+
 export async function applyApplicationTransition(
   executor: DbExecutor,
   id: string,
@@ -914,18 +1032,47 @@ export async function applyApplicationTransition(
 ): Promise<AppliedApplicationTransition> {
   const ctx = requireTenantContext();
   const subject: Subject = subjectFromContext(ctx);
-  requireAny(subject, permissionsForAction(action));
+  const allowedPermissions = permissionsForAction(action);
+  requireAny(subject, allowedPermissions);
 
   const input = transitionApplicationSchema.parse(rawInput);
   const loaded = await loadApplicationClaimOn(executor, id);
   if (!loaded) throw new AuthorizationError('POLICY_DENIED');
   const existing = loaded.row;
 
-  // Applicant-only actors cannot move someone else's matter, even if a
-  // permission key such as application:create would otherwise match. The
-  // caller audits the refusal after the transaction rolls back.
-  if (!applicantMayActOnCase(ctx.roles, ctx.userId, existing.applicantUserId)) {
+  // Applicant-only accounts, and mixed staff+applicant accounts acting only
+  // under an own-case permission (or applicant-granted application:create),
+  // cannot move someone else's matter. The caller audits the refusal after
+  // rollback.
+  const hasApplicantRole = ctx.roles.some((slug) =>
+    (APPLICANT_PORTAL_ROLE_SLUGS as readonly string[]).includes(slug),
+  );
+  const hasStaffActionPermission = allowedPermissions.some((perm) => {
+    if (OWN_ONLY_TRANSITION_PERMISSIONS.has(perm)) return false;
+    if (
+      perm === 'application:create' &&
+      hasApplicantRole &&
+      !hasPermission(subject, 'application:update-intake')
+    ) {
+      return false;
+    }
+    return hasPermission(subject, perm);
+  });
+  const hasOrgWideActionPermission = allowedPermissions.some(
+    (perm) => ORG_WIDE_TRANSITION_PERMISSIONS.has(perm) && hasPermission(subject, perm),
+  );
+  if (
+    !applicantMayActOnCase(ctx.roles, ctx.userId, existing.applicantUserId) ||
+    (!hasStaffActionPermission && existing.applicantUserId !== ctx.userId)
+  ) {
     throw new ApplicantNotOwnerError();
+  }
+  if (
+    hasStaffActionPermission &&
+    !hasOrgWideActionPermission &&
+    !(await canAccessApplicationOn(executor, subject, existing))
+  ) {
+    throw new AuthorizationError('POLICY_DENIED');
   }
 
   const from = existing.status as ApplicationStatus;
@@ -1065,41 +1212,65 @@ export async function transitionApplication(
 }
 
 /**
- * The cases the actor may read. Applicant-only accounts see their own matters and
- * nothing else. Staff without read-any still see own, assigned, and team matters.
+ * The cases the actor may read. Mirrors `canReadApplication` in `policies.ts`:
+ * every ground requires its corresponding permission (`application:read-any`,
+ * `application:read-assigned`, or `application:read-own`). Actors holding none
+ * of those permissions receive no rows and trigger no decryption.
  */
 function readableByActor(): SQL | undefined {
   const ctx = requireTenantContext();
   const subject = subjectFromContext(ctx);
   const scope = currentScope();
   if (isApplicantOnlyRoleSet(ctx.roles)) {
-    return eq(applications.applicantUserId, subject.userId);
+    return hasPermission(subject, 'application:read-own')
+      ? eq(applications.applicantUserId, subject.userId)
+      : sql`false`;
   }
   if (readsAllApplications(subject)) return undefined;
-  return or(
-    eq(applications.applicantUserId, subject.userId),
-    eq(applications.currentAssigneeUserId, subject.userId),
-    exists(
-      scope.db
-        .select({ one: clients.id })
-        .from(clients)
-        .innerJoin(
-          teamMemberships,
-          and(
-            eq(teamMemberships.teamId, clients.assignedTeamId),
-            eq(teamMemberships.organisationId, clients.organisationId),
+  const grounds: SQL[] = [];
+  if (hasPermission(subject, 'application:read-own')) {
+    grounds.push(eq(applications.applicantUserId, subject.userId));
+  }
+  if (hasPermission(subject, 'application:read-assigned')) {
+    grounds.push(
+      eq(applications.currentAssigneeUserId, subject.userId),
+      exists(
+        scope.db
+          .select({ one: applicationAssignments.id })
+          .from(applicationAssignments)
+          .where(
+            and(
+              eq(applicationAssignments.organisationId, applications.organisationId),
+              eq(applicationAssignments.applicationId, applications.id),
+              eq(applicationAssignments.assigneeUserId, subject.userId),
+              eq(applicationAssignments.status, 'active'),
+            ),
           ),
-        )
-        .where(
-          and(
-            eq(clients.organisationId, applications.organisationId),
-            eq(clients.id, applications.clientId),
-            isNull(clients.deletedAt),
-            eq(teamMemberships.userId, subject.userId),
+      ),
+      exists(
+        scope.db
+          .select({ one: clients.id })
+          .from(clients)
+          .innerJoin(
+            teamMemberships,
+            and(
+              eq(teamMemberships.teamId, clients.assignedTeamId),
+              eq(teamMemberships.organisationId, clients.organisationId),
+            ),
+          )
+          .where(
+            and(
+              eq(clients.organisationId, applications.organisationId),
+              eq(clients.id, applications.clientId),
+              isNull(clients.deletedAt),
+              eq(teamMemberships.userId, subject.userId),
+            ),
           ),
-        ),
-    ),
-  );
+      ),
+    );
+  }
+  if (grounds.length === 0) return sql`false`;
+  return grounds.length === 1 ? grounds[0] : or(...grounds);
 }
 
 export interface AgendaCase {
@@ -1142,8 +1313,8 @@ export async function listAgendaCases(): Promise<AgendaCase[]> {
 
 /**
  * List applications within the tenant. Actors with `application:read-any` see
- * every application; everyone else sees only applications they are the
- * applicant on or actively assigned to.
+ * every application; everyone else sees only applications admitted by their
+ * held read permissions (`application:read-assigned` or `application:read-own`).
  *
  * Text search is an equality lookup on the tenant blind index (reference, full
  * name, or one whole name word), then a keyset page on `(created_at, id)`
@@ -1158,7 +1329,7 @@ export async function listApplications(
   const scope = currentScope();
   const position = input.cursor ? decodeApplicationCursor(input.cursor) : null;
   if (input.cursor && !position) {
-    throw new Error('Invalid page cursor.');
+    throw new ClientSafeError(400, 'VALIDATION_ERROR', 'Invalid page cursor.');
   }
 
   const filters: Array<SQL | undefined> = [isNull(applications.deletedAt)];
@@ -1233,17 +1404,19 @@ export async function addNote(
   rawInput: AddNoteInput,
 ): Promise<ApplicationNoteRow> {
   const ctx = requireTenantContext();
-  requireAny(subjectFromContext(ctx), [
+  const subject = subjectFromContext(ctx);
+  requireAny(subject, [
     'application:read-any',
     'application:read-assigned',
     'application:update-intake',
   ]);
 
   const input = addNoteSchema.parse(rawInput);
-  const existing = await loadApplication(id);
-  if (!existing) throw new AuthorizationError('POLICY_DENIED');
-
   const scope = currentScope();
+  const existing = await loadApplication(id);
+  if (!existing || !(await canAccessApplicationOn(scope.db, subject, existing))) {
+    throw new AuthorizationError('POLICY_DENIED');
+  }
   const noteId = uuidv7();
   const body = await sealNoteBody(scope.organisationId, noteId, input.body);
   const stored = await scope.db.transaction(async (tx) => {
@@ -1285,9 +1458,6 @@ const COMMUNICATIONS_PAUSE_PERMISSIONS = [
   'application:assign',
 ] as const;
 
-const APPLICATION_UUID_PATTERN =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
 /** Non-PII communication-pause state returned by pause/resume operations. */
 export interface ApplicationCommunicationPauseState {
   readonly id: string;
@@ -1307,7 +1477,8 @@ export async function pauseApplicationCommunications(
   rawInput: PauseCommunicationsInput = {},
 ): Promise<ApplicationCommunicationPauseState> {
   const ctx = requireTenantContext();
-  requireAny(subjectFromContext(ctx), COMMUNICATIONS_PAUSE_PERMISSIONS);
+  const subject = subjectFromContext(ctx);
+  requireAny(subject, COMMUNICATIONS_PAUSE_PERMISSIONS);
   if (!APPLICATION_UUID_PATTERN.test(id)) throw new AuthorizationError('POLICY_DENIED');
 
   const input = pauseCommunicationsSchema.parse(rawInput);
@@ -1316,6 +1487,8 @@ export async function pauseApplicationCommunications(
     const rows = await tx
       .select({
         id: applications.id,
+        applicantUserId: applications.applicantUserId,
+        clientId: applications.clientId,
         communicationsPausedAt: applications.communicationsPausedAt,
         communicationsPausedByUserId: applications.communicationsPausedByUserId,
         communicationsPauseReason: applications.communicationsPauseReason,
@@ -1328,7 +1501,9 @@ export async function pauseApplicationCommunications(
       )
       .for('update');
     const existing = rows[0];
-    if (!existing) throw new AuthorizationError('POLICY_DENIED');
+    if (!existing || !(await canAccessApplicationOn(tx, subject, existing))) {
+      throw new AuthorizationError('POLICY_DENIED');
+    }
 
     if (
       existing.communicationsPausedAt != null &&
@@ -1387,7 +1562,12 @@ export async function pauseApplicationCommunications(
       },
       tx,
     );
-    return saved;
+    return {
+      id: saved.id,
+      communicationsPausedAt: saved.communicationsPausedAt,
+      communicationsPausedByUserId: saved.communicationsPausedByUserId,
+      communicationsPauseReason: saved.communicationsPauseReason,
+    };
   });
 }
 
@@ -1396,7 +1576,8 @@ export async function resumeApplicationCommunications(
   id: string,
 ): Promise<ApplicationCommunicationPauseState> {
   const ctx = requireTenantContext();
-  requireAny(subjectFromContext(ctx), COMMUNICATIONS_PAUSE_PERMISSIONS);
+  const subject = subjectFromContext(ctx);
+  requireAny(subject, COMMUNICATIONS_PAUSE_PERMISSIONS);
   if (!APPLICATION_UUID_PATTERN.test(id)) throw new AuthorizationError('POLICY_DENIED');
 
   const scope = currentScope();
@@ -1404,6 +1585,8 @@ export async function resumeApplicationCommunications(
     const rows = await tx
       .select({
         id: applications.id,
+        applicantUserId: applications.applicantUserId,
+        clientId: applications.clientId,
         communicationsPausedAt: applications.communicationsPausedAt,
         communicationsPausedByUserId: applications.communicationsPausedByUserId,
         communicationsPauseReason: applications.communicationsPauseReason,
@@ -1416,7 +1599,9 @@ export async function resumeApplicationCommunications(
       )
       .for('update');
     const existing = rows[0];
-    if (!existing) throw new AuthorizationError('POLICY_DENIED');
+    if (!existing || !(await canAccessApplicationOn(tx, subject, existing))) {
+      throw new AuthorizationError('POLICY_DENIED');
+    }
 
     if (existing.communicationsPausedAt == null) {
       return {
@@ -1471,7 +1656,12 @@ export async function resumeApplicationCommunications(
       },
       tx,
     );
-    return saved;
+    return {
+      id: saved.id,
+      communicationsPausedAt: saved.communicationsPausedAt,
+      communicationsPausedByUserId: saved.communicationsPausedByUserId,
+      communicationsPauseReason: saved.communicationsPauseReason,
+    };
   });
 }
 

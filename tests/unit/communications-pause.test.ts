@@ -62,6 +62,8 @@ const APP_ID = '00000000-0000-4000-8000-000000000101';
 function makePauseRow(overrides: Record<string, unknown> = {}) {
   return {
     id: APP_ID,
+    applicantUserId: null,
+    clientId: null,
     communicationsPausedAt: null,
     communicationsPausedByUserId: null,
     communicationsPauseReason: null,
@@ -109,7 +111,7 @@ describe('Sorry Business communication pause', () => {
     );
 
     const paused = await runWithTenantContext(
-      tenantContext(['application:update-intake']),
+      tenantContext(['application:read-any', 'application:update-intake']),
       () => pauseApplicationCommunications(APP_ID, { reason: 'sorry_business' }),
     );
     expect(paused).toEqual({
@@ -133,7 +135,7 @@ describe('Sorry Business communication pause', () => {
       }),
     ]);
     const repeated = await runWithTenantContext(
-      tenantContext(['application:assign']),
+      tenantContext(['application:read-any', 'application:assign']),
       () => pauseApplicationCommunications(APP_ID, { reason: 'sorry_business' }),
     );
     expect(repeated).toEqual({
@@ -161,7 +163,7 @@ describe('Sorry Business communication pause', () => {
     );
 
     const resumed = await runWithTenantContext(
-      tenantContext(['application:update-intake']),
+      tenantContext(['application:read-any', 'application:update-intake']),
       () => resumeApplicationCommunications(APP_ID),
     );
     expect(resumed).toEqual({
@@ -179,12 +181,69 @@ describe('Sorry Business communication pause', () => {
     script.reset();
     script.results.push([makePauseRow()]);
     const alreadyActive = await runWithTenantContext(
-      tenantContext(['application:update-intake']),
+      tenantContext(['application:read-any', 'application:update-intake']),
       () => resumeApplicationCommunications(APP_ID),
     );
     expect(alreadyActive.communicationsPausedAt).toBeNull();
     expect(script.ops).toEqual(['select']);
     expect(script.audits).toHaveLength(0);
+  });
+
+  it('refuses an unassigned case officer from pausing or resuming without decrypting PII', async () => {
+    script.results.push(
+      [makePauseRow()], // application row (clientId null -> skips client team query)
+      [], // active assignees
+    );
+    await expect(
+      runWithTenantContext(
+        tenantContext(['application:read-assigned', 'application:update-intake']),
+        () => pauseApplicationCommunications(APP_ID, { reason: 'sorry_business' }),
+      ),
+    ).rejects.toMatchObject({ code: 'POLICY_DENIED' });
+    expect(openApplicationRowsSpy).not.toHaveBeenCalled();
+    expect(script.audits).toHaveLength(0);
+
+    script.reset();
+    script.results.push(
+      [
+        makePauseRow({
+          communicationsPausedAt: new Date('2026-11-01T00:00:00.000Z'),
+          communicationsPausedByUserId: USER_ID,
+          communicationsPauseReason: 'sorry_business',
+        }),
+      ],
+      [], // active assignees
+    );
+    await expect(
+      runWithTenantContext(
+        tenantContext(['application:read-assigned', 'application:update-intake']),
+        () => resumeApplicationCommunications(APP_ID),
+      ),
+    ).rejects.toMatchObject({ code: 'POLICY_DENIED' });
+    expect(openApplicationRowsSpy).not.toHaveBeenCalled();
+    expect(script.audits).toHaveLength(0);
+  });
+
+  it('allows an assigned case officer to pause communications without decrypting PII', async () => {
+    const pausedAt = new Date('2026-11-01T00:00:00.000Z');
+    script.results.push(
+      [makePauseRow()],
+      [{ assigneeUserId: USER_ID }], // active assignees
+      [
+        makePauseRow({
+          communicationsPausedAt: pausedAt,
+          communicationsPausedByUserId: USER_ID,
+          communicationsPauseReason: 'family_request',
+        }),
+      ],
+    );
+    const paused = await runWithTenantContext(
+      tenantContext(['application:read-assigned', 'application:update-intake']),
+      () => pauseApplicationCommunications(APP_ID, { reason: 'family_request' }),
+    );
+    expect(paused.communicationsPauseReason).toBe('family_request');
+    expect(openApplicationRowsSpy).not.toHaveBeenCalled();
+    expect(script.audits).toHaveLength(1);
   });
 
   it('blocks sending correspondence while communications are paused', () => {

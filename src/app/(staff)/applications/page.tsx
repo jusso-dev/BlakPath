@@ -25,6 +25,10 @@ import {
 } from '@/lib/encryption/errors';
 import { handlePageError } from '@/lib/http/page-errors';
 import { withRequestTenant } from '@/lib/http/tenant-route';
+import {
+  APPLICANT_PORTAL_ROLE_SLUGS,
+  isApplicantOnlyRoleSet,
+} from '@/lib/permissions/roles';
 
 function first(value: string | string[] | undefined): string {
   return (Array.isArray(value) ? value[0] : value) ?? '';
@@ -69,6 +73,15 @@ export default async function ApplicationsPage({
   try {
     const loaded = await withRequestTenant(async (ctx) => {
       const mayCreate = ctx.permissions.has('application:create');
+      const hasApplicantRole = ctx.roles.some((slug) =>
+        (APPLICANT_PORTAL_ROLE_SLUGS as readonly string[]).includes(slug),
+      );
+      const mayListParticipants =
+        mayCreate &&
+        !isApplicantOnlyRoleSet(ctx.roles) &&
+        (!hasApplicantRole || ctx.permissions.has('application:update-intake')) &&
+        (ctx.permissions.has('application:read-any') ||
+          ctx.permissions.has('application:update-intake'));
       const mayExport = ctx.permissions.has('report:export');
       const mayAssign = ctx.permissions.has('application:assign');
       const mayManageAgenda = ctx.permissions.has('meeting:agenda-manage');
@@ -85,7 +98,7 @@ export default async function ApplicationsPage({
         meetingRows,
       ] = await Promise.all([
         listApplications(parsed.data),
-        mayCreate ? listApplicationParticipants() : Promise.resolve([]),
+        mayListParticipants ? listApplicationParticipants() : Promise.resolve([]),
         mayListAssignees
           ? listRegisterAssignees()
           : mayAssign

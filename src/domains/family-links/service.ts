@@ -107,8 +107,12 @@ async function openOne(
   return presentFamilyLink(expectRow(opened, 'family link'));
 }
 
+const FAMILY_LINK_UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 /** Load a live family link within the active tenant scope. */
 async function loadLink(id: string): Promise<FamilyLinkRow | null> {
+  if (!FAMILY_LINK_UUID_PATTERN.test(id)) return null;
   const scope = currentScope();
   const rows = await scope.db
     .select()
@@ -228,6 +232,8 @@ async function decideLink(
   requirePermission(subjectFromContext(ctx), 'family-link:approve');
 
   const input = decideFamilyLinkSchema.parse(rawInput);
+  // Enforce readability of the application before reading or deciding the link.
+  await getApplication(applicationId);
   const link = assertLinkOnApplication(await loadLink(linkId), applicationId);
   if (!canDecide(link.status as FamilyLinkStatus)) {
     throw new AuthorizationError('POLICY_DENIED', 'This link is already decided.');

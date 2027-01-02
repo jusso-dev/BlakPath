@@ -68,6 +68,66 @@ describe('application import', () => {
     expect(apps.createApplication).not.toHaveBeenCalled();
   });
 
+  it('refuses applicant roles and mixed roles without staff intake or read-any permissions', async () => {
+    const applicant = {
+      ...tenantContext(['application:create', 'application:read-own']),
+      roles: ['applicant'],
+    };
+    const representative = {
+      ...tenantContext(['application:create', 'application:read-own']),
+      roles: ['applicant-representative'],
+    };
+    const mixedAdminApplicant = {
+      ...tenantContext([
+        'application:create',
+        'application:read-own',
+        'membership:manage',
+      ]),
+      roles: ['organisation-admin', 'applicant'],
+    };
+    const mixedCommitteeApplicant = {
+      ...tenantContext([
+        'application:create',
+        'application:read-own',
+        'application:read-any',
+        'decision:vote',
+      ]),
+      roles: ['committee-member', 'applicant'],
+    };
+
+    for (const ctx of [
+      applicant,
+      representative,
+      mixedAdminApplicant,
+      mixedCommitteeApplicant,
+    ]) {
+      await expect(
+        runWithTenantContext(ctx, () =>
+          runApplicationImport({
+            rows: [{ applicantName: 'Ada Jones', externalReference: 'LEGACY-001' }],
+            dryRun: true,
+          }),
+        ),
+      ).rejects.toMatchObject({ code: 'POLICY_DENIED' });
+    }
+    expect(apps.createApplication).not.toHaveBeenCalled();
+    expect(audit.recordAudit).not.toHaveBeenCalled();
+
+    const mixedIntakeApplicant = {
+      ...tenantContext([
+        'application:create',
+        'application:read-own',
+        'application:update-intake',
+      ]),
+      roles: ['case-officer', 'applicant'],
+    };
+    const result = await runWithTenantContext(mixedIntakeApplicant, () =>
+      runApplicationImport({ rows: [row], dryRun: true }),
+    );
+    expect(result.dryRun).toBe(true);
+    expect(result.total).toBe(1);
+  });
+
   it('rejects an empty batch and a batch over 100 rows before writing', async () => {
     const run = (raw: unknown) =>
       runWithTenantContext(tenantContext(['application:create']), () =>

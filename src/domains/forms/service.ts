@@ -23,7 +23,11 @@ import {
 import { currentScope, scopeFor } from '@/db/tenant-db';
 import { expectRow } from '@/db/expect-row';
 import { recordAudit, type RecordAuditInput } from '@/domains/audit/service';
-import { createApplication, getApplication } from '@/domains/applications/service';
+import {
+  assertCanAccessApplication,
+  createApplication,
+  getApplication,
+} from '@/domains/applications/service';
 import {
   attachFormEvidenceToApplication,
   completeFormFileUpload,
@@ -36,6 +40,7 @@ import { env } from '@/lib/env';
 import { queueInvitationEmail } from '@/lib/email/queue';
 import { logger } from '@/lib/observability/logger';
 import {
+  hasPermission,
   requireAny,
   requirePermission,
   subjectFromContext,
@@ -150,20 +155,7 @@ export async function createForm(rawInput: CreateFormInput): Promise<FormRow> {
   const input = createFormSchema.parse(rawInput);
   const scope = currentScope();
   if (input.applicationId) {
-    const ownedRows = await scope.db
-      .select({ id: applications.id, organisationId: applications.organisationId })
-      .from(applications)
-      .where(
-        scope.where(
-          applications.organisationId,
-          eq(applications.id, input.applicationId),
-          isNull(applications.deletedAt),
-        ),
-      )
-      .limit(1);
-    if (!scope.assertOwned(ownedRows[0])) {
-      throw new AuthorizationError('POLICY_DENIED');
-    }
+    await assertCanAccessApplication(input.applicationId);
   }
   return scope.db.transaction(async (tx) => {
     const inserted = await tx
@@ -205,6 +197,9 @@ export async function updateForm(
   const input = updateFormSchema.parse(rawInput);
   const loaded = await loadFormClaim(formId);
   if (!loaded) throw new AuthorizationError('POLICY_DENIED');
+  if (loaded.row.applicationId) {
+    await assertCanAccessApplication(loaded.row.applicationId);
+  }
   const changed = 'Someone else changed this form after you opened it.';
   if (
     input.seenRevision !== undefined &&
@@ -260,6 +255,9 @@ async function setFormStatus(
   const loaded = await loadFormClaim(formId);
   if (!loaded) throw new AuthorizationError('POLICY_DENIED');
   const existing = loaded.row;
+  if (existing.applicationId) {
+    await assertCanAccessApplication(existing.applicationId);
+  }
 
   const scope = currentScope();
   await beforeConditionalWrite();
@@ -305,13 +303,29 @@ export function closeForm(formId: string): Promise<FormRow> {
 
 export async function listForms(): Promise<FormRow[]> {
   const ctx = requireTenantContext();
-  requireAny(subjectFromContext(ctx), FORM_MANAGE);
+  const subject = subjectFromContext(ctx);
+  requireAny(subject, FORM_MANAGE);
   const scope = currentScope();
-  return scope.db
+  const rows = await scope.db
     .select()
     .from(forms)
     .where(scope.where(forms.organisationId, isNull(forms.deletedAt)))
     .orderBy(desc(forms.createdAt));
+  if (hasPermission(subject, 'application:read-any')) return rows;
+  const permitted: FormRow[] = [];
+  for (const row of rows) {
+    if (!row.applicationId) {
+      permitted.push(row);
+      continue;
+    }
+    try {
+      await assertCanAccessApplication(row.applicationId);
+      permitted.push(row);
+    } catch (error) {
+      if (!(error instanceof AuthorizationError)) throw error;
+    }
+  }
+  return permitted;
 }
 
 export async function getForm(formId: string): Promise<FormRow> {
@@ -319,6 +333,9 @@ export async function getForm(formId: string): Promise<FormRow> {
   requireAny(subjectFromContext(ctx), FORM_MANAGE);
   const form = await loadForm(formId);
   if (!form) throw new AuthorizationError('POLICY_DENIED');
+  if (form.applicationId) {
+    await assertCanAccessApplication(form.applicationId);
+  }
   return form;
 }
 
@@ -336,6 +353,9 @@ export async function createInvitation(
   const input = createInvitationSchema.parse(rawInput);
   const form = await loadForm(formId);
   if (!form) throw new AuthorizationError('POLICY_DENIED');
+  if (form.applicationId) {
+    await assertCanAccessApplication(form.applicationId);
+  }
 
   const token = nanoid(36);
   const expiresAt = new Date(Date.now() + input.expiresInDays * 24 * 60 * 60 * 1000);
@@ -413,6 +433,7 @@ export async function revokeInvitation(
   const existingRows = await scope.db
     .select({
       id: formInvitations.id,
+      formId: formInvitations.formId,
       status: formInvitations.status,
       organisationId: formInvitations.organisationId,
     })
@@ -423,6 +444,10 @@ export async function revokeInvitation(
     .limit(1);
   const existing = scope.assertOwned(existingRows[0]);
   if (!existing) throw new AuthorizationError('POLICY_DENIED');
+  const form = await loadForm(existing.formId);
+  if (form?.applicationId) {
+    await assertCanAccessApplication(form.applicationId);
+  }
 
   await beforeConditionalWrite();
   const row = await scope.db.transaction(async (tx) => {
@@ -460,6 +485,11 @@ export async function listInvitations(formId: string): Promise<PublicFormInvitat
   const ctx = requireTenantContext();
   requireAny(subjectFromContext(ctx), FORM_MANAGE);
   if (!isUuid(formId)) throw new AuthorizationError('POLICY_DENIED');
+  const form = await loadForm(formId);
+  if (!form) return [];
+  if (form.applicationId) {
+    await assertCanAccessApplication(form.applicationId);
+  }
   const scope = currentScope();
   const rows = await scope.db
     .select()
@@ -473,8 +503,14 @@ export async function listInvitations(formId: string): Promise<PublicFormInvitat
 
 export async function listResponses(formId: string): Promise<FormResponseRow[]> {
   const ctx = requireTenantContext();
-  requireAny(subjectFromContext(ctx), FORM_MANAGE);
+  const subject = subjectFromContext(ctx);
+  requireAny(subject, FORM_MANAGE);
   if (!isUuid(formId)) throw new AuthorizationError('POLICY_DENIED');
+  const form = await loadForm(formId);
+  if (!form) return [];
+  if (form.applicationId) {
+    await assertCanAccessApplication(form.applicationId);
+  }
   const scope = currentScope();
   const rows = await scope.db
     .select()
@@ -487,6 +523,19 @@ export async function listResponses(formId: string): Promise<FormResponseRow[]> 
       ),
     )
     .orderBy(desc(formResponses.submittedAt));
+  if (!form.applicationId && !hasPermission(subject, 'application:read-any')) {
+    const permitted: FormResponseRow[] = [];
+    for (const row of rows) {
+      if (!row.applicationId) continue;
+      try {
+        await assertCanAccessApplication(row.applicationId);
+        permitted.push(row);
+      } catch (error) {
+        if (!(error instanceof AuthorizationError)) throw error;
+      }
+    }
+    return openFormResponses(scope.organisationId, permitted);
+  }
   return openFormResponses(scope.organisationId, rows);
 }
 
