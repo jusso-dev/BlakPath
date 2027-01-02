@@ -1,4 +1,5 @@
 import { desc, eq } from 'drizzle-orm';
+import { z } from 'zod';
 import { exportRequests } from '@/db/schema';
 import { currentScope } from '@/db/tenant-db';
 import { expectRow } from '@/db/expect-row';
@@ -24,6 +25,11 @@ import { requestExportSchema, type RequestExportInput } from './schemas';
  */
 
 export type ExportRequestRow = typeof exportRequests.$inferSelect;
+const uuidSchema = z.uuid();
+
+function isUuid(value: string): boolean {
+  return uuidSchema.safeParse(value).success;
+}
 
 /** Request an export. Requires `report:export`. */
 export async function requestExport(
@@ -108,6 +114,7 @@ export async function getExportDownloadUrl(
 ): Promise<{ url: string; expiresIn: number }> {
   const ctx = requireTenantContext();
   requirePermission(subjectFromContext(ctx), 'report:export');
+  if (!isUuid(id)) throw new AuthorizationError('POLICY_DENIED');
 
   const scope = currentScope();
   const rows = await scope.db
@@ -115,7 +122,7 @@ export async function getExportDownloadUrl(
     .from(exportRequests)
     .where(scope.where(exportRequests.organisationId, eq(exportRequests.id, id)))
     .limit(1);
-  const row = rows[0];
+  const row = scope.assertOwned(rows[0]);
   if (!row || row.status !== 'ready' || !row.objectKey) {
     throw new AuthorizationError('POLICY_DENIED');
   }

@@ -240,4 +240,55 @@ integration('room bookings', () => {
       reason: conflict,
     });
   });
+
+  it('refuses force: true on create and update when hard-block is enabled', async () => {
+    await blockDoubleBookings();
+    await book('Booked', '2027-02-05T00:00:00.000Z');
+    const other = await book('Other', '2027-02-05T06:00:00.000Z');
+
+    await expect(
+      book('Forced create', '2027-02-05T00:15:00.000Z', { force: true }),
+    ).rejects.toMatchObject(refused);
+
+    await expect(
+      run(() =>
+        runtime.calendar.updateCalendarEvent(other.event.id, {
+          startAt: new Date('2027-02-05T00:15:00.000Z'),
+          force: true,
+        }),
+      ),
+    ).rejects.toMatchObject(refused);
+  });
+
+  it('rejects linking a soft-deleted meeting and mutating attendees on a soft-deleted event', async () => {
+    const deletedMeetingId = randomUUID();
+    await runtime.db.insert(runtime.schema.meetings).values({
+      id: deletedMeetingId,
+      organisationId,
+      title: 'Archived sitting',
+      scheduledStart: new Date('2027-02-06T00:00:00.000Z'),
+      deletedAt: new Date(),
+    });
+    await expect(
+      book('Linked to deleted meeting', '2027-02-06T00:00:00.000Z', {
+        meetingId: deletedMeetingId,
+      }),
+    ).rejects.toMatchObject({ code: 'POLICY_DENIED' });
+
+    const { event } = await book('Short-lived event', '2027-02-07T00:00:00.000Z');
+    const attendee = await run(() =>
+      runtime.calendar.addAttendee(event.id, { email: 'guest@example.test' }),
+    );
+    await runtime.db
+      .update(runtime.schema.calendarEvents)
+      .set({ deletedAt: new Date() })
+      .where(eq(runtime.schema.calendarEvents.id, event.id));
+
+    await expect(
+      run(() => runtime.calendar.respondAttendee(attendee.id, 'accepted')),
+    ).rejects.toMatchObject({ code: 'POLICY_DENIED' });
+    await expect(
+      run(() => runtime.calendar.removeAttendee(attendee.id)),
+    ).rejects.toMatchObject({ code: 'POLICY_DENIED' });
+  });
 });

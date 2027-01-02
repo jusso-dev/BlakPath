@@ -145,11 +145,33 @@ integration('reminder sweep idempotency', () => {
       slug: `reminders-${organisationId.slice(0, 8)}`,
       status: 'active',
     });
-    await db.insert(schema.users).values({
-      id: userId,
-      name: 'Repeat Tester',
-      email: `repeat-${userId.slice(0, 8)}@example.test`,
-    });
+    const suspendedUserId = randomUUID();
+    await db.insert(schema.users).values([
+      {
+        id: userId,
+        name: 'Repeat Tester',
+        email: `repeat-${userId.slice(0, 8)}@example.test`,
+      },
+      {
+        id: suspendedUserId,
+        name: 'Suspended Attendee',
+        email: `suspended-${suspendedUserId.slice(0, 8)}@example.test`,
+      },
+    ]);
+    await db.insert(schema.memberships).values([
+      {
+        organisationId,
+        userId,
+        status: 'active',
+        emailNotifications: false,
+      },
+      {
+        organisationId,
+        userId: suspendedUserId,
+        status: 'suspended',
+        emailNotifications: true,
+      },
+    ]);
     const context = {
       organisationId,
       userId,
@@ -169,9 +191,10 @@ integration('reminder sweep idempotency', () => {
           ...(rrule ? { rrule } : {}),
         }),
       );
-      await db
-        .insert(schema.calendarEventAttendees)
-        .values({ organisationId, eventId: event.id, userId });
+      await db.insert(schema.calendarEventAttendees).values([
+        { organisationId, eventId: event.id, userId },
+        { organisationId, eventId: event.id, userId: suspendedUserId },
+      ]);
       await run(() => calendar.addReminder(event.id, { minutesBefore: 60 }));
       return event.id;
     }
@@ -202,6 +225,13 @@ integration('reminder sweep idempotency', () => {
       '8 February',
       '15 February',
     ]);
+
+    // Suspended attendees receive no calendar reminders.
+    const suspendedNotices = await db
+      .select({ id: schema.notifications.id })
+      .from(schema.notifications)
+      .where(eq(schema.notifications.userId, suspendedUserId));
+    expect(suspendedNotices).toHaveLength(0);
 
     // Someone who declines hears nothing more, unless they change their mind.
     const declined = await add(

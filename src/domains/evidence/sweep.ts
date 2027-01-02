@@ -1,4 +1,5 @@
-import { and, eq, isNull, lte, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, lte, sql } from 'drizzle-orm';
+import { z } from 'zod';
 import { evidence } from '@/db/schema';
 import { scopeFor } from '@/db/tenant-db';
 import { recordAudit } from '@/domains/audit/service';
@@ -35,6 +36,7 @@ import {
 
 const BATCH = 100;
 const DLQ_PAGE = 200;
+const uuidSchema = z.uuid();
 
 export interface EvidenceSweepInput {
   organisationId: string;
@@ -116,8 +118,29 @@ export async function sweepEvidenceScans(input: EvidenceSweepInput): Promise<Swe
     ];
   });
   const plan = planDlqRedrive(candidates, organisationId, inFlight);
+  const candidateIds = plan.enqueueEvidenceIds.filter(
+    (id) => uuidSchema.safeParse(id).success,
+  );
+  const liveQuarantinedIds = new Set<string>();
+  if (candidateIds.length > 0) {
+    const liveRows = await scope.db
+      .select({ id: evidence.id })
+      .from(evidence)
+      .where(
+        scope.where(
+          evidence.organisationId,
+          inArray(evidence.id, candidateIds),
+          eq(evidence.status, 'quarantined'),
+          isNull(evidence.deletedAt),
+        ),
+      );
+    for (const row of liveRows) {
+      liveQuarantinedIds.add(row.id);
+    }
+  }
   let redriven = 0;
   for (const evidenceId of plan.enqueueEvidenceIds) {
+    if (!liveQuarantinedIds.has(evidenceId)) continue;
     await auditScanRequeued(
       organisationId,
       correlationId,
@@ -224,8 +247,8 @@ export async function sweepEvidenceScans(input: EvidenceSweepInput): Promise<Swe
   let expired = 0;
   for (const row of stalePending) {
     if (!pendingUploadExpired(row.createdAt, now, pendingExpireMs)) continue;
-    await deleteQuarantineBestEffort(row.quarantineKey);
-    // The rejection and its audit commit or roll back together.
+    // Commit the pending -> rejected transition before deleting quarantine
+    // bytes so a concurrent completeUpload cannot lose its live upload object.
     const rejected = await scope.db.transaction(async (tx) => {
       const updated = await tx
         .update(evidence)
@@ -239,6 +262,7 @@ export async function sweepEvidenceScans(input: EvidenceSweepInput): Promise<Swe
             eq(evidence.organisationId, organisationId),
             eq(evidence.id, row.id),
             eq(evidence.status, 'pending'),
+            isNull(evidence.deletedAt),
           ),
         )
         .returning({ id: evidence.id });
@@ -260,7 +284,10 @@ export async function sweepEvidenceScans(input: EvidenceSweepInput): Promise<Swe
       );
       return true;
     });
-    if (rejected) expired += 1;
+    if (rejected) {
+      await deleteQuarantineBestEffort(row.quarantineKey);
+      expired += 1;
+    }
   }
 
   logger.info(

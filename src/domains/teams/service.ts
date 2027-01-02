@@ -196,8 +196,25 @@ export async function addTeamMember(raw: AddTeamMemberInput) {
           role: input.role ?? 'member',
         }),
       )
+      .onConflictDoNothing({
+        target: [teamMemberships.teamId, teamMemberships.userId],
+      })
       .returning();
-    const row = expectRow(inserted[0], 'team membership');
+    const row = inserted[0];
+    if (!row) {
+      const [existingRow] = await tx
+        .select()
+        .from(teamMemberships)
+        .where(
+          scope.where(
+            teamMemberships.organisationId,
+            eq(teamMemberships.teamId, input.teamId),
+            eq(teamMemberships.userId, input.userId),
+          ),
+        )
+        .limit(1);
+      return expectRow(existingRow, 'team membership');
+    }
     await recordAudit(
       {
         action: 'team.member_added',
@@ -261,6 +278,14 @@ export async function listTeamMembers(): Promise<TeamMemberView[]> {
     })
     .from(teamMemberships)
     .innerJoin(users, eq(users.id, teamMemberships.userId))
+    .innerJoin(
+      memberships,
+      and(
+        eq(memberships.organisationId, teamMemberships.organisationId),
+        eq(memberships.userId, teamMemberships.userId),
+        eq(memberships.status, 'active'),
+      ),
+    )
     .where(scope.where(teamMemberships.organisationId))
     .orderBy(asc(users.name));
 }
@@ -357,8 +382,25 @@ export async function addGroupMember(raw: AddGroupMemberInput) {
     const inserted = await tx
       .insert(groupMemberships)
       .values(scope.insertValues({ groupId: input.groupId, userId: input.userId }))
+      .onConflictDoNothing({
+        target: [groupMemberships.groupId, groupMemberships.userId],
+      })
       .returning();
-    const row = expectRow(inserted[0], 'group membership');
+    const row = inserted[0];
+    if (!row) {
+      const [existingRow] = await tx
+        .select()
+        .from(groupMemberships)
+        .where(
+          scope.where(
+            groupMemberships.organisationId,
+            eq(groupMemberships.groupId, input.groupId),
+            eq(groupMemberships.userId, input.userId),
+          ),
+        )
+        .limit(1);
+      return expectRow(existingRow, 'group membership');
+    }
     await recordAudit(
       {
         action: 'group.member_added',
@@ -418,6 +460,14 @@ export async function listGroupMembers(): Promise<GroupMemberView[]> {
     })
     .from(groupMemberships)
     .innerJoin(users, eq(users.id, groupMemberships.userId))
+    .innerJoin(
+      memberships,
+      and(
+        eq(memberships.organisationId, groupMemberships.organisationId),
+        eq(memberships.userId, groupMemberships.userId),
+        eq(memberships.status, 'active'),
+      ),
+    )
     .where(scope.where(groupMemberships.organisationId))
     .orderBy(asc(users.name));
 }
@@ -565,7 +615,13 @@ export async function assignClient(
     const updated = await tx
       .update(clients)
       .set({ assignedTeamId: input.assignedTeamId })
-      .where(scope.where(clients.organisationId, eq(clients.id, id)))
+      .where(
+        scope.where(
+          clients.organisationId,
+          eq(clients.id, id),
+          isNull(clients.deletedAt),
+        ),
+      )
       .returning();
     const assigned = updated[0];
     if (!assigned) throw new AuthorizationError('POLICY_DENIED');

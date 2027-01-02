@@ -203,4 +203,78 @@ integration('team scoping', () => {
       teams.removeGroupMember({ groupId: group.id, userId: memberUserId }),
     );
   });
+
+  it('handles concurrent member adds idempotently, excludes inactive members from lists, and rejects soft-deleted clients', async () => {
+    const { tenancy, teams, schema, db } = runtime;
+    const run = <T>(ctx: TenantContext, fn: () => Promise<T>) =>
+      tenancy.runWithTenantContext(ctx, fn);
+
+    const team = await run(admin, () =>
+      teams.createTeam({ slug: `conc-${randomUUID().slice(0, 8)}`, name: 'Concurrent' }),
+    );
+    const group = await run(admin, () =>
+      teams.createGroup({
+        slug: `conc-g-${randomUUID().slice(0, 8)}`,
+        name: 'Concurrent group',
+      }),
+    );
+
+    const [t1, t2] = await Promise.all([
+      run(admin, () => teams.addTeamMember({ teamId: team.id, userId: memberUserId })),
+      run(admin, () => teams.addTeamMember({ teamId: team.id, userId: memberUserId })),
+    ]);
+    expect(t1.id).toBe(t2.id);
+
+    const [g1, g2] = await Promise.all([
+      run(admin, () => teams.addGroupMember({ groupId: group.id, userId: memberUserId })),
+      run(admin, () => teams.addGroupMember({ groupId: group.id, userId: memberUserId })),
+    ]);
+    expect(g1.id).toBe(g2.id);
+
+    expect(
+      (await run(admin, () => teams.listTeamMembers()))
+        .filter((m) => m.teamId === team.id)
+        .map((m) => m.userId),
+    ).toEqual([memberUserId]);
+    expect(
+      (await run(admin, () => teams.listGroupMembers()))
+        .filter((m) => m.groupId === group.id)
+        .map((m) => m.userId),
+    ).toEqual([memberUserId]);
+
+    // Suspending the user's org membership excludes them from team/group member lists.
+    await db
+      .update(schema.memberships)
+      .set({ status: 'suspended' })
+      .where(eq(schema.memberships.userId, memberUserId));
+    try {
+      expect(
+        (await run(admin, () => teams.listTeamMembers())).filter(
+          (m) => m.teamId === team.id,
+        ),
+      ).toEqual([]);
+      expect(
+        (await run(admin, () => teams.listGroupMembers())).filter(
+          (m) => m.groupId === group.id,
+        ),
+      ).toEqual([]);
+    } finally {
+      await db
+        .update(schema.memberships)
+        .set({ status: 'active' })
+        .where(eq(schema.memberships.userId, memberUserId));
+    }
+
+    // Soft-deleted clients cannot be reassigned to a team.
+    const client = await run(admin, () =>
+      teams.createClient({ displayName: 'Soft-deleted client' }),
+    );
+    await db
+      .update(schema.clients)
+      .set({ deletedAt: new Date() })
+      .where(eq(schema.clients.id, client.id));
+    await expect(
+      run(admin, () => teams.assignClient(client.id, { assignedTeamId: team.id })),
+    ).rejects.toMatchObject({ code: 'POLICY_DENIED' });
+  });
 });
