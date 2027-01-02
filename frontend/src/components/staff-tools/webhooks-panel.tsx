@@ -28,6 +28,7 @@ const EVENT_OPTIONS = [
   { value: 'application.submitted', label: 'Application submitted' },
   { value: 'decision.finalised', label: 'Decision finalised' },
   { value: 'certificate.signed', label: 'Certificate signed' },
+  { value: 'certificate.revoked', label: 'Certificate revoked' },
   { value: 'form.response_submitted', label: 'Form response submitted' },
   { value: 'evidence.scan_infected', label: 'Evidence scan found a threat' },
 ] as const;

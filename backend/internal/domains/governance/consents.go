@@ -127,13 +127,15 @@ func (h *Handler) refuseForeignConsentSubject(ctx context.Context, tc *db.Tenant
 		return nil
 	}
 	reason := "consent.subject_not_self"
-	_, _ = audit.RecordAudit(ctx, h.pool, audit.EventInput{
-		Action:       action,
-		ResourceType: "consent",
-		ResourceID:   resourceID,
-		Result:       audit.ResultDenied,
-		Reason:       &reason,
-	})
+	if h.pool != nil {
+		_, _ = audit.RecordAudit(ctx, h.pool, audit.EventInput{
+			Action:       action,
+			ResourceType: "consent",
+			ResourceID:   resourceID,
+			Result:       audit.ResultDenied,
+			Reason:       &reason,
+		})
+	}
 	return db.ErrForbidden()
 }
 
@@ -169,27 +171,26 @@ func (h *Handler) assertTenantClient(ctx context.Context, scope *db.TenantScope,
 }
 
 func extractConsentWordingMeta(raw []byte) (version *string, digest *string, snapshotPlain *string) {
-	if len(raw) == 0 || string(raw) == "null" {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return nil, nil, nil
 	}
-	snap := string(raw)
+	snap := string(trimmed)
 	snapshotPlain = &snap
 
 	var obj map[string]any
-	if err := json.Unmarshal(raw, &obj); err == nil && obj != nil {
+	if err := json.Unmarshal(trimmed, &obj); err == nil && obj != nil {
 		if rv, ok := obj["version"]; ok && rv != nil {
 			switch v := rv.(type) {
 			case string:
 				t := strings.TrimSpace(v)
 				if t != "" {
-					if len(t) > 40 {
-						t = t[:40]
+					if runes := []rune(t); len(runes) > 40 {
+						t = string(runes[:40])
 					}
 					version = &t
 				}
 			case float64:
-				s := strings.TrimSpace(string(raw))
-				_ = s
 				if b, err := json.Marshal(v); err == nil {
 					vs := string(b)
 					version = &vs
@@ -215,7 +216,12 @@ func extractConsentWordingMeta(raw []byte) (version *string, digest *string, sna
 			return version, &hexStr, snapshotPlain
 		}
 	}
-	sum := sha256.Sum256(raw)
+	hashInput := trimmed
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, trimmed); err == nil {
+		hashInput = compact.Bytes()
+	}
+	sum := sha256.Sum256(hashInput)
 	hexStr := hex.EncodeToString(sum[:])
 	return version, &hexStr, snapshotPlain
 }
@@ -426,17 +432,17 @@ func (h *Handler) handleRecordConsent(w http.ResponseWriter, r *http.Request) {
 		middleware.WriteError(w, r, db.ErrValidation())
 		return
 	}
-	hasSubject := body.SubjectUserID != nil && *body.SubjectUserID != ""
-	hasClient := body.ClientID != nil && *body.ClientID != ""
+	if body.SubjectUserID != nil && !db.IsUUID(*body.SubjectUserID) {
+		middleware.WriteError(w, r, db.ErrValidation())
+		return
+	}
+	if body.ClientID != nil && !db.IsUUID(*body.ClientID) {
+		middleware.WriteError(w, r, db.ErrValidation())
+		return
+	}
+	hasSubject := body.SubjectUserID != nil
+	hasClient := body.ClientID != nil
 	if !hasSubject && !hasClient {
-		middleware.WriteError(w, r, db.ErrValidation())
-		return
-	}
-	if hasSubject && !db.IsUUID(*body.SubjectUserID) {
-		middleware.WriteError(w, r, db.ErrValidation())
-		return
-	}
-	if hasClient && !db.IsUUID(*body.ClientID) {
 		middleware.WriteError(w, r, db.ErrValidation())
 		return
 	}
@@ -690,6 +696,10 @@ func (h *Handler) handleWithdrawConsent(w http.ResponseWriter, r *http.Request) 
 		revokedRepIDs = append(revokedRepIDs, repID)
 	}
 	repRows.Close()
+	if err := repRows.Err(); err != nil {
+		middleware.WriteError(w, r, err)
+		return
+	}
 
 	if _, err := audit.RecordAudit(ctx, tx, audit.EventInput{
 		Action:       "consent.withdrawn",
@@ -782,12 +792,14 @@ func (h *Handler) handleRequestRepresentative(w http.ResponseWriter, r *http.Req
 	}
 	if isApplicantOnlyRoleSet(tc.Roles) && body.SubjectUserID != tc.UserID {
 		reason := "representative.subject_not_self"
-		_, _ = audit.RecordAudit(ctx, h.pool, audit.EventInput{
-			Action:       "representative.requested",
-			ResourceType: "representative_authorisation",
-			Result:       audit.ResultDenied,
-			Reason:       &reason,
-		})
+		if h.pool != nil {
+			_, _ = audit.RecordAudit(ctx, h.pool, audit.EventInput{
+				Action:       "representative.requested",
+				ResourceType: "representative_authorisation",
+				Result:       audit.ResultDenied,
+				Reason:       &reason,
+			})
+		}
 		middleware.WriteError(w, r, db.ErrForbidden())
 		return
 	}

@@ -61,6 +61,15 @@ var (
 	}()
 )
 
+// Evidence scan lifecycle statuses.
+const (
+	EvidenceStatusPending     = "pending"
+	EvidenceStatusQuarantined = "quarantined"
+	EvidenceStatusClean       = "clean"
+	EvidenceStatusInfected    = "infected"
+	EvidenceStatusRejected    = "rejected"
+)
+
 // IsAllowedContentType reports whether ct is on the evidence upload allowlist.
 func IsAllowedContentType(ct string) bool {
 	return AllowedContentTypes[ct]
@@ -68,7 +77,106 @@ func IsAllowedContentType(ct string) bool {
 
 // IsServableEvidence reports whether an evidence status may be downloaded (`clean` only).
 func IsServableEvidence(status string) bool {
-	return status == "clean"
+	return status == EvidenceStatusClean
+}
+
+// IsTerminalEvidenceStatus reports whether status is a settled terminal scan state
+// (`infected`, `clean`, or `rejected`) that must never be overwritten by a late
+// or duplicate scan callback.
+func IsTerminalEvidenceStatus(status string) bool {
+	switch status {
+	case EvidenceStatusInfected, EvidenceStatusClean, EvidenceStatusRejected:
+		return true
+	default:
+		return false
+	}
+}
+
+// CanSettleEvidenceScan reports whether an evidence row in currentStatus may
+// transition to targetStatus via a scan settle callback. Only `quarantined`
+// rows may settle; terminal rows (especially `infected`) can NEVER be
+// overwritten to `rejected` or `clean`.
+func CanSettleEvidenceScan(currentStatus, targetStatus string) bool {
+	if currentStatus != EvidenceStatusQuarantined {
+		return false
+	}
+	return IsTerminalEvidenceStatus(targetStatus)
+}
+
+// EvidenceScanSettleInput describes the scan verdict applied when settling a
+// quarantined evidence row.
+type EvidenceScanSettleInput struct {
+	Status              string
+	EvidenceKey         *string
+	DetectedContentType *string
+	SHA256              *string
+	ScanResult          *string
+	ScanSignature       *string
+	ScannedAt           time.Time
+}
+
+type evidenceRowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// SettleEvidenceScan atomically transitions an evidence row from `quarantined`
+// to a terminal scan status (`infected`, `clean`, or `rejected`).
+// Because the SQL predicate requires `status = 'quarantined'`, a late or
+// duplicate callback can NEVER overwrite an `infected` row to `rejected` or
+// `clean` (or alter any other already-settled row). Returns (ev, true, nil) on
+// a transition, or (nil, false, nil) if the row was already settled or missing.
+func SettleEvidenceScan(ctx context.Context, q evidenceRowQuerier, orgID, evidenceID string, input EvidenceScanSettleInput) (*Evidence, bool, error) {
+	if !db.IsUUID(orgID) || !db.IsUUID(evidenceID) {
+		return nil, false, db.ErrInvalidRequest()
+	}
+	if !IsTerminalEvidenceStatus(input.Status) {
+		return nil, false, db.ErrInvalidRequest()
+	}
+	if input.Status == EvidenceStatusClean && (input.EvidenceKey == nil || strings.TrimSpace(*input.EvidenceKey) == "") {
+		return nil, false, db.ErrInvalidRequest()
+	}
+	scannedAt := input.ScannedAt
+	if scannedAt.IsZero() {
+		scannedAt = time.Now().UTC()
+	}
+	scanResult := input.ScanResult
+	if scanResult == nil {
+		s := input.Status
+		scanResult = &s
+	}
+
+	ev, err := scanEvidence(q.QueryRow(ctx,
+		`UPDATE evidence
+		 SET status = $1,
+		     evidence_key = COALESCE($2, evidence_key),
+		     detected_content_type = COALESCE($3, detected_content_type),
+		     sha256 = COALESCE($4, sha256),
+		     scan_result = $5,
+		     scan_signature = COALESCE($6, scan_signature),
+		     scanned_at = $7,
+		     updated_at = $7
+		 WHERE organisation_id = $8
+		   AND id = $9
+		   AND status = 'quarantined'
+		   AND deleted_at IS NULL
+		 RETURNING `+evidenceSelectCols,
+		input.Status,
+		input.EvidenceKey,
+		input.DetectedContentType,
+		input.SHA256,
+		scanResult,
+		input.ScanSignature,
+		scannedAt,
+		orgID,
+		evidenceID,
+	))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return ev, true, nil
 }
 
 // Evidence represents a row from the `evidence` table.

@@ -86,10 +86,15 @@ func ValidateCreateWebhookInput(ctx context.Context, in CreateWebhookInput, deny
 		return "", nil, db.ErrValidation()
 	}
 	events := make([]string, 0, len(in.Events))
+	seen := make(map[string]struct{}, len(in.Events))
 	for _, ev := range in.Events {
 		if !IsWebhookEvent(ev) {
 			return "", nil, db.ErrValidation()
 		}
+		if _, dup := seen[ev]; dup {
+			continue
+		}
+		seen[ev] = struct{}{}
 		events = append(events, ev)
 	}
 	if _, err := AssertPublicHTTPSDestination(ctx, rawURL, denyCIDRs, resolver); err != nil {

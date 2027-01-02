@@ -7,7 +7,8 @@ the same on your machine as in `ap-southeast-2`.
 
 ## Prerequisites
 
-- **Node.js** `24.22.2` (see `.nvmrc`; engines require `>= 24.22.2`)
+- **Go** `1.26.0` (see `backend/go.mod`)
+- **Node.js** `24.24.0` (see `.nvmrc`; engines require `>= 24.24.0`)
 - **pnpm** `9` (`packageManager: pnpm@9.12.0`) — `corepack enable` will pin it
 - **Docker** + **Docker Compose** (for Postgres, Redis, MinIO, ClamAV, Mailpit)
 - **OpenSSL** (to generate secrets)
@@ -111,12 +112,19 @@ mapper handles DB naming (`casing: 'snake_case'`).
 
 ## Running the app
 
-Run the web app and the background worker in separate shells:
+Build the Vite React 19 SPA and Go binaries, then run the Go server and worker
+in separate shells:
 
 ```bash
-pnpm dev            # Next.js app  → http://localhost:3000
-pnpm worker:dev     # BullMQ worker (watch mode)
+pnpm --dir frontend build
+(cd backend && go build -o bin/blakpath-server ./cmd/server && go build -o bin/blakpath-worker ./cmd/worker)
+
+./backend/bin/blakpath-server   # Go HTTP/SPA server → http://localhost:3000
+./backend/bin/blakpath-worker   # Go Asynq background worker
 ```
+
+For hot-reload frontend work, run `pnpm --dir frontend dev` alongside
+`./backend/bin/blakpath-server`.
 
 The worker handles evidence scanning, email, audit-integrity verification and
 retention jobs (`docs/architecture.md`). For end-to-end flows that touch evidence

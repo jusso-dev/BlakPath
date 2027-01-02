@@ -24,6 +24,7 @@ import (
 	"github.com/jusso-dev/BlakPath/backend/internal/config"
 	"github.com/jusso-dev/BlakPath/backend/internal/crypto"
 	"github.com/jusso-dev/BlakPath/backend/internal/db"
+	"github.com/jusso-dev/BlakPath/backend/internal/domains/applications"
 	"github.com/jusso-dev/BlakPath/backend/internal/domains/integrations"
 	"github.com/jusso-dev/BlakPath/backend/internal/email"
 	"github.com/jusso-dev/BlakPath/backend/internal/storage"
@@ -179,6 +180,7 @@ func (p *Processor) ServeMux() *asynq.ServeMux {
 	mux.HandleFunc(TaskRetentionSweep, p.handleRetentionSweep)
 	mux.HandleFunc(TaskExportGenerate, p.handleExportGenerate)
 	mux.HandleFunc(TaskExportSweep, p.handleExportSweep)
+	mux.HandleFunc(TaskImportApplications, p.handleImportApplications)
 	mux.HandleFunc(TaskWebhookDeliver, p.handleWebhookDeliver)
 	mux.HandleFunc(TaskWebhookSweep, p.handleWebhookSweep)
 	mux.HandleFunc(TaskReminderSweep, p.handleReminderSweep)
@@ -2111,4 +2113,27 @@ func (p *Processor) handleAuthEmailReset(ctx context.Context, task *asynq.Task) 
 		Subject: tmpl.Subject,
 		Text:    tmpl.Text,
 	})
+}
+
+// ---------------------------------------------------------------------------
+// 13. Legacy application import (chunked, idempotent, tenant-encrypted staging)
+// ---------------------------------------------------------------------------
+
+func (p *Processor) handleImportApplications(ctx context.Context, task *asynq.Task) error {
+	var payload ImportApplicationsPayload
+	if err := json.Unmarshal(task.Payload(), &payload); err != nil || payload.ImportJobID == "" {
+		return nil
+	}
+	if p.pool == nil || p.crypto == nil {
+		return errors.New("import worker dependencies unavailable")
+	}
+	return applications.ProcessImportJob(
+		ctx,
+		p.pool,
+		p.crypto,
+		payload.OrganisationID,
+		payload.ImportJobID,
+		payload.CorrelationID,
+		p.now,
+	)
 }

@@ -1,11 +1,13 @@
 # Architecture
 
-BlakPath is a **modular monolith** built on Next.js 16 (App Router + React
-Server Components) with a single companion **background worker** process. One
-deployable web application holds the whole domain, split into clearly bounded
-modules that talk to each other through typed service functions rather than over
-the network. This keeps operations simple for the size of the problem while
-still enforcing strong internal boundaries — every module goes through the same
+BlakPath is a **modular monolith** built on a **Go 1.26** HTTP/API server
+(`chi/v5`, `pgx/v5`) serving a **Vite + React 19** single-page application
+(`frontend/`), paired with a single companion **Go Asynq background worker**
+process (`backend/cmd/worker`). One deployable web binary holds the whole
+domain, split into clearly bounded Go packages (`backend/internal/domains/*`)
+that talk to each other through typed service functions rather than over the
+network. This keeps operations simple for the size of the problem while still
+enforcing strong internal boundaries — every module goes through the same
 tenancy, authorisation and audit gates.
 
 > Reminder that shapes every module below: **BlakPath never determines
@@ -63,8 +65,8 @@ flowchart TB
   operator["BlakPath platform operator<br/>(support; no standing tenant access)"]
 
   subgraph blakpath["BlakPath platform (ap-southeast-2)"]
-    web["Next.js web app<br/>(RSC + route handlers + server actions)"]
-    worker["Background worker<br/>(BullMQ)"]
+    web["Go HTTP/SPA server<br/>(chi API + Vite React 19 SPA)"]
+    worker["Go background worker<br/>(Asynq + Redis heartbeat)"]
   end
 
   pg[("PostgreSQL<br/>tenant + platform data")]
@@ -96,21 +98,21 @@ break-glass flow (`break_glass_requests` in `src/db/schema/audit.ts`).
 
 ```mermaid
 flowchart LR
-  subgraph app["Next.js app process"]
-    routes["Route handlers /<br/>Server Actions /<br/>RSC"]
-    tctx["Tenant context boundary<br/>(runWithTenantContext)"]
-    authz["Authorisation<br/>(permission checks)"]
-    domain["Domain services<br/>(business logic)"]
-    tdb["Tenant-scoped DB access<br/>(scopeFor / currentScope)"]
+  subgraph app["Go server process (cmd/server)"]
+    routes["chi HTTP handlers &<br/>nonce-injected SPA"]
+    tctx["Tenant context boundary<br/>(RequireTenant middleware)"]
+    authz["Authorisation<br/>(permission & SoD checks)"]
+    domain["Domain packages<br/>(backend/internal/domains/*)"]
+    tdb["Tenant-scoped DB access<br/>(db.TenantScope)"]
     audit["Audit writer<br/>(hash-chained)"]
   end
 
-  subgraph wproc["Worker process"]
-    queues["Queue consumers<br/>(BullMQ)"]
-    jobs["Jobs: scan, email,<br/>integrity verify, retention"]
+  subgraph wproc["Go worker process (cmd/worker)"]
+    queues["Queue consumers<br/>(Asynq)"]
+    jobs["Jobs: scan, email, import,<br/>integrity verify, retention"]
   end
 
-  db[("Drizzle / postgres-js")]
+  db[("pgx/v5 (SimpleProtocol)")]
 
   routes --> tctx --> authz --> domain
   domain --> tdb --> db

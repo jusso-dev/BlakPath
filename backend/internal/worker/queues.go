@@ -17,7 +17,7 @@ import (
 	"github.com/jusso-dev/BlakPath/backend/internal/db"
 )
 
-// All 13 BlakPath Asynq queues (12 operational queues + DLQ tracking queue).
+// All 14 BlakPath Asynq queues (13 operational queues + DLQ tracking queue).
 const (
 	QueueMalwareScan        = "malware-scan"
 	QueueEmail              = "email"
@@ -25,6 +25,7 @@ const (
 	QueueAuditVerify        = "audit-verify"
 	QueueRetention          = "retention"
 	QueueExport             = "export"
+	QueueImport             = "import"
 	QueueWebhook            = "webhook"
 	QueueReminder           = "reminder"
 	QueueEncryptionBackfill = "encryption-backfill"
@@ -34,7 +35,7 @@ const (
 	QueueMalwareScanDLQ     = "malware-scan-dlq"
 )
 
-// AllQueues lists all 13 registered queues in stable priority order.
+// AllQueues lists all 14 registered queues in stable priority order.
 var AllQueues = []string{
 	QueueAuthEmail,
 	QueueEmail,
@@ -42,6 +43,7 @@ var AllQueues = []string{
 	QueueMalwareScan,
 	QueueWebhook,
 	QueueExport,
+	QueueImport,
 	QueueReminder,
 	QueueKeyHealth,
 	QueueKeyRewrap,
@@ -51,7 +53,7 @@ var AllQueues = []string{
 	QueueMalwareScanDLQ,
 }
 
-// DefaultQueueWeights returns the Asynq queue priority map covering all 13 queues.
+// DefaultQueueWeights returns the Asynq queue priority map covering all 14 queues.
 func DefaultQueueWeights() map[string]int {
 	return map[string]int{
 		QueueAuthEmail:          6,
@@ -60,6 +62,7 @@ func DefaultQueueWeights() map[string]int {
 		QueueMalwareScan:        5,
 		QueueWebhook:            4,
 		QueueExport:             3,
+		QueueImport:             3,
 		QueueReminder:           3,
 		QueueKeyHealth:          5,
 		QueueKeyRewrap:          2,
@@ -83,6 +86,7 @@ const (
 	TaskRetentionSweep     = "retention:sweep"
 	TaskExportGenerate     = "export:generate"
 	TaskExportSweep        = "export:sweep"
+	TaskImportApplications = "import:applications"
 	TaskWebhookDeliver     = "webhook:deliver"
 	TaskWebhookSweep       = "webhook:sweep"
 	TaskReminderSweep      = "reminder:sweep"
@@ -111,6 +115,7 @@ var TaskQueue = map[string]string{
 	TaskRetentionSweep:     QueueRetention,
 	TaskExportGenerate:     QueueExport,
 	TaskExportSweep:        QueueExport,
+	TaskImportApplications: QueueImport,
 	TaskWebhookDeliver:     QueueWebhook,
 	TaskWebhookSweep:       QueueWebhook,
 	TaskReminderSweep:      QueueReminder,
@@ -177,6 +182,13 @@ type ExportPayload struct {
 	OrganisationID  string `json:"organisationId"`
 	CorrelationID   string `json:"correlationId"`
 	ExportRequestID string `json:"exportRequestId"`
+}
+
+// ImportApplicationsPayload identifies one tenant import_jobs row by ID only.
+type ImportApplicationsPayload struct {
+	OrganisationID string `json:"organisationId"`
+	CorrelationID  string `json:"correlationId"`
+	ImportJobID    string `json:"importJobId"`
 }
 
 // WebhookPayload triggers signed HTTPS delivery for one webhook_deliveries row.
@@ -347,6 +359,19 @@ func (e *Enqueuer) EnqueueExportGenerate(ctx context.Context, orgID, exportReque
 		CorrelationID:   correlationID,
 		ExportRequestID: exportRequestID,
 	}, asynq.MaxRetry(3), asynq.TaskID("export-"+exportRequestID))
+	return err
+}
+
+// EnqueueApplicationImport enqueues an IDs-only legacy application import job.
+func (e *Enqueuer) EnqueueApplicationImport(ctx context.Context, orgID, importJobID, correlationID string) error {
+	if correlationID == "" {
+		correlationID = db.NewUUIDv7()
+	}
+	_, err := e.EnqueueTenantTask(ctx, QueueImport, TaskImportApplications, ImportApplicationsPayload{
+		OrganisationID: orgID,
+		CorrelationID:  correlationID,
+		ImportJobID:    importJobID,
+	}, asynq.MaxRetry(3), asynq.TaskID("import-"+importJobID))
 	return err
 }
 

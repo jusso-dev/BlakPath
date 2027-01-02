@@ -25,11 +25,11 @@ strict tenant isolation and Australian data residency.
 
 All README images are in the gallery below, which is collapsed by default so
 the README stays easy to scan. The gallery is exhaustive: it contains every
-image currently stored in `docs/screenshots`, including the analytics dashboard
-with its workload indicators and activity charts.
+image currently stored in `docs/screenshots`, captured directly from the Go
+HTTP/SPA server and Vite React 19 interface.
 
 <details>
-<summary>Open all 8 screenshots, including the analytics dashboard</summary>
+<summary>Open all 9 screenshots, including the analytics dashboard and applications register</summary>
 
 ### Screenshot index
 
@@ -37,10 +37,11 @@ with its workload indicators and activity charts.
 2. Staff sign-in page
 3. Organisation picker
 4. Staff dashboard
-5. Work board
-6. Forms
-7. Committee meetings
-8. Account security
+5. Applications register
+6. Work board
+7. Forms
+8. Committee meetings
+9. Account security
 
 ### Public entry
 
@@ -53,6 +54,8 @@ with its workload indicators and activity charts.
 ![BlakPath organisation picker](docs/screenshots/organisation-picker.png)
 
 ![BlakPath dashboard](docs/screenshots/dashboard.png)
+
+![BlakPath applications register](docs/screenshots/applications.png)
 
 ![BlakPath work board](docs/screenshots/work-board.png)
 
@@ -69,11 +72,11 @@ with its workload indicators and activity charts.
 The staff workspace is designed for people who should not need to understand
 the platform's underlying systems to use it.
 
-- The top navigation takes staff directly to the dashboard, work board,
-  meetings, forms and account settings.
-- Organisation tools (reports, imports, consents, representatives, API keys,
-  webhooks, single sign-on and retention) appear only when the person's role
-  includes that task.
+- The top navigation takes staff directly to the dashboard, applications, work
+  board, meetings, forms and account settings.
+- Organisation tools (reports, imports, consents, rights requests,
+  representatives, API keys, webhooks, single sign-on and retention) appear
+  only when the person's role includes that task.
 - The dashboard starts with clear counts and visual workload charts, then
   highlights items that need attention.
 - The work board has an **Add task** action and accepts drops into every column,
@@ -119,24 +122,33 @@ read as the software making an identity determination, it does not ship.
 
 ## Tech stack
 
-- **Next.js 16** (App Router, React Server Components) + **TypeScript** (strict)
-- **Drizzle ORM** (`drizzle-orm/postgres-js`, snake_case) over **PostgreSQL**
-- **Better Auth** (email/password, passkeys, TOTP, recovery codes)
-- **BullMQ + ioredis** for background work; **Redis** for ephemeral state
-- **@aws-sdk/client-s3** for object storage (MinIO locally, S3 `ap-southeast-2`
-  in production); **ClamAV** for malware scanning
-- **Zod** for validation, **pino** for logging, **uuidv7** for identifiers
-- **Tailwind v4** (`@tailwindcss/postcss`)
-- **pnpm** package manager
+- **Backend API, SPA Server & Worker:** **Go 1.26** (`chi/v5`, `pgx/v5` with
+  RDS-Proxy-safe `SimpleProtocol`, `hibiken/asynq` over Redis, `go-webauthn`,
+  `aws-sdk-go-v2`, `gopdf`, `slog` JSON logging)
+- **Frontend SPA:** **Vite 6** + **React 19** + **React Router v7** +
+  **TypeScript** (strict) + **Tailwind CSS v4** (`@tailwindcss/vite`) + Radix UI
+  - Zod v4 (`jitless: true` for strict nonce CSP)
+- **Database & Migrations:** **PostgreSQL 16** (74-table schema managed via
+  Drizzle SQL migrations in `src/db/migrations/` and seeds in `src/db/seeds/`)
+- **Authentication & Crypto:** Argon2id PHC password hashing, WebAuthn passkeys,
+  TOTP & recovery codes, step-up re-authentication, per-org Entra ID OIDC SSO,
+  SCIM 2.0, AES-256-GCM per-tenant KMS envelope encryption (`blakpath-aad-v2`),
+  and offline-verifiable signed CoA certificates
+- **Storage & Scanning:** S3-compatible object storage (MinIO/Silo locally, AWS
+  S3 `ap-southeast-2` in production) + **ClamAV** (`zINSTREAM` malware scanning)
+- **Testing:** Go `go test -race`, Vitest (frontend & repo invariant suites),
+  and Playwright E2E + WCAG 2.2 AA axe checks across all 11 system roles
 
 ## Quickstart
 
-Prerequisites: Node `24.22.2` (`.nvmrc`), `pnpm 9`, Docker + Docker Compose. Full detail
-in [`docs/local-development.md`](docs/local-development.md).
+Prerequisites: **Go 1.26** (`backend/go.mod`), **Node 24.24.0** (`.nvmrc`),
+**pnpm 9** (`9.12.0`), Docker + Docker Compose. Full detail in
+[`docs/local-development.md`](docs/local-development.md).
 
 ```bash
-# 1. Install dependencies
+# 1. Install Node dependencies (root tooling/migrations + Vite SPA)
 pnpm install
+pnpm --dir frontend install
 
 # 2. Create your local environment file
 cp .env.example .env
@@ -145,42 +157,47 @@ cp .env.example .env
 #    Dev envelope encryption uses the local provider. No master key required.
 
 # 3. Start local infrastructure (Postgres, Redis, MinIO, ClamAV, Mailpit)
-docker compose up -d
+docker compose up -d postgres redis minio minio-init mailpit clamav
 
-# 4. Apply database migrations
-pnpm db:migrate
-
-# 5. Seed baseline data (permission catalogue, system roles, dev org/user)
+# 4. Apply database migrations & seed baseline data
 #    Developer accounts need ALLOW_DEV_SEED=1 and a loopback DATABASE_URL.
+pnpm db:migrate
 pnpm db:seed
 
-# 6. Run the app (and, in another shell, the background worker)
-pnpm dev
-pnpm worker:dev
+# 5. Build the Vite SPA and Go server / worker binaries
+pnpm --dir frontend build
+(cd backend && go build -o bin/blakpath-server ./cmd/server && go build -o bin/blakpath-worker ./cmd/worker)
+
+# 6. Run the Go server (serves API + SPA) and Go background worker
+./backend/bin/blakpath-server
+./backend/bin/blakpath-worker
 ```
 
-The app runs at <http://localhost:3000>.
+The app runs at <http://localhost:3000>. For hot-reload frontend development,
+run `pnpm --dir frontend dev` alongside `./backend/bin/blakpath-server`.
 
 ## Common commands
 
-| Command               | Purpose                                       |
-| --------------------- | --------------------------------------------- |
-| `pnpm dev`            | Run the Next.js app in development            |
-| `pnpm worker:dev`     | Run the BullMQ background worker (watch mode) |
-| `pnpm typecheck`      | `tsc --noEmit` (strict)                       |
-| `pnpm lint`           | ESLint; any warning fails                     |
-| `pnpm test`           | Unit + integration tests (Vitest)             |
-| `pnpm test:e2e`       | End-to-end tests (Playwright)                 |
-| `pnpm test:e2e:smoke` | Smoke a running production image (staging)    |
-| `pnpm test:live`      | Full live-service Playwright verification     |
-| `pnpm test:restore`   | Backup, restore and recovery verification     |
-| `pnpm release:check`  | Validate production configuration and roles   |
-| `pnpm screenshot`     | Refresh the README screenshot gallery         |
-| `pnpm db:generate`    | Generate a migration from schema changes      |
-| `pnpm db:migrate`     | Apply migrations                              |
-| `pnpm db:studio`      | Open Drizzle Studio                           |
-| `pnpm db:seed`        | Seed baseline data                            |
-| `pnpm org:provision`  | Provision an organisation (operator command)  |
+| Command                                                        | Purpose                                                    |
+| -------------------------------------------------------------- | ---------------------------------------------------------- |
+| `(cd backend && go test -race -count=1 ./...)`                 | Run all Go backend and worker tests with the race detector |
+| `(cd backend && go vet ./...)`                                 | Static analysis across Go packages                         |
+| `(cd backend && go build -o bin/blakpath-server ./cmd/server)` | Build the Go HTTP/SPA server binary                        |
+| `(cd backend && go build -o bin/blakpath-worker ./cmd/worker)` | Build the Go Asynq background worker binary                |
+| `pnpm --dir frontend dev`                                      | Run the Vite React 19 dev server                           |
+| `pnpm --dir frontend build`                                    | Typecheck and build the production SPA (`frontend/dist/`)  |
+| `pnpm --dir frontend test`                                     | Run frontend Vitest unit tests                             |
+| `PLAYWRIGHT_SERVER=go pnpm test:e2e`                           | Run end-to-end + WCAG 2.2 AA tests against the Go server   |
+| `pnpm typecheck`                                               | Root TypeScript checks (`tsc --noEmit`)                    |
+| `pnpm lint`                                                    | ESLint; any warning fails                                  |
+| `pnpm test`                                                    | Root unit + integration tests (Vitest)                     |
+| `pnpm release:check`                                           | Validate production configuration and roles                |
+| `pnpm screenshot`                                              | Refresh the README screenshot gallery from the Go server   |
+| `pnpm db:generate`                                             | Generate a SQL migration from schema changes               |
+| `pnpm db:migrate`                                              | Apply database migrations                                  |
+| `pnpm db:drift`                                                | Verify migration journal matches the Drizzle schema        |
+| `pnpm db:seed`                                                 | Seed permission catalogue, system roles, and dev fixtures  |
+| `pnpm org:provision`                                           | Provision an organisation (operator command)               |
 
 Accessibility acceptance coverage and the required assisted-review record are
 documented in [`docs/accessibility-acceptance.md`](docs/accessibility-acceptance.md).
@@ -189,65 +206,79 @@ documented in [`docs/accessibility-acceptance.md`](docs/accessibility-acceptance
 
 ```text
 BlakPath/
-├── .github/                      CI workflows
+├── .github/                      CI, Security (Trivy/SBOM/Gitleaks), and Deploy workflows
+├── backend/                      Go 1.26 HTTP/SPA server & Asynq background worker
+│   ├── cmd/
+│   │   ├── server/               HTTP API + nonce-injected Vite SPA server
+│   │   └── worker/               Asynq worker, scheduler, and Redis heartbeat liveness
+│   └── internal/
+│       ├── audit/                Advisory-locked SHA-256 hash-chained audit log & verifier
+│       ├── auth/                 Sessions, Argon2id, passkeys, TOTP, step-up, Entra SSO
+│       ├── config/               Centralised environment validation
+│       ├── crypto/               AES-256-GCM envelope v1/v2, KMS, blind indexes, CoA signing
+│       ├── db/                   pgx pool (SimpleProtocol), TenantScope, break-glass guard
+│       ├── domains/              applications, certificates, correspondence, forms,
+│       │                         governance, integrations, meetings, pagedata, tenancy
+│       ├── email/                SMTP/SES sender + SNS bounce/complaint verifier
+│       ├── ics/                  Calendar ICS import/export
+│       ├── middleware/           CSP nonces, Origin/CSRF/JSON guard, Redis rate limiting
+│       ├── pdf/                  Certificates, letters, and APP 12 subject bundles
+│       ├── permissions/          50 permissions, 11 system roles, separation of duties
+│       ├── storage/              S3/MinIO client + ClamAV zINSTREAM scanner
+│       ├── tenantcrypto/         Per-tenant field encryption service
+│       └── worker/               13+ Asynq queues, active-org/key gates, scheduler, heartbeat
+├── frontend/                     Vite 6 + React 19 + React Router v7 + Tailwind v4 SPA
+│   ├── src/
+│   │   ├── components/           UI primitives and domain workspaces
+│   │   ├── layouts/              Public, auth, portal, staff, and operator shells
+│   │   ├── lib/                  authClient, page-data hooks, formatting, shims
+│   │   └── pages/                56 routes across public, portal, staff, and operator areas
+│   └── tests/                    Frontend Vitest suite
 ├── certs/                        RDS CA bundle for verify-full Postgres TLS
 ├── docker/                       Local service config (MinIO init, OpenTelemetry)
-├── docs/                         Architecture, security, and operations docs
+├── docs/                         Architecture, security, compliance, and operations docs
 ├── infra/                        AWS and Kubernetes manifests (humans apply these)
-├── public/                       Static assets
-├── scripts/                      Operational and verification scripts
+├── scripts/                      Operational, migration, screenshot, and verification scripts
+├── src/db/                       PostgreSQL Drizzle schema, SQL migrations, and seeds
+├── tests/                        Repo unit, integration, and Playwright E2E suites
+├── Dockerfile                    Multi-stage production build (Go runner + Go worker)
 ├── LICENSE                       Source licence, AGPL-3.0-only
 ├── SECURITY.md                   Private vulnerability reporting
-├── README.md                     This file
-├── src/
-│   ├── app/                      App Router pages and layouts
-│   │   └── api/                  Route handlers
-│   ├── components/               React UI
-│   ├── db/                       Drizzle client, tenant scope, migrations, seeds
-│   │   └── schema/               Postgres schema, one module per area
-│   ├── domains/                  Tenant-scoped domain services
-│   ├── instrumentation.ts        Next.js instrumentation hook
-│   ├── lib/                      Shared libraries (auth, env, queues, storage)
-│   ├── proxy.ts                  Next.js proxy: CSP, request limits, mutation guard
-│   └── styles/                   Global CSS
-├── tests/                        unit / integration / e2e / live
-└── worker/                       BullMQ worker entrypoint and processors
+└── README.md                     This file
 ```
-
-App config (`package.json`, Dockerfiles, Drizzle, ESLint, Playwright, TypeScript)
-lives at the repository root.
 
 ## Documentation
 
-| Document                                                                     | Contents                                                                                       |
-| ---------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| [`docs/architecture.md`](docs/architecture.md)                               | Modular monolith, domains, system-context & container diagrams, request lifecycle, worker role |
-| [`docs/tenant-isolation.md`](docs/tenant-isolation.md)                       | The isolation model end-to-end and the isolation tests that must pass                          |
-| [`docs/authentication.md`](docs/authentication.md)                           | Better Auth, MFA/passkeys/TOTP, sessions, step-up, SSO, per-org SCIM                           |
-| [`docs/rate-limits.md`](docs/rate-limits.md)                                 | Shared request limits for auth, public pages, and bearer endpoints                             |
-| [`docs/authorization-matrix.md`](docs/authorization-matrix.md)               | Roles × permission keys, separation of duties, contextual policies                             |
-| [`docs/audit-log-design.md`](docs/audit-log-design.md)                       | Event schema, SHA-256 hash chaining, checkpoints, redaction, viewer                            |
-| [`docs/audit-monthly-review.md`](docs/audit-monthly-review.md)               | Monthly tenant audit-log review checklist                                                      |
-| [`docs/threat-model.md`](docs/threat-model.md)                               | Assets, trust boundaries, STRIDE analysis, mitigations, fail-secure                            |
-| [`docs/privacy-architecture.md`](docs/privacy-architecture.md)               | Data minimisation, sovereignty, envelope encryption, AI boundaries                             |
-| [`docs/offboarding.md`](docs/offboarding.md)                                 | Erasure, offboarding, and how long deleted data remains in locked backups                      |
-| [`docs/customer-held-keys.md`](docs/customer-held-keys.md)                   | Client trust pack (draft): key custody modes, revocation, crypto-shredding, auditor checks     |
-| [`docs/adr/0001-customer-held-keys.md`](docs/adr/0001-customer-held-keys.md) | ADR: key custody modes, trust boundaries, escrow; what is implemented and what is deferred     |
-| [`docs/production-readiness.md`](docs/production-readiness.md)               | Production release gate, monitoring, backups and restore drills                                |
-| [`docs/operations-runbook.md`](docs/operations-runbook.md)                   | Alert signals and incident response actions                                                    |
-| [`docs/key-escrow-runbook.md`](docs/key-escrow-runbook.md)                   | Optional key escrow: offline ceremony CLI, escrow vault, dual-control release, drills          |
-| [`docs/evidence-scanning-design.md`](docs/evidence-scanning-design.md)       | Secure upload → quarantine → ClamAV → promote/serve lifecycle                                  |
-| [`docs/local-development.md`](docs/local-development.md)                     | Setup, services, commands, testing, troubleshooting                                            |
-| [`docs/council-trust-model.md`](docs/council-trust-model.md)                 | Councils as tenants, clients, teams/groups, Better Auth boundary, onboarding                   |
-| [`docs/calendar-vision.md`](docs/calendar-vision.md)                         | RangerOS-parity calendar: views, recurrence, attendees, reminders, build order                 |
-| [`docs/e2e-journeys.md`](docs/e2e-journeys.md)                               | Full user-journey e2e matrix across auth, CoA, teams, calendar                                 |
-| [`docs/eks-runbook.md`](docs/eks-runbook.md)                                 | EKS deploy, secret sync, origin edge, restore drill, alarms                                    |
-| [`docs/adr/0001-dedicated-cluster.md`](docs/adr/0001-dedicated-cluster.md)   | Dedicated EKS cluster for BlakPath; shared-cluster rules until cutover                         |
-| [`docs/council-onboarding.md`](docs/council-onboarding.md)                   | New council tenant: teams, identity/SSO, go-live gate, legacy import                           |
-| --------------------------------------------------------------------------   | ---------------------------------------------------------------------------------------------- |
-| [`docs/branch-protection.md`](docs/branch-protection.md)                     | `main` ruleset, merge queue, required checks and code owners                                   |
-| [`SECURITY.md`](SECURITY.md)                                                 | Private vulnerability reporting, response targets and safe harbour                             |
-| [`CONTRIBUTING.md`](CONTRIBUTING.md)                                         | Contribution rules, including the ban on software determining identity                         |
+| Document                                                                     | Contents                                                                                     |
+| ---------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| [`docs/architecture.md`](docs/architecture.md)                               | Go modular monolith, Vite SPA, domains, system diagrams, request lifecycle, worker role      |
+| [`docs/tenant-isolation.md`](docs/tenant-isolation.md)                       | The isolation model end-to-end and the isolation tests that must pass                        |
+| [`docs/authentication.md`](docs/authentication.md)                           | Sessions, MFA/passkeys/TOTP, step-up, Entra ID SSO, per-org SCIM                             |
+| [`docs/rate-limits.md`](docs/rate-limits.md)                                 | Shared request limits for auth, public pages, and bearer endpoints                           |
+| [`docs/authorization-matrix.md`](docs/authorization-matrix.md)               | Roles × permission keys, separation of duties, contextual policies                           |
+| [`docs/audit-log-design.md`](docs/audit-log-design.md)                       | Event schema, SHA-256 hash chaining, checkpoints, redaction, viewer                          |
+| [`docs/audit-monthly-review.md`](docs/audit-monthly-review.md)               | Monthly tenant audit-log review checklist                                                    |
+| [`docs/threat-model.md`](docs/threat-model.md)                               | Assets, trust boundaries, STRIDE analysis, mitigations, fail-secure                          |
+| [`docs/privacy-architecture.md`](docs/privacy-architecture.md)               | Data minimisation, sovereignty, envelope encryption, AI boundaries                           |
+| [`docs/incident-response.md`](docs/incident-response.md)                     | Incident response, Commonwealth NDB & state MNDB assessment, community notification protocol |
+| [`docs/subprocessors.md`](docs/subprocessors.md)                             | Public sub-processor register and Australian data residency commitments                      |
+| [`docs/offboarding.md`](docs/offboarding.md)                                 | Erasure, offboarding, and how long deleted data remains in locked backups                    |
+| [`docs/customer-held-keys.md`](docs/customer-held-keys.md)                   | Client trust pack: key custody modes, revocation, crypto-shredding, auditor checks           |
+| [`docs/adr/0001-customer-held-keys.md`](docs/adr/0001-customer-held-keys.md) | ADR: key custody modes, trust boundaries, escrow; what is implemented and what is deferred   |
+| [`docs/production-readiness.md`](docs/production-readiness.md)               | Production release gate, monitoring, backups and restore drills                              |
+| [`docs/operations-runbook.md`](docs/operations-runbook.md)                   | Alert signals and incident response actions                                                  |
+| [`docs/key-escrow-runbook.md`](docs/key-escrow-runbook.md)                   | Optional key escrow: offline ceremony CLI, escrow vault, dual-control release, drills        |
+| [`docs/evidence-scanning-design.md`](docs/evidence-scanning-design.md)       | Secure upload → quarantine → ClamAV → promote/serve lifecycle                                |
+| [`docs/local-development.md`](docs/local-development.md)                     | Setup, services, Go/Vite commands, testing, troubleshooting                                  |
+| [`docs/council-trust-model.md`](docs/council-trust-model.md)                 | Councils as tenants, clients, teams/groups, identity boundary, onboarding                    |
+| [`docs/calendar-vision.md`](docs/calendar-vision.md)                         | Calendar views, recurrence, attendees, reminders, ICS import/export                          |
+| [`docs/e2e-journeys.md`](docs/e2e-journeys.md)                               | Full user-journey e2e matrix across auth, CoA, teams, calendar                               |
+| [`docs/eks-runbook.md`](docs/eks-runbook.md)                                 | EKS deploy, secret sync, origin edge, restore drill, alarms                                  |
+| [`docs/adr/0001-dedicated-cluster.md`](docs/adr/0001-dedicated-cluster.md)   | Dedicated EKS cluster for BlakPath; shared-cluster rules until cutover                       |
+| [`docs/council-onboarding.md`](docs/council-onboarding.md)                   | New council tenant: teams, identity/SSO, go-live gate, legacy import                         |
+| [`docs/branch-protection.md`](docs/branch-protection.md)                     | `main` ruleset, merge queue, required checks and code owners                                 |
+| [`SECURITY.md`](SECURITY.md)                                                 | Private vulnerability reporting, response targets and safe harbour                           |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md)                                         | Contribution rules, including the ban on software determining identity                       |
 
 ## Licence & governance — open code, community authority
 

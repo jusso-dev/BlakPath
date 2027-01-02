@@ -1370,17 +1370,27 @@ func (h *Handler) VerifyCertificate(ctx context.Context, code, ip, ua string) (*
 	certID := cert.ID
 	h.auditPublicVerification(ctx, &orgID, &certID, audit.ResultSuccess, "lookup", ip, ua)
 
+	isLegacy := cert.PayloadVersion == "legacy"
+	valid := cert.Status == "signed" && seal.PayloadIntact && seal.SignatureValid
+	provenanceNote := ""
+	if isLegacy {
+		valid = cert.Status == "signed"
+		provenanceNote = "Issued before BlakPath — imported as a legacy organisation record."
+	}
+
 	return &CertificateLookup{
 		Status: "ok",
 		Verification: &PublicCertificateView{
-			Valid:            cert.Status == "signed" && seal.PayloadIntact && seal.SignatureValid,
-			Reference:        cert.Reference,
-			OrganisationName: orgName,
-			Status:           status,
-			SignedOn:         signedOn,
-			SignatureValid:   seal.SignatureValid,
-			PayloadIntact:    seal.PayloadIntact,
-			HolderBound:      cert.PayloadVersion == "2",
+			Valid:                valid,
+			Reference:            cert.Reference,
+			OrganisationName:     orgName,
+			Status:               status,
+			SignedOn:             signedOn,
+			SignatureValid:       seal.SignatureValid,
+			PayloadIntact:        seal.PayloadIntact,
+			HolderBound:          cert.PayloadVersion == "2",
+			IssuedBeforeBlakPath: isLegacy,
+			ProvenanceNote:       provenanceNote,
 		},
 	}, nil
 }

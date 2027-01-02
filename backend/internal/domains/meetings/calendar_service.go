@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/mail"
+	"sort"
 	"strings"
 	"time"
 
@@ -21,6 +22,11 @@ const (
 	maxAttendeesPerEvent = 100
 	maxRemindersPerEvent = 50
 	maxConflictsReported = 50
+
+	// MaxReminderMinutesBefore is the maximum reminder lead time (7 days).
+	MaxReminderMinutesBefore = 10080
+	// MaxReminderLeadTime is the full 7-day lookahead window for reminder sweeps.
+	MaxReminderLeadTime = MaxReminderMinutesBefore * time.Minute
 )
 
 var calendarReadPerms = []string{
@@ -806,9 +812,7 @@ func (h *Handler) UpdateCalendarEvent(ctx context.Context, eventID string, input
 		return nil, err
 	}
 
-	if nextStart.UnixMilli() != existing.StartAt.UnixMilli() ||
-		!sameStrPtr(nextRRule, existing.RRule) ||
-		!sameStrPtr(nextExDate, existing.ExDate) {
+	if shouldRearmReminders(existing, nextStart, nextAllDay, nextRRule, nextExDate) {
 		if _, err := tx.Exec(ctx,
 			`UPDATE calendar_event_reminders SET sent_at = NULL, updated_at = now()
 			 WHERE organisation_id = $1 AND event_id = $2`,
@@ -1180,17 +1184,7 @@ func (h *Handler) InviteAttendees(ctx context.Context, eventID string) (*InviteA
 		return nil, err
 	}
 
-	when := FormatEventTime(ev.StartAt, ev.Timezone)
-	locSuffix := ""
-	if ev.Location != nil && *ev.Location != "" {
-		locSuffix = " at " + *ev.Location
-	}
-	subject := "Invitation: " + ev.Title
-	body := strings.Join([]string{
-		fmt.Sprintf("You are invited: %s.", ev.Title),
-		fmt.Sprintf("When: %s%s.", when, locSuffix),
-		"Sign in to BlakPath to respond.",
-	}, "\n")
+	subject, body := FormatInvitationEmail(*ev)
 
 	invited := 0
 	for _, to := range guests {
@@ -1267,7 +1261,7 @@ func (h *Handler) AddReminder(ctx context.Context, eventID string, input AddRemi
 	if err := requirePerm(tc, permissions.PermCalendarUpdateAny); err != nil {
 		return nil, err
 	}
-	if input.MinutesBefore == nil || *input.MinutesBefore < 0 || *input.MinutesBefore > 10080 {
+	if input.MinutesBefore == nil || *input.MinutesBefore < 0 || *input.MinutesBefore > MaxReminderMinutesBefore {
 		return nil, db.ErrValidation("Invalid request")
 	}
 	channel := "in-app"
@@ -1410,4 +1404,180 @@ func (h *Handler) RemoveReminder(ctx context.Context, eventID, reminderID string
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// FormatInvitationEmail renders the subject and plain-text body for a calendar
+// invitation email, formatting the event time in the event/organisation time
+// zone (defaulting to Australia/Sydney) rather than raw UTC ISO strings.
+func FormatInvitationEmail(ev CalendarEvent) (subject, body string) {
+	when := FormatEventTime(ev.StartAt, ev.Timezone)
+	locSuffix := ""
+	if ev.Location != nil && strings.TrimSpace(*ev.Location) != "" {
+		locSuffix = " at " + strings.TrimSpace(*ev.Location)
+	}
+	subject = "Invitation: " + ev.Title
+	body = strings.Join([]string{
+		fmt.Sprintf("You are invited: %s.", ev.Title),
+		fmt.Sprintf("When: %s%s.", when, locSuffix),
+		"Sign in to BlakPath to respond.",
+	}, "\n")
+	return subject, body
+}
+
+// shouldRearmReminders reports whether rescheduling or changing recurrence on a
+// calendar event should clear sent_at on its reminders so they fire for the new
+// schedule.
+func shouldRearmReminders(existing CalendarEvent, nextStart time.Time, nextAllDay bool, nextRRule, nextExDate *string) bool {
+	return nextStart.UnixMilli() != existing.StartAt.UnixMilli() ||
+		nextAllDay != existing.AllDay ||
+		!sameStrPtr(nextRRule, existing.RRule) ||
+		!sameStrPtr(nextExDate, existing.ExDate)
+}
+
+// DueReminderCandidate pairs a reminder row with its calendar event schedule
+// for deterministic due-reminder sweep evaluation across the full 7-day window.
+type DueReminderCandidate struct {
+	ReminderID      string
+	OrganisationID  string
+	EventID         string
+	CreatedByUserID *string
+	EventStartAt    time.Time
+	EventEndAt      *time.Time
+	EventAllDay     bool
+	EventRRule      *string
+	EventExDate     *string
+	EventTimezone   string
+	EventStatus     string
+	EventDeletedAt  *time.Time
+	MinutesBefore   int
+	Channel         string
+	SentAt          *time.Time
+	OccurrenceStart time.Time
+	TriggerAt       time.Time
+}
+
+// DueCalendarRemindersSQL selects unsent reminders for active scheduled events
+// across the full 7-day lead window (not truncated to 24h) with deterministic
+// ordering by trigger time then reminder ID.
+const DueCalendarRemindersSQL = `
+SELECT r.id, r.organisation_id, r.event_id, e.created_by_user_id,
+       e.start_at, e.end_at, e.all_day, e.rrule, e.exdate, e.timezone,
+       e.status, e.deleted_at, r.minutes_before, r.channel, r.sent_at
+FROM calendar_event_reminders r
+INNER JOIN calendar_events e ON e.id = r.event_id
+WHERE r.organisation_id = $1
+  AND r.sent_at IS NULL
+  AND e.status = 'scheduled'
+  AND e.deleted_at IS NULL
+  AND (
+    (e.rrule IS NULL AND e.start_at <= ($2 + interval '7 days') AND e.start_at - (r.minutes_before * interval '1 minute') <= $2)
+    OR (e.rrule IS NOT NULL AND e.start_at <= ($2 + interval '7 days'))
+  )
+ORDER BY (e.start_at - (r.minutes_before * interval '1 minute')) ASC, r.id ASC
+LIMIT $3`
+
+// SelectDueReminders evaluates reminder candidates at `now` across the full
+// 7-day lead window (MaxReminderLeadTime), resolving single and recurring
+// occurrences and returning due reminders in deterministic order
+// (TriggerAt ASC, ReminderID ASC), capped to limit when limit > 0.
+func SelectDueReminders(candidates []DueReminderCandidate, now time.Time, limit int) []DueReminderCandidate {
+	nowUTC := now.UTC()
+	horizon := nowUTC.Add(MaxReminderLeadTime)
+	due := make([]DueReminderCandidate, 0, len(candidates))
+
+	for _, c := range candidates {
+		if c.SentAt != nil || c.EventDeletedAt != nil || c.EventStatus != "scheduled" {
+			continue
+		}
+		if c.MinutesBefore < 0 || c.MinutesBefore > MaxReminderMinutesBefore {
+			continue
+		}
+		lead := time.Duration(c.MinutesBefore) * time.Minute
+
+		rrule := ""
+		if c.EventRRule != nil {
+			rrule = strings.TrimSpace(*c.EventRRule)
+		}
+		exdate := ""
+		if c.EventExDate != nil {
+			exdate = strings.TrimSpace(*c.EventExDate)
+		}
+
+		var occStart time.Time
+		var found bool
+		if rrule == "" {
+			if c.EventStartAt.After(horizon) {
+				continue
+			}
+			trigger := c.EventStartAt.UTC().Add(-lead)
+			if !trigger.After(nowUTC) {
+				occStart = c.EventStartAt.UTC()
+				found = true
+			}
+		} else {
+			occs := ExpandOccurrences(c.EventStartAt, c.EventEndAt, rrule, exdate, c.EventTimezone, nowUTC, horizon)
+			for _, occ := range occs {
+				trigger := occ.Start.UTC().Add(-lead)
+				if !trigger.After(nowUTC) {
+					occStart = occ.Start.UTC()
+					found = true
+					break
+				}
+			}
+		}
+		if !found {
+			continue
+		}
+
+		item := c
+		item.OccurrenceStart = occStart
+		item.TriggerAt = occStart.Add(-lead)
+		due = append(due, item)
+	}
+
+	sort.Slice(due, func(i, j int) bool {
+		if !due[i].TriggerAt.Equal(due[j].TriggerAt) {
+			return due[i].TriggerAt.Before(due[j].TriggerAt)
+		}
+		return due[i].ReminderID < due[j].ReminderID
+	})
+
+	if limit > 0 && len(due) > limit {
+		due = due[:limit]
+	}
+	return due
+}
+
+type calendarRowsQuerier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+// FindDueReminders loads and deterministically selects due reminders for orgID
+// across the full 7-day lead window.
+func FindDueReminders(ctx context.Context, q calendarRowsQuerier, orgID string, now time.Time, limit int) ([]DueReminderCandidate, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := q.Query(ctx, DueCalendarRemindersSQL, orgID, now.UTC(), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var candidates []DueReminderCandidate
+	for rows.Next() {
+		var c DueReminderCandidate
+		if err := rows.Scan(
+			&c.ReminderID, &c.OrganisationID, &c.EventID, &c.CreatedByUserID,
+			&c.EventStartAt, &c.EventEndAt, &c.EventAllDay, &c.EventRRule, &c.EventExDate, &c.EventTimezone,
+			&c.EventStatus, &c.EventDeletedAt, &c.MinutesBefore, &c.Channel, &c.SentAt,
+		); err != nil {
+			return nil, err
+		}
+		candidates = append(candidates, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return SelectDueReminders(candidates, now, limit), nil
 }

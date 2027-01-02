@@ -56,6 +56,13 @@ func (a *queueAdapter) EnqueueEmailDelivery(ctx context.Context, orgID, messageI
 	return a.enq.EnqueueLetterEmail(ctx, orgID, messageID, correlationID)
 }
 
+func (a *queueAdapter) EnqueueApplicationImport(ctx context.Context, orgID, importJobID, correlationID string) error {
+	if a == nil || a.enq == nil {
+		return nil
+	}
+	return a.enq.EnqueueApplicationImport(ctx, orgID, importJobID, correlationID)
+}
+
 func buildSuppressionCheck(pool *pgxpool.Pool) email.SuppressionFunc {
 	return func(ctx context.Context, address string) (bool, error) {
 		norm := strings.ToLower(strings.TrimSpace(address))

@@ -87,6 +87,207 @@ func TestRecurrenceAndOverlap(t *testing.T) {
 	}
 }
 
+func TestCalendarInvitationEmailTimezone(t *testing.T) {
+	// 2026-07-15T00:30:00Z -> 10:30 am AEST in Australia/Sydney (winter), 8:30 am AWST in Australia/Perth.
+	winterUTC := time.Date(2026, 7, 15, 0, 30, 0, 0, time.UTC)
+	loc := "Community Hall"
+
+	subject, body := FormatInvitationEmail(CalendarEvent{
+		Title:    "Elders Committee Sitting",
+		StartAt:  winterUTC,
+		Timezone: "Australia/Sydney",
+		Location: &loc,
+	})
+	if subject != "Invitation: Elders Committee Sitting" {
+		t.Fatalf("subject = %q", subject)
+	}
+	if strings.Contains(body, winterUTC.Format(time.RFC3339)) || strings.Contains(body, "T00:30:00Z") {
+		t.Fatalf("invitation body must not leak raw UTC RFC3339 timestamp:\n%s", body)
+	}
+	if !strings.Contains(body, "Wednesday 15 July 2026 at 10:30 am AEST at Community Hall.") {
+		t.Fatalf("unexpected Sydney AEST invitation body:\n%s", body)
+	}
+
+	// DST summer in Australia/Sydney: 2026-11-10T03:00:00Z -> 2:00 pm AEDT.
+	summerUTC := time.Date(2026, 11, 10, 3, 0, 0, 0, time.UTC)
+	_, summerBody := FormatInvitationEmail(CalendarEvent{
+		Title:    "Summer Sitting",
+		StartAt:  summerUTC,
+		Timezone: "Australia/Sydney",
+	})
+	if !strings.Contains(summerBody, "Tuesday 10 November 2026 at 2:00 pm AEDT.") {
+		t.Fatalf("unexpected Sydney AEDT invitation body:\n%s", summerBody)
+	}
+
+	// Different Australian org timezone (Australia/Perth, AWST = UTC+8).
+	_, perthBody := FormatInvitationEmail(CalendarEvent{
+		Title:    "Perth Briefing",
+		StartAt:  winterUTC,
+		Timezone: "Australia/Perth",
+	})
+	if !strings.Contains(perthBody, "Wednesday 15 July 2026 at 8:30 am AWST.") {
+		t.Fatalf("unexpected Perth AWST invitation body:\n%s", perthBody)
+	}
+
+	// Empty or invalid timezone falls back cleanly to DefaultEventTimezone (Australia/Sydney).
+	for _, tz := range []string{"", "Not/A_Zone"} {
+		_, fbBody := FormatInvitationEmail(CalendarEvent{
+			Title:    "Fallback Sitting",
+			StartAt:  winterUTC,
+			Timezone: tz,
+		})
+		if !strings.Contains(fbBody, "10:30 am AEST") {
+			t.Fatalf("tz=%q expected Australia/Sydney fallback, got:\n%s", tz, fbBody)
+		}
+	}
+}
+
+func TestCalendarReminderSweepAndRescheduleRearm(t *testing.T) {
+	now := time.Date(2026, 6, 1, 9, 0, 0, 0, time.UTC)
+	sentAt := now.Add(-10 * time.Minute)
+	deletedAt := now.Add(-5 * time.Minute)
+	rrule := "FREQ=DAILY;COUNT=5"
+	exdate := now.Add(48 * time.Hour).Format("20060102T150405Z")
+
+	candidates := []DueReminderCandidate{
+		// Due now, 7-day lead reminder for an event 6 days 23 hours ahead (MUST NOT be truncated to 24h!).
+		{
+			ReminderID:    "rem-7d-due",
+			EventID:       "ev-7d",
+			EventStartAt:  now.Add(6*24*time.Hour + 23*time.Hour),
+			EventTimezone: DefaultEventTimezone,
+			EventStatus:   "scheduled",
+			MinutesBefore: MaxReminderMinutesBefore, // 10080 min = 7 days
+		},
+		// Not due yet: 7-day lead reminder for an event 8 days ahead.
+		{
+			ReminderID:    "rem-8d-future",
+			EventID:       "ev-8d",
+			EventStartAt:  now.Add(8 * 24 * time.Hour),
+			EventTimezone: DefaultEventTimezone,
+			EventStatus:   "scheduled",
+			MinutesBefore: MaxReminderMinutesBefore,
+		},
+		// Due earlier (tie-break test B - deliberately listed before A).
+		{
+			ReminderID:    "rem-tie-b",
+			EventID:       "ev-tie",
+			EventStartAt:  now.Add(30 * time.Minute),
+			EventTimezone: DefaultEventTimezone,
+			EventStatus:   "scheduled",
+			MinutesBefore: 60, // TriggerAt = now - 30m
+		},
+		// Due earlier (tie-break test A - same TriggerAt as rem-tie-b, smaller ID).
+		{
+			ReminderID:    "rem-tie-a",
+			EventID:       "ev-tie",
+			EventStartAt:  now.Add(30 * time.Minute),
+			EventTimezone: DefaultEventTimezone,
+			EventStatus:   "scheduled",
+			MinutesBefore: 60, // TriggerAt = now - 30m
+		},
+		// Already sent -> excluded.
+		{
+			ReminderID:    "rem-sent",
+			EventID:       "ev-sent",
+			EventStartAt:  now.Add(15 * time.Minute),
+			EventTimezone: DefaultEventTimezone,
+			EventStatus:   "scheduled",
+			MinutesBefore: 30,
+			SentAt:        &sentAt,
+		},
+		// Cancelled event -> excluded.
+		{
+			ReminderID:    "rem-cancelled",
+			EventID:       "ev-cancelled",
+			EventStartAt:  now.Add(15 * time.Minute),
+			EventTimezone: DefaultEventTimezone,
+			EventStatus:   "cancelled",
+			MinutesBefore: 30,
+		},
+		// Deleted event -> excluded.
+		{
+			ReminderID:     "rem-deleted",
+			EventID:        "ev-deleted",
+			EventStartAt:   now.Add(15 * time.Minute),
+			EventTimezone:  DefaultEventTimezone,
+			EventStatus:    "scheduled",
+			EventDeletedAt: &deletedAt,
+			MinutesBefore:  30,
+		},
+		// Recurring event starting in 48h (excluded by EXDATE) with next occurrence at +72h;
+		// 4-day (5760m) reminder is due at now - 24h for the +72h occurrence!
+		{
+			ReminderID:    "rem-recurring",
+			EventID:       "ev-rec",
+			EventStartAt:  now.Add(48 * time.Hour),
+			EventRRule:    &rrule,
+			EventExDate:   &exdate,
+			EventTimezone: DefaultEventTimezone,
+			EventStatus:   "scheduled",
+			MinutesBefore: 4 * 24 * 60,
+		},
+	}
+
+	got := SelectDueReminders(candidates, now, 100)
+	wantOrder := []string{"rem-recurring", "rem-7d-due", "rem-tie-a", "rem-tie-b"}
+	if len(got) != len(wantOrder) {
+		var ids []string
+		for _, g := range got {
+			ids = append(ids, g.ReminderID)
+		}
+		t.Fatalf("SelectDueReminders returned %v, want %v", ids, wantOrder)
+	}
+	for i, wantID := range wantOrder {
+		if got[i].ReminderID != wantID {
+			t.Errorf("got[%d].ReminderID = %q, want %q", i, got[i].ReminderID, wantID)
+		}
+	}
+	// Verify recurring reminder skipped the excluded +48h occurrence and picked +72h.
+	if !got[0].OccurrenceStart.Equal(now.Add(72 * time.Hour)) {
+		t.Errorf("recurring OccurrenceStart = %v, want %v", got[0].OccurrenceStart, now.Add(72*time.Hour))
+	}
+
+	// Verify deterministic truncation when limit < len(due).
+	limited := SelectDueReminders(candidates, now, 2)
+	if len(limited) != 2 || limited[0].ReminderID != "rem-recurring" || limited[1].ReminderID != "rem-7d-due" {
+		t.Fatalf("limited sweep not deterministic: %+v", limited)
+	}
+
+	// Verify DueCalendarRemindersSQL uses 7-day lookahead and deterministic ORDER BY.
+	sqlLower := strings.ToLower(DueCalendarRemindersSQL)
+	if !strings.Contains(sqlLower, "interval '7 days'") {
+		t.Fatalf("DueCalendarRemindersSQL must use 7-day window:\n%s", DueCalendarRemindersSQL)
+	}
+	if !strings.Contains(sqlLower, "order by") || !strings.Contains(sqlLower, "r.id asc") {
+		t.Fatalf("DueCalendarRemindersSQL must have deterministic ORDER BY:\n%s", DueCalendarRemindersSQL)
+	}
+
+	// Verify reschedule re-arming logic.
+	base := CalendarEvent{
+		StartAt: now.Add(24 * time.Hour),
+		AllDay:  false,
+		RRule:   &rrule,
+		ExDate:  &exdate,
+	}
+	if shouldRearmReminders(base, base.StartAt, base.AllDay, base.RRule, base.ExDate) {
+		t.Error("unchanged schedule should not re-arm reminders")
+	}
+	if !shouldRearmReminders(base, base.StartAt.Add(time.Hour), base.AllDay, base.RRule, base.ExDate) {
+		t.Error("rescheduled startAt must re-arm reminders")
+	}
+	if !shouldRearmReminders(base, base.StartAt, true, base.RRule, base.ExDate) {
+		t.Error("changing allDay must re-arm reminders")
+	}
+	newRRule := "FREQ=WEEKLY;COUNT=5"
+	if !shouldRearmReminders(base, base.StartAt, base.AllDay, &newRRule, base.ExDate) {
+		t.Error("changing rrule must re-arm reminders")
+	}
+	if !shouldRearmReminders(base, base.StartAt, base.AllDay, base.RRule, nil) {
+		t.Error("changing exdate must re-arm reminders")
+	}
+}
+
 func openTestDB(t *testing.T) (*pgxpool.Pool, *config.Config) {
 	t.Helper()
 	dsn := os.Getenv("DATABASE_URL")

@@ -119,6 +119,9 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 
 		// Bulk legacy imports
 		r.Post("/api/imports/applications", h.handleImportApplications)
+		r.Post("/api/imports/applications/jobs", h.handleCreateImportJob)
+		r.Get("/api/imports/applications/jobs", h.handleListImportJobs)
+		r.Get("/api/imports/applications/jobs/{id}", h.handleGetImportJob)
 	})
 
 	// Step-up gated routes (10-minute SensitiveAction freshness checked BEFORE tenant resolution,

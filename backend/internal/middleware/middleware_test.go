@@ -218,21 +218,64 @@ func TestMutationGuard(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 
-	// All 8 exempt prefixes pass POST without Origin or JSON Content-Type.
+	// All 7 exempt prefixes pass POST without Origin or JSON Content-Type.
 	for _, path := range []string{
 		"/api/auth/sign-in/email",
 		"/api/mcp",
 		"/api/v1/applications",
 		"/api/scim/v2/Users",
+		"/api/scim/v2/01900000-0000-7000-8000-000000000001/Users",
 		"/api/email/events",
-		"/api/admin/pilot-bootstrap",
 		"/api/public/forms/tok",
 		"/api/csp-report",
 	} {
+		if !IsMutationOriginExempt(path) {
+			t.Errorf("IsMutationOriginExempt(%q) = false, want true", path)
+		}
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, nil))
 		if rec.Code != http.StatusOK {
 			t.Errorf("exempt path %s got %d, want 200", path, rec.Code)
+		}
+	}
+
+	// Cookie-authenticated /api/scim/credentials routes and removed dead
+	// /api/admin/pilot-bootstrap route MUST NOT be exempt from the guard.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/api/scim/credentials"},
+		{http.MethodPost, "/api/scim/credentials/01900000-0000-7000-8000-000000000001/rotate"},
+		{http.MethodDelete, "/api/scim/credentials/01900000-0000-7000-8000-000000000001"},
+		{http.MethodPost, "/api/admin/pilot-bootstrap"},
+	} {
+		if IsMutationOriginExempt(tc.path) {
+			t.Errorf("IsMutationOriginExempt(%q) = true, want false", tc.path)
+		}
+		// Missing Origin/JSON -> 403
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("%s %s without Origin/JSON got %d, want 403", tc.method, tc.path, rec.Code)
+		}
+		// Matching Origin but non-JSON Content-Type -> 403
+		reqBadCT := httptest.NewRequest(tc.method, tc.path, nil)
+		reqBadCT.Header.Set("Origin", "https://app.blakpath.org.au")
+		reqBadCT.Header.Set("Content-Type", "text/plain")
+		recBadCT := httptest.NewRecorder()
+		h.ServeHTTP(recBadCT, reqBadCT)
+		if recBadCT.Code != http.StatusForbidden {
+			t.Errorf("%s %s with text/plain got %d, want 403", tc.method, tc.path, recBadCT.Code)
+		}
+		// Matching Origin + application/json -> 200
+		reqOK := httptest.NewRequest(tc.method, tc.path, nil)
+		reqOK.Header.Set("Origin", "https://app.blakpath.org.au")
+		reqOK.Header.Set("Content-Type", "application/json")
+		recOK := httptest.NewRecorder()
+		h.ServeHTTP(recOK, reqOK)
+		if recOK.Code != http.StatusOK {
+			t.Errorf("%s %s with valid Origin+JSON got %d, want 200", tc.method, tc.path, recOK.Code)
 		}
 	}
 

@@ -3,7 +3,10 @@
 All production logs are structured JSON and must remain in `ap-southeast-2`.
 Alert routes are configured by `infra/aws/operational-alerts.example.yaml`.
 Never paste applicant data, evidence content, bearer links or secrets into an
-incident ticket.
+incident ticket. For severity classification (SEV1–SEV4), Notifiable Data
+Breaches (Commonwealth Part IIIC, NSW/Qld MNDB, Vic OVIC) and cultural harm /
+Elder notification procedures, follow
+[`incident-response.md`](incident-response.md).
 
 ## `queue_job_exhausted`
 
@@ -77,15 +80,21 @@ SELECT count(*) FROM correspondence_messages WHERE awaiting_delivery;
 
 ## `audit_integrity_failure`
 
-1. Treat this as a security incident. Preserve database snapshots and relevant
-   logs; do not edit, delete or “repair” audit rows.
+1. Treat this as a **SEV1** security incident and open the response workflow in
+   [`incident-response.md`](incident-response.md). Preserve database snapshots
+   and relevant logs (see the evidence preservation checklist in
+   [`incident-response.md`](incident-response.md#7-evidence-preservation-checklist));
+   do not edit, delete or “repair” audit rows.
 2. Restrict administrative changes. `chain` is `tenant` or `platform`. A
    platform failure has a null organisation id; a tenant failure carries an
    opaque organisation id. Do not treat the platform chain as a tenant.
-3. Compare the last trusted checkpoint with a restored backup in an isolated
-   account and determine the first divergent event.
-4. Escalate to the security owner and affected organisation under the incident
-   communications plan. Resume normal operation only with documented approval.
+3. Compare the last trusted checkpoint and external signed anchors
+   (`S3_BUCKET_AUDIT_ANCHORS`) with a restored backup in an isolated account and
+   determine the first divergent event.
+4. Escalate to the Platform Incident Lead, security owner, and affected
+   organisation under [`incident-response.md`](incident-response.md) (including
+   the 30-day NDB and cultural harm assessment where personal or CoA records may
+   be affected). Resume normal operation only with documented approval.
 
 ## `evidence_quarantine_backlog`
 
@@ -158,8 +167,9 @@ Staff who hit the branded 500 page see a **Reference** to quote to support.
 ## Backup or restore failure
 
 Stop the drill or recovery, preserve its target, and do not promote a partial
-restore. Confirm the source recovery point is immutable, open an incident, and
-repeat into a new isolated target after correcting the fault. A restore is usable
+restore. Confirm the source recovery point is immutable, open an incident under
+[`incident-response.md`](incident-response.md), and repeat into a new isolated
+target after correcting the fault. A restore is usable
 only after sign-in, tenant records, evidence authorisation and every audit chain
 have been verified. Re-establish the client key grant before reading tenant
 ciphertext. If the key was deleted, AWS Backup copies of that ciphertext are not
@@ -231,8 +241,11 @@ protected-resource list includes the RDS instance ARN and both bucket ARNs.
    `pending_deletion` stay off until an operator changes the status.
 4. Other tenants keep running. A probe network error does not pause them.
 
-## Vulnerability reports
+## Vulnerability reports and incident escalation
 
 Do not report a suspected vulnerability in a public issue, pull request,
 discussion or this runbook. Do not paste personal information, evidence or
-secrets into an operational ticket. Follow [`SECURITY.md`](../SECURITY.md).
+secrets into an operational ticket. Follow [`SECURITY.md`](../SECURITY.md) for
+vulnerability disclosures and [`incident-response.md`](incident-response.md)
+for security or privacy incident escalation, evidence preservation, and
+Notifiable Data Breaches (NDB) response.

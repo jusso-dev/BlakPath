@@ -16,6 +16,7 @@ import (
 
 	"github.com/aws/smithy-go"
 	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/jusso-dev/BlakPath/backend/internal/config"
@@ -184,6 +185,190 @@ func TestResolveMeetingLink(t *testing.T) {
 	// Requested meeting on agenda -> ok.
 	if linked, _, ok := ResolveMeetingLink(&m1, nil, []string{m1}); !ok || linked == nil || *linked != m1 {
 		t.Fatalf("expected linked=%s, got %v %v", m1, linked, ok)
+	}
+}
+
+type fakeEvidenceRow struct {
+	ev  *Evidence
+	err error
+}
+
+func (f fakeEvidenceRow) Scan(dest ...any) error {
+	if f.err != nil {
+		return f.err
+	}
+	e := f.ev
+	*(dest[0].(*string)) = e.ID
+	*(dest[1].(*string)) = e.OrganisationID
+	*(dest[2].(**string)) = e.ApplicationID
+	*(dest[3].(**string)) = e.FormInvitationID
+	*(dest[4].(**string)) = e.UploadedByUserID
+	*(dest[5].(**string)) = e.ReceiptChannel
+	*(dest[6].(**string)) = e.ReceivedOn
+	*(dest[7].(**string)) = e.FulfilsRequestID
+	*(dest[8].(*string)) = e.FileName
+	*(dest[9].(*string)) = e.DeclaredContentType
+	*(dest[10].(**string)) = e.DetectedContentType
+	*(dest[11].(*int64)) = e.SizeBytes
+	*(dest[12].(*string)) = e.Status
+	*(dest[13].(**string)) = e.QuarantineKey
+	*(dest[14].(**string)) = e.EvidenceKey
+	*(dest[15].(**string)) = e.SHA256
+	*(dest[16].(**string)) = e.ScanResult
+	*(dest[17].(**string)) = e.ScanSignature
+	*(dest[18].(**time.Time)) = e.ScannedAt
+	*(dest[19].(**string)) = e.Classification
+	*(dest[20].(**string)) = e.ClassifiedByUserID
+	*(dest[21].(**time.Time)) = e.ClassifiedAt
+	*(dest[22].(*bool)) = e.ContainsDeceasedPerson
+	*(dest[23].(**time.Time)) = e.AnonymisedAt
+	*(dest[24].(*time.Time)) = e.CreatedAt
+	*(dest[25].(*time.Time)) = e.UpdatedAt
+	*(dest[26].(*time.Time)) = e.Version
+	*(dest[27].(**time.Time)) = e.DeletedAt
+	return nil
+}
+
+type fakeEvidenceSettleStore struct {
+	row    Evidence
+	gotSQL []string
+}
+
+func (s *fakeEvidenceSettleStore) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
+	s.gotSQL = append(s.gotSQL, sql)
+	nextStatus := args[0].(string)
+	evidenceKey := args[1].(*string)
+	detectedCT := args[2].(*string)
+	sha256Val := args[3].(*string)
+	scanResult := args[4].(*string)
+	scanSig := args[5].(*string)
+	scannedAt := args[6].(time.Time)
+	orgID := args[7].(string)
+	evID := args[8].(string)
+
+	// Enforce the exact WHERE predicate: organisation_id, id, status = 'quarantined', deleted_at IS NULL.
+	if s.row.OrganisationID != orgID || s.row.ID != evID || s.row.DeletedAt != nil || s.row.Status != EvidenceStatusQuarantined {
+		return fakeEvidenceRow{err: pgx.ErrNoRows}
+	}
+	s.row.Status = nextStatus
+	if evidenceKey != nil {
+		s.row.EvidenceKey = evidenceKey
+	}
+	if detectedCT != nil {
+		s.row.DetectedContentType = detectedCT
+	}
+	if sha256Val != nil {
+		s.row.SHA256 = sha256Val
+	}
+	s.row.ScanResult = scanResult
+	if scanSig != nil {
+		s.row.ScanSignature = scanSig
+	}
+	s.row.ScannedAt = &scannedAt
+	s.row.UpdatedAt = scannedAt
+	cp := s.row
+	return fakeEvidenceRow{ev: &cp}
+}
+
+func TestEvidenceScanSettleStatusGuard(t *testing.T) {
+	// 1. State transition matrix: only quarantined -> {infected, clean, rejected} is allowed.
+	allowed := [][2]string{
+		{EvidenceStatusQuarantined, EvidenceStatusInfected},
+		{EvidenceStatusQuarantined, EvidenceStatusClean},
+		{EvidenceStatusQuarantined, EvidenceStatusRejected},
+	}
+	for _, pair := range allowed {
+		if !CanSettleEvidenceScan(pair[0], pair[1]) {
+			t.Errorf("CanSettleEvidenceScan(%q, %q) = false, want true", pair[0], pair[1])
+		}
+	}
+
+	blocked := [][2]string{
+		{EvidenceStatusInfected, EvidenceStatusRejected},
+		{EvidenceStatusInfected, EvidenceStatusClean},
+		{EvidenceStatusInfected, EvidenceStatusInfected},
+		{EvidenceStatusInfected, EvidenceStatusQuarantined},
+		{EvidenceStatusInfected, EvidenceStatusPending},
+		{EvidenceStatusClean, EvidenceStatusRejected},
+		{EvidenceStatusClean, EvidenceStatusInfected},
+		{EvidenceStatusRejected, EvidenceStatusClean},
+		{EvidenceStatusRejected, EvidenceStatusInfected},
+		{EvidenceStatusPending, EvidenceStatusClean},
+		{EvidenceStatusPending, EvidenceStatusInfected},
+		{EvidenceStatusPending, EvidenceStatusRejected},
+		{EvidenceStatusQuarantined, EvidenceStatusPending},
+		{EvidenceStatusQuarantined, EvidenceStatusQuarantined},
+		{EvidenceStatusQuarantined, "unknown"},
+	}
+	for _, pair := range blocked {
+		if CanSettleEvidenceScan(pair[0], pair[1]) {
+			t.Errorf("CanSettleEvidenceScan(%q, %q) = true, want false", pair[0], pair[1])
+		}
+	}
+
+	// 2. End-to-end settle guard: infected row MUST NEVER be overwritten to rejected or clean.
+	orgID := db.NewUUIDv7()
+	evID := db.NewUUIDv7()
+	sig := "Win.Test.EICAR_HDB-1"
+	sha := "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f"
+	store := &fakeEvidenceSettleStore{
+		row: Evidence{
+			ID:             evID,
+			OrganisationID: orgID,
+			FileName:       "suspect.pdf",
+			Status:         EvidenceStatusQuarantined,
+		},
+	}
+
+	now := time.Date(2026, 5, 10, 10, 0, 0, 0, time.UTC)
+	ev, settled, err := SettleEvidenceScan(context.Background(), store, orgID, evID, EvidenceScanSettleInput{
+		Status:        EvidenceStatusInfected,
+		SHA256:        &sha,
+		ScanSignature: &sig,
+		ScannedAt:     now,
+	})
+	if err != nil || !settled || ev == nil || ev.Status != EvidenceStatusInfected {
+		t.Fatalf("first settle to infected failed: ev=%+v settled=%v err=%v", ev, settled, err)
+	}
+	if len(store.gotSQL) != 1 || !strings.Contains(strings.ToLower(store.gotSQL[0]), "status = 'quarantined'") {
+		t.Fatalf("expected SQL status = 'quarantined' guard, got: %v", store.gotSQL)
+	}
+
+	// Late/duplicate callback attempting to overwrite infected -> rejected MUST be ignored.
+	ev2, settled2, err2 := SettleEvidenceScan(context.Background(), store, orgID, evID, EvidenceScanSettleInput{
+		Status:    EvidenceStatusRejected,
+		ScannedAt: now.Add(time.Minute),
+	})
+	if err2 != nil || settled2 || ev2 != nil {
+		t.Fatalf("late rejected callback must not settle infected row: ev=%+v settled=%v err=%v", ev2, settled2, err2)
+	}
+	if store.row.Status != EvidenceStatusInfected {
+		t.Fatalf("infected row was overwritten to %q", store.row.Status)
+	}
+
+	// Late/duplicate callback attempting to overwrite infected -> clean MUST be ignored.
+	cleanKey := orgID + "/applications/app-1/evidence/" + evID
+	ev3, settled3, err3 := SettleEvidenceScan(context.Background(), store, orgID, evID, EvidenceScanSettleInput{
+		Status:      EvidenceStatusClean,
+		EvidenceKey: &cleanKey,
+		ScannedAt:   now.Add(2 * time.Minute),
+	})
+	if err3 != nil || settled3 || ev3 != nil {
+		t.Fatalf("late clean callback must not settle infected row: ev=%+v settled=%v err=%v", ev3, settled3, err3)
+	}
+	if store.row.Status != EvidenceStatusInfected || store.row.EvidenceKey != nil {
+		t.Fatalf("infected row was mutated by clean callback: status=%q key=%v", store.row.Status, store.row.EvidenceKey)
+	}
+
+	// Invalid target status fails validation before hitting DB.
+	callsBefore := len(store.gotSQL)
+	if _, _, err := SettleEvidenceScan(context.Background(), store, orgID, evID, EvidenceScanSettleInput{
+		Status: EvidenceStatusPending,
+	}); err == nil {
+		t.Fatal("expected validation error for non-terminal target status")
+	}
+	if len(store.gotSQL) != callsBefore {
+		t.Fatal("invalid target status should not execute SQL")
 	}
 }
 

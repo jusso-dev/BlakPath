@@ -1,16 +1,14 @@
 import { mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
-import crypto from 'node:crypto';
 import { chromium, type Page } from '@playwright/test';
 
 const environment = (
   globalThis as { process?: { env?: Record<string, string | undefined> } }
 ).process?.env;
 
-const baseUrl = environment?.SCREENSHOT_URL ?? 'http://127.0.0.1:3000';
+const baseUrl = environment?.SCREENSHOT_URL ?? 'http://localhost:3000';
 const email = environment?.SCREENSHOT_EMAIL ?? 'admin@blakpath.local';
 const password = environment?.SCREENSHOT_PASSWORD ?? 'blakpath-dev-admin-2026';
-const authSecret = environment?.SCREENSHOT_AUTH_SECRET ?? environment?.BETTER_AUTH_SECRET;
 const shotsDir = resolve('docs/screenshots');
 
 function pageUrl(pathname: string): string {
@@ -21,6 +19,12 @@ function output(fileName: string): string {
   return resolve(shotsDir, fileName);
 }
 
+async function waitForPageSettled(page: Page): Promise<void> {
+  await page.waitForLoadState('networkidle').catch(() => {});
+  // Wait briefly for fonts and SVG charts to paint cleanly.
+  await page.waitForTimeout(350);
+}
+
 async function capture(
   page: Page,
   pathname: string,
@@ -29,63 +33,8 @@ async function capture(
 ): Promise<void> {
   await page.goto(pageUrl(pathname), { waitUntil: 'domcontentloaded' });
   await ready();
+  await waitForPageSettled(page);
   await page.screenshot({ path: output(fileName), fullPage: true });
-}
-
-function signSessionData(input: {
-  session: {
-    session: Record<string, unknown>;
-    user: Record<string, unknown>;
-    updatedAt: number;
-    version: string;
-  };
-  expiresAt: number;
-}): string {
-  if (!authSecret) {
-    throw new Error('SCREENSHOT_AUTH_SECRET or BETTER_AUTH_SECRET is required.');
-  }
-  const payload = JSON.stringify({ ...input.session, expiresAt: input.expiresAt });
-  const signature = crypto
-    .createHmac('sha256', authSecret)
-    .update(payload)
-    .digest('base64url');
-  return Buffer.from(JSON.stringify({ ...input, signature })).toString('base64');
-}
-
-async function setActiveOrganisation(page: Page, organisationId: string): Promise<void> {
-  const cookies = await page.context().cookies();
-  const sessionDataCookie = cookies.find(
-    (cookie) =>
-      cookie.name === '__Host-blakpath.session_data' ||
-      cookie.name === '__Secure-blakpath.session_data' ||
-      cookie.name === 'blakpath.session_data',
-  );
-  if (!sessionDataCookie) throw new Error('session cache cookie is missing');
-  const decoded = JSON.parse(
-    Buffer.from(sessionDataCookie.value, 'base64').toString('utf8'),
-  ) as {
-    session: {
-      session: Record<string, unknown> & { activeOrganisationId?: string | null };
-      user: Record<string, unknown>;
-      updatedAt: number;
-      version: string;
-    };
-    expiresAt: number;
-  };
-  decoded.session.session.activeOrganisationId = organisationId;
-  decoded.session.updatedAt = Date.now();
-  await page.context().addCookies([
-    {
-      name: sessionDataCookie.name,
-      value: signSessionData(decoded),
-      domain: sessionDataCookie.domain,
-      path: sessionDataCookie.path,
-      expires: sessionDataCookie.expires,
-      httpOnly: sessionDataCookie.httpOnly,
-      secure: sessionDataCookie.secure,
-      sameSite: sessionDataCookie.sameSite,
-    },
-  ]);
 }
 
 async function main() {
@@ -125,38 +74,73 @@ async function main() {
     await page.getByLabel('Email').fill(email);
     await page.getByLabel('Password').fill(password);
     await page.getByRole('button', { name: 'Sign in', exact: true }).click();
-    await page.waitForTimeout(6000);
+    await page.waitForURL((url) => !url.pathname.startsWith('/sign-in'), {
+      timeout: 15_000,
+    });
 
     const memberships = await page.evaluate(async () => {
       const response = await fetch('/api/organisations', { credentials: 'include' });
+      if (!response.ok) {
+        throw new Error(`GET /api/organisations failed with ${response.status}`);
+      }
       return (await response.json()) as {
-        organisations: Array<{ organisationId: string }>;
+        organisations: Array<{ organisationId: string; slug?: string }>;
       };
     });
 
-    const organisationId = memberships.organisations[0]?.organisationId;
+    const organisationId =
+      memberships.organisations.find((org) => org.slug === 'dev-org')?.organisationId ??
+      memberships.organisations[0]?.organisationId;
     if (!organisationId) {
       throw new Error('No organisations were returned for the signed-in user.');
     }
 
-    await page.goto(pageUrl('/select-organisation'), {
-      waitUntil: 'domcontentloaded',
-    });
-    await page.getByRole('heading', { name: 'Choose an organisation' }).waitFor();
-    await page.screenshot({ path: output('organisation-picker.png'), fullPage: true });
+    await capture(
+      page,
+      '/select-organisation',
+      async () => {
+        await page.getByRole('heading', { name: 'Choose an organisation' }).waitFor();
+      },
+      'organisation-picker.png',
+    );
 
-    await setActiveOrganisation(page, organisationId);
-    await page.goto(pageUrl('/dashboard'), { waitUntil: 'domcontentloaded' });
+    // Select the active organisation through the Go backend API.
+    await page.evaluate(async (orgId) => {
+      const response = await fetch('/api/organisations/active', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ organisationId: orgId }),
+      });
+      if (!response.ok) {
+        throw new Error(`POST /api/organisations/active failed with ${response.status}`);
+      }
+    }, organisationId);
 
-    await page.getByRole('heading', { name: 'Dashboard' }).waitFor();
-    await page.getByRole('button', { name: 'Reset section order' }).waitFor();
-    await page.screenshot({ path: output('dashboard.png'), fullPage: true });
+    await capture(
+      page,
+      '/dashboard',
+      async () => {
+        await page.getByRole('heading', { name: 'Dashboard', exact: true }).waitFor();
+        await page.getByRole('button', { name: 'Reset section order' }).waitFor();
+      },
+      'dashboard.png',
+    );
+
+    await capture(
+      page,
+      '/applications',
+      async () => {
+        await page.getByRole('heading', { name: 'Applications', exact: true }).waitFor();
+      },
+      'applications.png',
+    );
 
     await capture(
       page,
       '/board',
       async () => {
-        await page.getByRole('heading', { name: 'Work board' }).waitFor();
+        await page.getByRole('heading', { name: 'Work board', exact: true }).waitFor();
         await page.getByRole('button', { name: 'Add task' }).waitFor();
       },
       'work-board.png',
@@ -166,7 +150,7 @@ async function main() {
       page,
       '/forms',
       async () => {
-        await page.getByRole('heading', { name: 'Forms' }).waitFor();
+        await page.getByRole('heading', { name: 'Forms', exact: true }).waitFor();
         await page.getByRole('button', { name: 'Create a form' }).waitFor();
       },
       'forms.png',
@@ -176,8 +160,9 @@ async function main() {
       page,
       '/meetings',
       async () => {
-        await page.getByRole('heading', { name: 'Committee meetings' }).waitFor();
-        await page.getByText('July confirmation committee').waitFor();
+        await page
+          .getByRole('heading', { name: 'Committee meetings', exact: true })
+          .waitFor();
       },
       'meetings.png',
     );
@@ -186,9 +171,13 @@ async function main() {
       page,
       '/settings/security',
       async () => {
-        await page.getByRole('heading', { name: 'Account security' }).waitFor();
-        await page.getByRole('heading', { name: 'Two-step verification' }).waitFor();
-        await page.getByRole('heading', { name: 'Passkeys' }).waitFor();
+        await page
+          .getByRole('heading', { name: 'Account security', exact: true })
+          .waitFor();
+        await page
+          .getByRole('heading', { name: 'Two-step verification', exact: true })
+          .waitFor();
+        await page.getByRole('heading', { name: 'Passkeys', exact: true }).waitFor();
       },
       'account-security.png',
     );

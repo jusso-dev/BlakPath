@@ -3,6 +3,8 @@ package governance
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -84,6 +86,256 @@ func TestGovernancePureHelpersUnit(t *testing.T) {
 	}
 	if !OperatorCanSetFlag("calendar-resource-hard-block", nil, true) {
 		t.Fatal("operator should be able to enable calendar-resource-hard-block")
+	}
+}
+
+func TestExtractConsentWordingMetaUnit(t *testing.T) {
+	// 1. Nil, empty, whitespace-only, and JSON null produce (nil, nil, nil).
+	for _, raw := range [][]byte{nil, {}, []byte("   "), []byte("null"), []byte("  null \n")} {
+		v, d, s := extractConsentWordingMeta(raw)
+		if v != nil || d != nil || s != nil {
+			t.Fatalf("extractConsentWordingMeta(%q) = (%v, %v, %v), want all nil", raw, v, d, s)
+		}
+	}
+
+	// 2. Canonical {title, version, body} matches JS JSON.stringify SHA-256 without HTML escaping.
+	raw := []byte(`{"title":"APP 5 & CoA <Notice>","version":"  2026.12  ","body":"We collect & hold records <safely>.","extraIgnored":true}`)
+	v, d, s := extractConsentWordingMeta(raw)
+	if v == nil || *v != "2026.12" {
+		t.Fatalf("version = %v, want 2026.12", v)
+	}
+	if s == nil || *s != string(raw) {
+		t.Fatalf("snapshotPlain mismatch: got %v", s)
+	}
+	wantCanon := `{"title":"APP 5 & CoA <Notice>","version":"2026.12","body":"We collect & hold records <safely>."}`
+	wantSum := sha256.Sum256([]byte(wantCanon))
+	wantHex := hex.EncodeToString(wantSum[:])
+	if d == nil || *d != wantHex {
+		t.Fatalf("digest = %v, want %s (canonical=%s)", d, wantHex, wantCanon)
+	}
+
+	// 3. UTF-8 safe 40-rune version cap (Aboriginal orthography / multi-byte runes).
+	longVer := strings.Repeat("ŋ", 45)
+	longRaw, _ := json.Marshal(map[string]any{"version": longVer, "body": "Consent body"})
+	vLong, dLong, _ := extractConsentWordingMeta(longRaw)
+	if vLong == nil || len([]rune(*vLong)) != 40 || *vLong != strings.Repeat("ŋ", 40) {
+		t.Fatalf("long UTF-8 version = %v, want 40 'ŋ' runes", vLong)
+	}
+	if dLong == nil || len(*dLong) != 64 {
+		t.Fatalf("expected 64-char sha256 hex digest, got %v", dLong)
+	}
+
+	// 4. Numeric version (integer & decimal).
+	vInt, dInt, _ := extractConsentWordingMeta([]byte(`{"version":2,"body":"Body v2"}`))
+	if vInt == nil || *vInt != "2" || dInt == nil {
+		t.Fatalf("numeric int version = (%v, %v), want (2, non-nil)", vInt, dInt)
+	}
+	vDec, _, _ := extractConsentWordingMeta([]byte(`{"version":1.5,"body":"Body v1.5"}`))
+	if vDec == nil || *vDec != "1.5" {
+		t.Fatalf("numeric float version = %v, want 1.5", vDec)
+	}
+
+	// 5. Blank/whitespace string version or non-string/number version yields nil version.
+	vBlank, dBlank, _ := extractConsentWordingMeta([]byte(`{"version":"   ","body":"No ver"}`))
+	if vBlank != nil || dBlank == nil {
+		t.Fatalf("blank version = (%v, %v), want (nil, non-nil)", vBlank, dBlank)
+	}
+	vBool, _, _ := extractConsentWordingMeta([]byte(`{"version":true,"body":"Bool ver"}`))
+	if vBool != nil {
+		t.Fatalf("boolean version = %v, want nil", vBool)
+	}
+
+	// 6. Fallback object without `body`: Postgres jsonb spaced JSON hashes identically to compact JSON.
+	spaced := []byte(`{"text": "Plain notice", "version": "v3"}`)
+	compact := []byte(`{"text":"Plain notice","version":"v3"}`)
+	vSpaced, dSpaced, _ := extractConsentWordingMeta(spaced)
+	vCompact, dCompact, _ := extractConsentWordingMeta(compact)
+	if vSpaced == nil || *vSpaced != "v3" || vCompact == nil || *vCompact != "v3" {
+		t.Fatalf("fallback version = (%v, %v), want v3", vSpaced, vCompact)
+	}
+	if dSpaced == nil || dCompact == nil || *dSpaced != *dCompact {
+		t.Fatalf("Postgres jsonb spaced digest %v != compact digest %v", dSpaced, dCompact)
+	}
+}
+
+func TestConsentHandlersValidationAndScopingUnit(t *testing.T) {
+	orgID := db.NewUUIDv7()
+	staffID := db.NewUUIDv7()
+	applicantID := db.NewUUIDv7()
+	otherUserID := db.NewUUIDv7()
+	clientID := db.NewUUIDv7()
+
+	h := NewHandler(Options{}) // nil pool/auth — exercises pure handler validation & scoping
+	router := chi.NewRouter()
+	h.RegisterRoutes(router)
+
+	staffTC := &db.TenantContext{
+		OrganisationID: orgID,
+		UserID:         staffID,
+		Roles:          []string{"case-officer"},
+		Permissions: map[string]bool{
+			string(permissions.PermApplicationCreate):       true,
+			string(permissions.PermApplicationUpdateIntake): true,
+			string(permissions.PermApplicationReadAny):      true,
+		},
+	}
+	applicantTC := &db.TenantContext{
+		OrganisationID: orgID,
+		UserID:         applicantID,
+		Roles:          []string{"applicant"},
+		Permissions: map[string]bool{
+			string(permissions.PermApplicationCreate): true,
+		},
+	}
+	noPermTC := &db.TenantContext{
+		OrganisationID: orgID,
+		UserID:         staffID,
+		Roles:          []string{"observer"},
+		Permissions:    map[string]bool{},
+	}
+
+	reqWithTC := func(tc *db.TenantContext, method, target string, payload any) *httptest.ResponseRecorder {
+		t.Helper()
+		var buf bytes.Buffer
+		if payload != nil {
+			_ = json.NewEncoder(&buf).Encode(payload)
+		}
+		req := httptest.NewRequest(method, target, &buf)
+		req.Header.Set("Content-Type", "application/json")
+		if tc != nil {
+			req = req.WithContext(db.WithTenantContext(req.Context(), tc))
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// --- Direct refuseForeignConsentSubject helper coverage ---
+	ctxStaff := db.WithTenantContext(context.Background(), staffTC)
+	if err := h.refuseForeignConsentSubject(ctxStaff, staffTC, &otherUserID, "consent.recorded", nil, false); err != nil {
+		t.Fatalf("staff should be allowed for foreign subject: %v", err)
+	}
+	if err := h.refuseForeignConsentSubject(ctxStaff, staffTC, nil, "consent.recorded", nil, true); err != nil {
+		t.Fatalf("staff should be allowed for client consent: %v", err)
+	}
+
+	ctxApplicant := db.WithTenantContext(context.Background(), applicantTC)
+	if err := h.refuseForeignConsentSubject(ctxApplicant, applicantTC, &applicantID, "consent.recorded", nil, false); err != nil {
+		t.Fatalf("applicant should be allowed for self without clientId: %v", err)
+	}
+	if err := h.refuseForeignConsentSubject(ctxApplicant, applicantTC, &otherUserID, "consent.recorded", nil, false); err == nil {
+		t.Fatal("applicant must be refused for foreign subjectUserId")
+	}
+	if err := h.refuseForeignConsentSubject(ctxApplicant, applicantTC, nil, "consent.recorded", nil, true); err == nil {
+		t.Fatal("applicant must be refused for non-account clientId")
+	}
+	if err := h.refuseForeignConsentSubject(ctxApplicant, applicantTC, &applicantID, "consent.recorded", nil, true); err == nil {
+		t.Fatal("applicant must be refused when clientId is set even with own subjectUserId")
+	}
+
+	// --- POST /api/consents validation ---
+	badPayloads := []struct {
+		name string
+		body map[string]any
+	}{
+		{"neither subject nor client", map[string]any{"purpose": "evidence-handling"}},
+		{"empty purpose", map[string]any{"subjectUserId": otherUserID, "purpose": "   "}},
+		{"purpose over 200 runes", map[string]any{"subjectUserId": otherUserID, "purpose": strings.Repeat("a", 201)}},
+		{"invalid subjectUserId", map[string]any{"subjectUserId": "not-a-uuid", "purpose": "evidence-handling"}},
+		{"invalid clientId", map[string]any{"clientId": "not-a-uuid", "purpose": "evidence-handling"}},
+		{"empty string subjectUserId with valid clientId", map[string]any{"subjectUserId": "", "clientId": clientID, "purpose": "evidence-handling"}},
+		{"empty string clientId with valid subjectUserId", map[string]any{"subjectUserId": otherUserID, "clientId": "", "purpose": "evidence-handling"}},
+		{"invalid method", map[string]any{"clientId": clientID, "purpose": "evidence-handling", "method": "telepathy"}},
+		{"verbal_witnessed missing witnessName", map[string]any{"clientId": clientID, "purpose": "evidence-handling", "method": "verbal_witnessed"}},
+		{"verbal_witnessed blank witnessName", map[string]any{"clientId": clientID, "purpose": "evidence-handling", "method": "verbal_witnessed", "witnessName": "   "}},
+		{"guardian_representative missing guardianName", map[string]any{"clientId": clientID, "purpose": "evidence-handling", "method": "guardian_representative", "guardianRelationship": "parent"}},
+		{"guardian_representative missing relationship", map[string]any{"clientId": clientID, "purpose": "evidence-handling", "method": "guardian_representative", "guardianName": "Aunty May"}},
+		{"guardian_representative invalid relationship", map[string]any{"clientId": clientID, "purpose": "evidence-handling", "method": "guardian_representative", "guardianName": "Aunty May", "guardianRelationship": "neighbour"}},
+		{"notes over 2000 runes", map[string]any{"clientId": clientID, "purpose": "evidence-handling", "notes": strings.Repeat("x", 2001)}},
+		{"invalid expiresAt", map[string]any{"clientId": clientID, "purpose": "evidence-handling", "expiresAt": "not-a-date"}},
+	}
+	for _, tc := range badPayloads {
+		rec := reqWithTC(staffTC, "POST", "/api/consents", tc.body)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("POST /api/consents (%s) = %d, want 400: %s", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Missing permission -> 403.
+	if rec := reqWithTC(noPermTC, "POST", "/api/consents", map[string]any{
+		"subjectUserId": otherUserID,
+		"purpose":       "evidence-handling",
+	}); rec.Code != http.StatusForbidden {
+		t.Errorf("POST /api/consents without perm = %d, want 403", rec.Code)
+	}
+
+	// Applicant-only self-scoping on POST /api/consents -> 403 for foreign user or clientId.
+	if rec := reqWithTC(applicantTC, "POST", "/api/consents", map[string]any{
+		"subjectUserId": otherUserID,
+		"purpose":       "representative-access",
+	}); rec.Code != http.StatusForbidden {
+		t.Errorf("applicant POST foreign subject = %d, want 403", rec.Code)
+	}
+	if rec := reqWithTC(applicantTC, "POST", "/api/consents", map[string]any{
+		"clientId": clientID,
+		"purpose":  "evidence-handling",
+	}); rec.Code != http.StatusForbidden {
+		t.Errorf("applicant POST clientId = %d, want 403", rec.Code)
+	}
+	if rec := reqWithTC(applicantTC, "POST", "/api/consents", map[string]any{
+		"subjectUserId": applicantID,
+		"clientId":      clientID,
+		"purpose":       "evidence-handling",
+	}); rec.Code != http.StatusForbidden {
+		t.Errorf("applicant POST self + clientId = %d, want 403", rec.Code)
+	}
+
+	// --- GET /api/consents validation & scoping ---
+	for _, path := range []string{
+		"/api/consents",
+		"/api/consents?subject=" + otherUserID + "&client=" + clientID,
+		"/api/consents?subject=bad-uuid",
+		"/api/consents?client=bad-uuid",
+	} {
+		if rec := reqWithTC(staffTC, "GET", path, nil); rec.Code != http.StatusBadRequest {
+			t.Errorf("GET %s = %d, want 400", path, rec.Code)
+		}
+	}
+	if rec := reqWithTC(noPermTC, "GET", "/api/consents?subject="+otherUserID, nil); rec.Code != http.StatusForbidden {
+		t.Errorf("GET /api/consents without perm = %d, want 403", rec.Code)
+	}
+	if rec := reqWithTC(applicantTC, "GET", "/api/consents?subject="+otherUserID, nil); rec.Code != http.StatusForbidden {
+		t.Errorf("applicant GET foreign subject = %d, want 403", rec.Code)
+	}
+	if rec := reqWithTC(applicantTC, "GET", "/api/consents?client="+clientID, nil); rec.Code != http.StatusForbidden {
+		t.Errorf("applicant GET client consents = %d, want 403", rec.Code)
+	}
+
+	// --- DELETE /api/consents/{id} validation & permission checks ---
+	if rec := reqWithTC(staffTC, "DELETE", "/api/consents/not-a-uuid", nil); rec.Code != http.StatusBadRequest {
+		t.Errorf("DELETE /api/consents invalid id = %d, want 400", rec.Code)
+	}
+	if rec := reqWithTC(noPermTC, "DELETE", "/api/consents/"+db.NewUUIDv7(), nil); rec.Code != http.StatusForbidden {
+		t.Errorf("DELETE /api/consents without perm = %d, want 403", rec.Code)
+	}
+
+	// --- POST /api/representatives applicant self-scoping & past expiresAt ---
+	if rec := reqWithTC(applicantTC, "POST", "/api/representatives", map[string]any{
+		"subjectUserId":        otherUserID,
+		"representativeUserId": staffID,
+		"purpose":              "Act on behalf",
+		"consentRecordId":      db.NewUUIDv7(),
+	}); rec.Code != http.StatusForbidden {
+		t.Errorf("applicant POST representative for foreign subject = %d, want 403", rec.Code)
+	}
+	if rec := reqWithTC(staffTC, "POST", "/api/representatives", map[string]any{
+		"subjectUserId":        otherUserID,
+		"representativeUserId": staffID,
+		"purpose":              "Expired rep",
+		"consentRecordId":      db.NewUUIDv7(),
+		"expiresAt":            time.Now().UTC().Add(-time.Hour).Format(time.RFC3339),
+	}); rec.Code != http.StatusBadRequest {
+		t.Errorf("POST representative with past expiresAt = %d, want 400", rec.Code)
 	}
 }
 
@@ -456,12 +708,24 @@ func TestAuditTeamsTasksConsentsIntegration(t *testing.T) {
 		t.Fatalf("POST /api/representatives without live consent = %d, want 403: %s", deniedRep.Code, deniedRep.Body.String())
 	}
 
+	// Seed organisation consent wording so wordingVersion, wordingSha256, and sealed snapshot are verified.
+	orgWording := `{"title":"Community Consent","version":"2026-v2","body":"I consent to this organisation holding my CoA records."}`
+	if _, err := env.pool.Exec(ctx, `
+		INSERT INTO organisation_settings (id, organisation_id, consent_wording)
+		VALUES ($1, $2, $3::jsonb)
+		ON CONFLICT (organisation_id) DO UPDATE SET consent_wording = EXCLUDED.consent_wording
+	`, db.NewUUIDv7(), env.orgID, orgWording); err != nil {
+		t.Fatalf("upsert organisation_settings consent_wording: %v", err)
+	}
+	wantVer, wantSHA, _ := extractConsentWordingMeta([]byte(orgWording))
+
 	// Record live consent for representative-access.
 	conRec := env.do(&env.adminA, "POST", "/api/consents", map[string]any{
 		"subjectUserId": env.staffC.userID,
 		"purpose":       "representative-access",
 		"method":        "verbal_witnessed",
 		"witnessName":   "Elder Witness",
+		"notes":         "Witnessed in community office",
 	})
 	if conRec.Code != http.StatusCreated {
 		t.Fatalf("POST /api/consents = %d: %s", conRec.Code, conRec.Body.String())
@@ -472,6 +736,39 @@ func TestAuditTeamsTasksConsentsIntegration(t *testing.T) {
 	_ = json.Unmarshal(conRec.Body.Bytes(), &conResp)
 	if conResp.Consent.WitnessName == nil || *conResp.Consent.WitnessName != "Elder Witness" {
 		t.Fatalf("expected decrypted witnessName, got %+v", conResp.Consent)
+	}
+	if conResp.Consent.WordingVersion == nil || *conResp.Consent.WordingVersion != *wantVer ||
+		conResp.Consent.WordingSHA256 == nil || *conResp.Consent.WordingSHA256 != *wantSHA {
+		t.Fatalf("unexpected wording metadata: ver=%v sha=%v want=(%s,%s)", conResp.Consent.WordingVersion, conResp.Consent.WordingSHA256, *wantVer, *wantSHA)
+	}
+	// Verify wording_snapshot & witness_name are sealed at rest in Postgres.
+	var rawSnap, rawWitness string
+	_ = env.pool.QueryRow(ctx, `SELECT wording_snapshot, witness_name FROM consent_records WHERE id = $1`, conResp.Consent.ID).Scan(&rawSnap, &rawWitness)
+	if strings.Contains(rawSnap, "Community Consent") || strings.Contains(rawWitness, "Elder Witness") {
+		t.Fatal("consent wording_snapshot or witness_name was not encrypted in DB")
+	}
+
+	// Non-account clientId consent with guardian_representative method + list by ?client=.
+	clientConRec := env.do(&env.adminA, "POST", "/api/consents", map[string]any{
+		"clientId":             c1Resp.Client.ID,
+		"purpose":              "evidence-handling",
+		"method":               "guardian_representative",
+		"guardianName":         "Aunty Pat Guardian",
+		"guardianRelationship": "elder_spokesperson",
+	})
+	if clientConRec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/consents (clientId) = %d: %s", clientConRec.Code, clientConRec.Body.String())
+	}
+	var clientConResp struct {
+		Consent ConsentRow `json:"consent"`
+	}
+	_ = json.Unmarshal(clientConRec.Body.Bytes(), &clientConResp)
+	if clientConResp.Consent.ClientID == nil || *clientConResp.Consent.ClientID != c1Resp.Client.ID || clientConResp.Consent.SubjectUserID != nil {
+		t.Fatalf("unexpected client consent binding: %+v", clientConResp.Consent)
+	}
+	listClientCon := env.do(&env.adminA, "GET", "/api/consents?client="+c1Resp.Client.ID, nil)
+	if listClientCon.Code != http.StatusOK || !strings.Contains(listClientCon.Body.String(), "Aunty Pat Guardian") {
+		t.Fatalf("GET /api/consents?client= = %d: %s", listClientCon.Code, listClientCon.Body.String())
 	}
 
 	// Request + activate representative access.
@@ -497,6 +794,17 @@ func TestAuditTeamsTasksConsentsIntegration(t *testing.T) {
 	// Withdrawing consent cascades revocation to active representative authorisation!
 	if wRec := env.do(&env.adminA, "DELETE", "/api/consents/"+conResp.Consent.ID, nil); wRec.Code != http.StatusOK {
 		t.Fatalf("DELETE /api/consents = %d: %s", wRec.Code, wRec.Body.String())
+	}
+	var firstRevokedAt time.Time
+	_ = env.pool.QueryRow(ctx, `SELECT revoked_at FROM consent_records WHERE id = $1`, conResp.Consent.ID).Scan(&firstRevokedAt)
+	// Idempotent second withdrawal succeeds and must NOT move revoked_at.
+	if wRec2 := env.do(&env.adminA, "DELETE", "/api/consents/"+conResp.Consent.ID, nil); wRec2.Code != http.StatusOK {
+		t.Fatalf("second DELETE /api/consents = %d: %s", wRec2.Code, wRec2.Body.String())
+	}
+	var secondRevokedAt time.Time
+	_ = env.pool.QueryRow(ctx, `SELECT revoked_at FROM consent_records WHERE id = $1`, conResp.Consent.ID).Scan(&secondRevokedAt)
+	if !secondRevokedAt.Equal(firstRevokedAt) {
+		t.Fatalf("idempotent re-withdrawal moved revoked_at from %v to %v", firstRevokedAt, secondRevokedAt)
 	}
 	var repStatus string
 	_ = env.pool.QueryRow(ctx, `SELECT status FROM representative_authorisations WHERE id = $1`, repResp.Authorisation.ID).Scan(&repStatus)

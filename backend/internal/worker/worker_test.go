@@ -71,13 +71,13 @@ func (m *mockRegistrar) Shutdown() {
 	m.shutdown = true
 }
 
-func TestAll13QueuesRegistered(t *testing.T) {
-	if len(AllQueues) != 13 {
-		t.Fatalf("len(AllQueues) = %d, want 13", len(AllQueues))
+func TestAll14QueuesRegistered(t *testing.T) {
+	if len(AllQueues) != 14 {
+		t.Fatalf("len(AllQueues) = %d, want 14", len(AllQueues))
 	}
 	weights := DefaultQueueWeights()
-	if len(weights) != 13 {
-		t.Fatalf("len(DefaultQueueWeights) = %d, want 13", len(weights))
+	if len(weights) != 14 {
+		t.Fatalf("len(DefaultQueueWeights) = %d, want 14", len(weights))
 	}
 	for _, q := range AllQueues {
 		if weights[q] <= 0 {
@@ -95,6 +95,7 @@ func TestIDsOnlyPayloadValidation(t *testing.T) {
 		body  string
 	}{
 		{QueueMalwareScan, `{"organisationId":"` + orgID + `","correlationId":"corr-1","evidenceId":"` + evID + `"}`},
+		{QueueImport, `{"organisationId":"` + orgID + `","correlationId":"corr-1","importJobId":"` + evID + `"}`},
 		{QueueEmail, `{"organisationId":"` + orgID + `","correlationId":"corr-1","invitationId":"` + evID + `","kind":"membership"}`},
 		{QueueEncryptionBackfill, `{"organisationId":"` + orgID + `","correlationId":"corr-1","cursor":"` + evID + `"}`},
 		{QueueAuditVerify, `{"organisationId":"platform","correlationId":"bp:scheduled:audit-verify:platform","platformChain":true}`},
@@ -111,6 +112,7 @@ func TestIDsOnlyPayloadValidation(t *testing.T) {
 		body  string
 	}{
 		{"PII email field", QueueEmail, `{"organisationId":"` + orgID + `","correlationId":"c1","email":"person@example.test"}`},
+		{"PII rows on import queue", QueueImport, `{"organisationId":"` + orgID + `","correlationId":"c1","importJobId":"` + evID + `","rows":[{"applicantName":"Jane"}]}`},
 		{"PII applicantName field", QueueNotification, `{"organisationId":"` + orgID + `","correlationId":"c1","applicantName":"Jane"}`},
 		{"PII body field", QueueEmail, `{"organisationId":"` + orgID + `","correlationId":"c1","body":"secret link"}`},
 		{"non-UUID orgId on tenant queue", QueueWebhook, `{"organisationId":"not-a-uuid","correlationId":"c1","deliveryId":"` + evID + `"}`},
@@ -211,6 +213,9 @@ func TestEnqueuerValidatesIDsOnlyAndEnqueues(t *testing.T) {
 	if err := enq.EnqueueMalwareScanDLQ(context.Background(), orgID, id, "corr-dlq"); err != nil {
 		t.Fatalf("EnqueueMalwareScanDLQ: %v", err)
 	}
+	if err := enq.EnqueueApplicationImport(context.Background(), orgID, id, "corr-imp"); err != nil {
+		t.Fatalf("EnqueueApplicationImport: %v", err)
+	}
 	if err := enq.EnqueueAuthEmail(context.Background(), AuthEmailPayload{
 		Kind: "password-reset",
 		To:   "user@example.test",
@@ -219,8 +224,8 @@ func TestEnqueuerValidatesIDsOnlyAndEnqueues(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("EnqueueAuthEmail: %v", err)
 	}
-	if len(mc.tasks) != 4 {
-		t.Fatalf("enqueued tasks = %d, want 4", len(mc.tasks))
+	if len(mc.tasks) != 5 {
+		t.Fatalf("enqueued tasks = %d, want 5", len(mc.tasks))
 	}
 }
 
@@ -228,7 +233,7 @@ func TestServeMuxGateMiddlewareAndAuthEmailHandler(t *testing.T) {
 	orgID := db.NewUUIDv7()
 	tenantPayload, _ := json.Marshal(TenantPayload{OrganisationID: orgID, CorrelationID: "c1"})
 
-	// 1) Paused tenant key returns ErrTenantKeyPaused
+	// 1) Paused tenant key returns ErrTenantKeyPaused (including import queue!)
 	procPaused := NewProcessor(Deps{
 		OrgLoader: func(context.Context, string) (string, bool, error) { return "active", true, nil },
 		KeyLoader: func(context.Context, string) (*string, error) { return strPtr("disabled"), nil },
@@ -238,6 +243,14 @@ func TestServeMuxGateMiddlewareAndAuthEmailHandler(t *testing.T) {
 	if !errors.Is(err, ErrTenantKeyPaused) {
 		t.Fatalf("paused task err = %v, want ErrTenantKeyPaused", err)
 	}
+	importPayload, _ := json.Marshal(ImportApplicationsPayload{
+		OrganisationID: orgID,
+		CorrelationID:  "c-imp",
+		ImportJobID:    db.NewUUIDv7(),
+	})
+	if err := mux.ProcessTask(context.Background(), asynq.NewTask(TaskImportApplications, importPayload)); !errors.Is(err, ErrTenantKeyPaused) {
+		t.Fatalf("paused import task err = %v, want ErrTenantKeyPaused", err)
+	}
 
 	// 2) Inactive org drops silently (nil) without invoking handler
 	procSuspended := NewProcessor(Deps{
@@ -246,6 +259,9 @@ func TestServeMuxGateMiddlewareAndAuthEmailHandler(t *testing.T) {
 	})
 	if err := procSuspended.ServeMux().ProcessTask(context.Background(), asynq.NewTask(TaskRetentionSweep, tenantPayload)); err != nil {
 		t.Fatalf("suspended org task should drop with nil, got %v", err)
+	}
+	if err := procSuspended.ServeMux().ProcessTask(context.Background(), asynq.NewTask(TaskImportApplications, importPayload)); err != nil {
+		t.Fatalf("suspended org import task should drop with nil, got %v", err)
 	}
 
 	// 3) auth-email delivers password reset over local mock SMTP listener

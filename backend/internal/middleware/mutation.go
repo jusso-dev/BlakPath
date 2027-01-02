@@ -8,22 +8,22 @@ import (
 	"github.com/jusso-dev/BlakPath/backend/internal/config"
 )
 
-// MutationOriginExemptPrefixes lists the exact 8 non-cookie-authenticated API
-// prefixes exempt from the Origin + application/json mutation gate (matching
-// src/lib/http/mutation-guard.ts).
+// MutationOriginExemptPrefixes lists the exact 7 non-cookie-authenticated API
+// prefixes exempt from the Origin + application/json mutation gate.
+// Note: only bearer-token /api/scim/v2 routes are exempt; cookie-authenticated
+// /api/scim/credentials management routes remain protected by MutationGuard.
 var MutationOriginExemptPrefixes = []string{
 	"/api/auth",
 	"/api/mcp",
 	"/api/v1",
-	"/api/scim",
+	"/api/scim/v2",
 	"/api/email/events",
-	"/api/admin/pilot-bootstrap",
 	"/api/public",
 	"/api/csp-report",
 }
 
 // IsMutationOriginExempt reports whether pathname matches or sits under one of
-// the 8 exempt prefixes.
+// the 7 exempt prefixes.
 func IsMutationOriginExempt(pathname string) bool {
 	for _, prefix := range MutationOriginExemptPrefixes {
 		if pathname == prefix || strings.HasPrefix(pathname, prefix+"/") {
@@ -82,7 +82,7 @@ func EvaluateCookieMutation(pathname, method, origin, contentType, appOrigin str
 }
 
 // MutationGuard enforces same-origin Origin header and application/json
-// Content-Type on non-GET/HEAD /api/* mutations outside the 8 exempt prefixes,
+// Content-Type on non-GET/HEAD /api/* mutations outside the 7 exempt prefixes,
 // returning 403 {"error":"Forbidden"} with Cache-Control: no-store.
 func MutationGuard(cfg *config.Config) func(http.Handler) http.Handler {
 	appOrigin := ""

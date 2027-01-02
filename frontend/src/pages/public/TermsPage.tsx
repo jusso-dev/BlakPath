@@ -71,29 +71,59 @@ export function TermsPage() {
           </p>
         </section>
 
+        <section aria-labelledby="terms-custody" className="space-y-3">
+          <h2 id="terms-custody" className="text-foreground text-xl font-semibold">
+            Record custody, agreements, and offboarding
+          </h2>
+          <p>
+            Each participating organisation retains ownership and custody of its
+            application, genealogy, evidence, correspondence, consent, and certificate
+            records. Where an organisation holds its own encryption key, it may disable or
+            revoke that key at any time to halt access to sealed records.
+          </p>
+          <p>
+            These terms apply to general portal and staff use and operate alongside each
+            organisation&rsquo;s written service agreement and applicable Australian
+            privacy and public-records laws. Where a written agreement with an
+            organisation differs, that agreement takes precedence for that organisation.
+          </p>
+        </section>
+
         <section aria-labelledby="terms-verification" className="space-y-3">
           <h2 id="terms-verification" className="text-foreground text-xl font-semibold">
-            Certificate verification and privacy
+            Certificate verification, security, and privacy
           </h2>
           <p>
             Public certificate verification confirms only whether a certificate code was
-            issued, revoked, or superseded by the named organisation. For how information
-            is protected and governed, see{' '}
+            issued, revoked, or superseded by the named organisation. Do not report a
+            suspected security vulnerability or unauthorised access in a public forum, and
+            never share personal information or evidence in support tickets.
+          </p>
+          <p>
+            For how information is protected and governed, see{' '}
             <Link href="/privacy" className="text-primary underline underline-offset-4">
               Privacy
-            </Link>{' '}
-            and{' '}
+            </Link>
+            ,{' '}
             <Link
               href="/key-custody"
               className="text-primary underline underline-offset-4"
             >
               Key custody
             </Link>
+            , and{' '}
+            <Link
+              href="/accessibility"
+              className="text-primary underline underline-offset-4"
+            >
+              Accessibility
+            </Link>
             . For help with an application or organisation process, visit{' '}
             <Link href="/support" className="text-primary underline underline-offset-4">
               Support
             </Link>
-            .
+            . These terms are governed by the laws of Australia and may be updated with
+            advance notice to participating organisations.
           </p>
         </section>
       </div>

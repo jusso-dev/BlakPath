@@ -17,12 +17,17 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/jusso-dev/BlakPath/backend/internal/config"
 	"github.com/jusso-dev/BlakPath/backend/internal/db"
@@ -822,6 +827,187 @@ func TestProtectedStaffRoutesRejectAnonymous(t *testing.T) {
 		r.ServeHTTP(rec, req)
 		if rec.Code != http.StatusUnauthorized {
 			t.Errorf("%s %s anonymous status = %d, want 401", tc.method, tc.path, rec.Code)
+		}
+	}
+}
+
+type fakeStringIDRows struct {
+	pgx.Rows
+	ids  []string
+	idx  int
+	err  error
+	done bool
+}
+
+func (r *fakeStringIDRows) Close()                                       { r.done = true }
+func (r *fakeStringIDRows) Err() error                                   { return r.err }
+func (r *fakeStringIDRows) CommandTag() pgconn.CommandTag                { return pgconn.NewCommandTag("DELETE") }
+func (r *fakeStringIDRows) FieldDescriptions() []pgconn.FieldDescription { return nil }
+func (r *fakeStringIDRows) RawValues() [][]byte                          { return nil }
+func (r *fakeStringIDRows) Conn() *pgx.Conn                              { return nil }
+func (r *fakeStringIDRows) Values() ([]any, error)                       { return nil, nil }
+func (r *fakeStringIDRows) Next() bool {
+	if r.idx >= len(r.ids) {
+		return false
+	}
+	r.idx++
+	return true
+}
+func (r *fakeStringIDRows) Scan(dest ...any) error {
+	if len(dest) != 1 {
+		return errors.New("unexpected scan count")
+	}
+	p, ok := dest[0].(*string)
+	if !ok {
+		return errors.New("expected *string scan target")
+	}
+	*p = r.ids[r.idx-1]
+	return nil
+}
+
+type fakeSCIMSessionQuerier struct {
+	gotSQL  string
+	gotArgs []any
+	rows    pgx.Rows
+	err     error
+}
+
+func (f *fakeSCIMSessionQuerier) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
+	f.gotSQL = sql
+	f.gotArgs = append([]any(nil), args...)
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.rows, nil
+}
+
+func TestSCIMOrgScopedSessionRevocation(t *testing.T) {
+	orgA := db.NewUUIDv7()
+	orgB := db.NewUUIDv7()
+	userID := db.NewUUIDv7()
+
+	t.Run("policy scopes revocation to deactivated org and preserves other org sessions", func(t *testing.T) {
+		if !ShouldRevokeSessionOnSCIMDeactivate(&orgA, orgA, true, false) {
+			t.Fatal("session in deactivated org must be revoked")
+		}
+		if ShouldRevokeSessionOnSCIMDeactivate(&orgB, orgA, true, false) {
+			t.Fatal("session in unrelated org must NOT be revoked")
+		}
+		if ShouldRevokeSessionOnSCIMDeactivate(&orgB, orgA, false, false) {
+			t.Fatal("session in unrelated org must NEVER be revoked")
+		}
+		if ShouldRevokeSessionOnSCIMDeactivate(nil, orgA, true, false) {
+			t.Fatal("org-less session must be preserved when user has another active membership")
+		}
+		if ShouldRevokeSessionOnSCIMDeactivate(nil, orgA, false, true) {
+			t.Fatal("org-less session must be preserved for platform operators")
+		}
+		if !ShouldRevokeSessionOnSCIMDeactivate(nil, orgA, false, false) {
+			t.Fatal("org-less session must be revoked when user has no other active memberships")
+		}
+	})
+
+	t.Run("deleteOrgScopedSessions SQL filters by user_id and active_organisation_id", func(t *testing.T) {
+		sessID1 := db.NewUUIDv7()
+		sessID2 := db.NewUUIDv7()
+		q := &fakeSCIMSessionQuerier{
+			rows: &fakeStringIDRows{ids: []string{sessID1, sessID2}},
+		}
+		revoked, err := deleteOrgScopedSessions(context.Background(), q, userID, orgA)
+		if err != nil {
+			t.Fatalf("deleteOrgScopedSessions error: %v", err)
+		}
+		if len(revoked) != 2 || revoked[0] != sessID1 || revoked[1] != sessID2 {
+			t.Fatalf("revoked = %v, want [%s %s]", revoked, sessID1, sessID2)
+		}
+		if len(q.gotArgs) != 2 || q.gotArgs[0] != userID || q.gotArgs[1] != orgA {
+			t.Fatalf("args = %v, want [%s %s]", q.gotArgs, userID, orgA)
+		}
+		sqlLower := strings.ToLower(q.gotSQL)
+		if !strings.Contains(sqlLower, "active_organisation_id = $2") {
+			t.Fatalf("expected active_organisation_id = $2 scope in SQL:\n%s", q.gotSQL)
+		}
+		if !strings.Contains(sqlLower, "m.organisation_id <> $2") {
+			t.Fatalf("expected other active membership guard for NULL active_organisation_id in SQL:\n%s", q.gotSQL)
+		}
+	})
+}
+
+func TestWebhookEventCatalogueContract(t *testing.T) {
+	expected := []string{
+		"application.submitted",
+		"decision.finalised",
+		"certificate.signed",
+		"certificate.revoked",
+		"form.response_submitted",
+		"evidence.scan_infected",
+	}
+
+	if len(WebhookEvents) != len(expected) {
+		t.Fatalf("len(WebhookEvents) = %d, want %d (%v)", len(WebhookEvents), len(expected), WebhookEvents)
+	}
+	seen := make(map[string]bool, len(WebhookEvents))
+	for i, want := range expected {
+		if WebhookEvents[i] != want {
+			t.Errorf("WebhookEvents[%d] = %q, want %q", i, WebhookEvents[i], want)
+		}
+		if seen[want] {
+			t.Errorf("duplicate event in WebhookEvents: %q", want)
+		}
+		seen[want] = true
+		if !IsWebhookEvent(want) {
+			t.Errorf("IsWebhookEvent(%q) = false, want true", want)
+		}
+	}
+
+	for _, bad := range []string{"", "application.deleted", "certificate.issued", "evidence.clean", "*"} {
+		if IsWebhookEvent(bad) {
+			t.Errorf("IsWebhookEvent(%q) = true, want false", bad)
+		}
+	}
+
+	publicResolver := func(_ context.Context, _ string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("93.184.216.34")}, nil
+	}
+
+	// All supported events including certificate.revoked are accepted and deduplicated.
+	_, events, err := ValidateCreateWebhookInput(context.Background(), CreateWebhookInput{
+		URL:    "https://hooks.example.org/events",
+		Events: append(append([]string{}, expected...), "certificate.revoked"),
+	}, "", publicResolver)
+	if err != nil {
+		t.Fatalf("ValidateCreateWebhookInput failed for supported events: %v", err)
+	}
+	if len(events) != len(expected) {
+		t.Fatalf("deduplicated events len = %d, want %d (%v)", len(events), len(expected), events)
+	}
+
+	// Unknown event is rejected with 400 validation error.
+	if _, _, err := ValidateCreateWebhookInput(context.Background(), CreateWebhookInput{
+		URL:    "https://hooks.example.org/events",
+		Events: []string{"certificate.revoked", "unknown.event"},
+	}, "", publicResolver); err == nil {
+		t.Fatal("expected error for unknown webhook event")
+	}
+
+	// Verify UI webhooks-panel.tsx EVENT_OPTIONS stays in exact parity with Go WebhookEvents.
+	panelPath := filepath.Join("..", "..", "..", "..", "frontend", "src", "components", "staff-tools", "webhooks-panel.tsx")
+	src, err := os.ReadFile(panelPath)
+	if err != nil {
+		t.Fatalf("read webhooks-panel.tsx for contract check: %v", err)
+	}
+	re := regexp.MustCompile(`\{\s*value:\s*'([^']+)',\s*label:`)
+	matches := re.FindAllStringSubmatch(string(src), -1)
+	var uiEvents []string
+	for _, m := range matches {
+		uiEvents = append(uiEvents, m[1])
+	}
+	if len(uiEvents) != len(WebhookEvents) {
+		t.Fatalf("UI EVENT_OPTIONS = %v, Go WebhookEvents = %v", uiEvents, WebhookEvents)
+	}
+	for i, ev := range WebhookEvents {
+		if uiEvents[i] != ev {
+			t.Errorf("UI EVENT_OPTIONS[%d] = %q, want Go WebhookEvents[%d] = %q", i, uiEvents[i], i, ev)
 		}
 	}
 }

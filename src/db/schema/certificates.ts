@@ -3,6 +3,7 @@ import {
   type AnyPgColumn,
   index,
   integer,
+  jsonb,
   pgTable,
   text,
   timestamp,
@@ -159,6 +160,13 @@ export const certificates = pgTable(
     }),
     revokedAt: timestamp('revoked_at', { withTimezone: true }),
     revokedReason: text('revoked_reason'),
+    /**
+     * Non-null ONLY on imported legacy pre-BlakPath certificates. Records
+     * explicit provenance ("Imported legacy human record (issued before BlakPath)"),
+     * original issuer, and issue date so public verification recognizes it as a
+     * pre-BlakPath record rather than a BlakPath-signed certificate.
+     */
+    legacyProvenance: jsonb('legacy_provenance'),
     ...timestamps,
     ...rowVersion,
     ...softDelete,

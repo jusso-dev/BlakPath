@@ -305,3 +305,11 @@ export const organisationKeyRewrapStatus = pgEnum('organisation_key_rewrap_statu
   'completed',
   'failed',
 ]);
+
+/** Lifecycle of a background legacy application import job. */
+export const importJobStatus = pgEnum('import_job_status', [
+  'queued',
+  'processing',
+  'completed',
+  'failed',
+]);

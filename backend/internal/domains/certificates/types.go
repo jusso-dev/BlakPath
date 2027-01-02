@@ -100,14 +100,16 @@ type CheckHolderInput struct {
 // PublicCertificateView is the ONLY projection returned on public verification.
 // Never includes applicant name, date of birth, revoke reason, or replacement code.
 type PublicCertificateView struct {
-	Valid            bool    `json:"valid"`
-	Reference        string  `json:"reference"`
-	OrganisationName string  `json:"organisationName"`
-	Status           string  `json:"status"`
-	SignedOn         *string `json:"signedOn"`
-	SignatureValid   bool    `json:"signatureValid"`
-	PayloadIntact    bool    `json:"payloadIntact"`
-	HolderBound      bool    `json:"holderBound"`
+	Valid                bool    `json:"valid"`
+	Reference            string  `json:"reference"`
+	OrganisationName     string  `json:"organisationName"`
+	Status               string  `json:"status"`
+	SignedOn             *string `json:"signedOn"`
+	SignatureValid       bool    `json:"signatureValid"`
+	PayloadIntact        bool    `json:"payloadIntact"`
+	HolderBound          bool    `json:"holderBound"`
+	IssuedBeforeBlakPath bool    `json:"issuedBeforeBlakPath,omitempty"`
+	ProvenanceNote       string  `json:"provenanceNote,omitempty"`
 }
 
 // CertificateLookup is returned by VerifyCertificate for pagedata and callers.

@@ -709,12 +709,44 @@ func isOnlyActiveAdministrator(ctx context.Context, tx pgx.Tx, orgID, membership
 	return len(ids) == 1 && ids[0] == membershipID, nil
 }
 
-// deleteOrgScopedSessions revokes sessions for userID strictly scoped to orgID
-// so suspending/revoking in one tenant never drops the user's sessions in other orgs.
-func deleteOrgScopedSessions(ctx context.Context, tx pgx.Tx, userID, orgID string) ([]string, error) {
-	rows, err := tx.Query(ctx,
+type scimSessionQuerier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+// ShouldRevokeSessionOnSCIMDeactivate reports whether a session should be revoked
+// when SCIM suspends or revokes a user's membership in deactivatedOrgID.
+// Sessions active in another organisation are never terminated. Org-less sessions
+// (active_organisation_id IS NULL) are only terminated when the user has no other
+// active memberships and is not a platform operator.
+func ShouldRevokeSessionOnSCIMDeactivate(sessionOrgID *string, deactivatedOrgID string, hasOtherActiveMemberships, isPlatformOperator bool) bool {
+	if sessionOrgID != nil && *sessionOrgID != "" {
+		return *sessionOrgID == deactivatedOrgID
+	}
+	return !hasOtherActiveMemberships && !isPlatformOperator
+}
+
+// deleteOrgScopedSessions revokes sessions for userID scoped to orgID so
+// suspending/revoking in one tenant never drops the user's sessions in unrelated
+// organisations. Org-less sessions (active_organisation_id IS NULL) are only
+// revoked if the user has no other active memberships and is not a platform operator.
+func deleteOrgScopedSessions(ctx context.Context, q scimSessionQuerier, userID, orgID string) ([]string, error) {
+	rows, err := q.Query(ctx,
 		`DELETE FROM sessions
-		 WHERE user_id = $1 AND active_organisation_id = $2
+		 WHERE user_id = $1
+		   AND (
+		     active_organisation_id = $2
+		     OR (
+		       active_organisation_id IS NULL
+		       AND NOT EXISTS (
+		         SELECT 1 FROM memberships m
+		         WHERE m.user_id = $1 AND m.organisation_id <> $2 AND m.status = 'active'
+		       )
+		       AND NOT EXISTS (
+		         SELECT 1 FROM users u
+		         WHERE u.id = $1 AND u.is_platform_operator = true
+		       )
+		     )
+		   )
 		 RETURNING id`,
 		userID, orgID,
 	)
