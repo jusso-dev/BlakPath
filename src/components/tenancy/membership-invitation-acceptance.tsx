@@ -5,7 +5,7 @@ import { useState } from 'react';
 
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Card, CardContent, CardHeader } from '@/components/ui/card';
 import type { MembershipInvitationPreview } from '@/domains/memberships';
 import { useHydrated } from '@/lib/hooks/use-hydrated';
 
@@ -72,7 +72,7 @@ export function MembershipInvitationAcceptance({
         return;
       }
       // eslint-disable-next-line @next/next/no-location-assign-relative-destination -- full document load so Server Components see the accepted membership
-      window.location.assign('/dashboard');
+      window.location.assign('/home');
     } catch {
       setError('We could not reach the service. Please try again.');
     } finally {
@@ -82,17 +82,24 @@ export function MembershipInvitationAcceptance({
 
   if (!preview) {
     return (
-      <Alert tone="warning" title="This invitation is no longer available">
-        It may have expired, been cancelled, already been accepted, or been replaced by a
-        newer invitation. Ask the organisation to send a new one.
-      </Alert>
+      <div className="grid gap-4">
+        <h1 className="text-2xl font-semibold tracking-tight">
+          This invitation is no longer available
+        </h1>
+        <Alert tone="warning" title="Invitation unavailable">
+          It may have expired, been cancelled, already been accepted, or been replaced by
+          a newer invitation. Ask the organisation to send a new one.
+        </Alert>
+      </div>
     );
   }
 
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Join {preview.organisationName}</CardTitle>
+        <h1 className="text-foreground text-xl font-semibold">
+          Join {preview.organisationName}
+        </h1>
       </CardHeader>
       <CardContent className="grid gap-5">
         <div>
@@ -138,7 +145,7 @@ export function MembershipInvitationAcceptance({
               }}
               className="grid gap-3 rounded-lg border p-4"
             >
-              <h3 className="font-semibold">Create your account</h3>
+              <h2 className="font-semibold">Create your account</h2>
               <div className="grid gap-1">
                 <label htmlFor="invite-name" className="text-xs font-medium">
                   Your name

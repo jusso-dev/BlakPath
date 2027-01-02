@@ -467,6 +467,7 @@ export function CaseGovernanceWorkspace({
                             id={`vote-choice-${decision.id}`}
                             value={voteChoice}
                             onChange={(event) => setVoteChoice(event.target.value)}
+                            disabled={!hydrated || busy !== null}
                             className="border-input bg-surface mt-2 h-10 w-full rounded-md border px-3 text-sm"
                           >
                             <option value="for">For</option>
@@ -488,7 +489,11 @@ export function CaseGovernanceWorkspace({
                           />
                         </div>
                       </div>
-                      <Button type="submit" variant="outline" disabled={busy !== null}>
+                      <Button
+                        type="submit"
+                        variant="outline"
+                        disabled={!hydrated || busy !== null}
+                      >
                         {busy === `vote:${decision.id}`
                           ? 'Recording…'
                           : decision.currentUserVote
@@ -531,6 +536,7 @@ export function CaseGovernanceWorkspace({
                             id={`final-outcome-${decision.id}`}
                             value={finalOutcome}
                             onChange={(event) => setFinalOutcome(event.target.value)}
+                            disabled={!hydrated || busy !== null}
                             className="border-input bg-surface mt-2 h-10 w-full rounded-md border px-3 text-sm"
                           >
                             {outcomeOptions.map((option) => (
@@ -609,6 +615,7 @@ export function CaseGovernanceWorkspace({
                     id="proposed-outcome"
                     value={proposedOutcome}
                     onChange={(event) => setProposedOutcome(event.target.value)}
+                    disabled={!hydrated || busy !== null}
                     className="border-input bg-surface mt-2 h-10 w-full rounded-md border px-3 text-sm"
                   >
                     {outcomeOptions.map((option) => (

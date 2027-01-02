@@ -4,6 +4,7 @@ import {
   CertificateTemplateForm,
   type TemplateFormInitial,
 } from '@/components/certificates/template-form';
+import { ForbiddenNotice } from '@/components/errors/forbidden-notice';
 import { getCertificateTemplate } from '@/domains/certificates';
 import { handlePageError } from '@/lib/http/page-errors';
 import { withRequestTenant } from '@/lib/http/tenant-route';
@@ -38,9 +39,9 @@ export default async function CertificateTemplatePage() {
 
   if (denied) {
     return (
-      <p className="text-muted-foreground mx-auto w-full max-w-2xl px-4 py-8 sm:px-6">
+      <ForbiddenNotice title="You do not have access to certificate template settings">
         Only organisation administrators can edit the certificate template.
-      </p>
+      </ForbiddenNotice>
     );
   }
 

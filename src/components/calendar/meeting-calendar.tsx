@@ -236,6 +236,7 @@ export function MeetingCalendar({
   canCreateEvent = true,
   canUpdateEvent = true,
   canDeleteEvent = false,
+  canImportMeetings = true,
   currentUserId,
   staffOptions = [],
 }: {
@@ -244,6 +245,7 @@ export function MeetingCalendar({
   canCreateEvent?: boolean;
   canUpdateEvent?: boolean;
   canDeleteEvent?: boolean;
+  canImportMeetings?: boolean;
   currentUserId?: string;
   staffOptions?: readonly CalendarDetailStaffOption[];
 }) {
@@ -802,23 +804,27 @@ export function MeetingCalendar({
                   Download calendar file
                 </a>
               </Button>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={pending}
-                onClick={() => fileInput.current?.click()}
-              >
-                {pending ? 'Adding…' : 'Add calendar file'}
-              </Button>
-              <input
-                ref={fileInput}
-                type="file"
-                accept=".ics,text/calendar"
-                className="sr-only"
-                aria-label="Upload calendar file"
-                onChange={onImportFile}
-              />
+              {canImportMeetings ? (
+                <>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={pending}
+                    onClick={() => fileInput.current?.click()}
+                  >
+                    {pending ? 'Adding…' : 'Add calendar file'}
+                  </Button>
+                  <input
+                    ref={fileInput}
+                    type="file"
+                    accept=".ics,text/calendar"
+                    className="sr-only"
+                    aria-label="Upload calendar file"
+                    onChange={onImportFile}
+                  />
+                </>
+              ) : null}
             </div>
           </div>
 

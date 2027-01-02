@@ -115,7 +115,9 @@ test('calendar: create, views, attendees, reminder, reschedule, ICS, conflict', 
       mimeType: 'text/calendar',
       buffer: Buffer.from(ics),
     });
-    await expect(page.getByRole('status')).toHaveText('Imported 1 meeting(s).');
+    await expect(page.getByRole('status')).toHaveText(
+      'Imported 1 meeting. 1 meeting repeats: only the first date was added.',
+    );
     await page.reload();
     await expect(page.getByText(meetingTitle, { exact: false }).first()).toBeVisible({
       timeout: 15_000,
