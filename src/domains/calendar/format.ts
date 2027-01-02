@@ -31,3 +31,15 @@ export function formatEventTime(at: Date, timeZone: string | null | undefined): 
     return format(at, DEFAULT_EVENT_TIMEZONE);
   }
 }
+
+/**
+ * A date and time for a page drawn on the server, e.g. "28 Dec 2026, 7:24 pm". The
+ * server's own clock is usually set to UTC, so the zone has to be named.
+ */
+export function formatServerTime(at: Date): string {
+  return new Intl.DateTimeFormat('en-AU', {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+    timeZone: DEFAULT_EVENT_TIMEZONE,
+  }).format(at);
+}

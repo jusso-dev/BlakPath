@@ -1,3 +1,4 @@
+import { formatServerTime } from '@/domains/calendar/format';
 import Link from 'next/link';
 import { ForbiddenNotice } from '@/components/errors/forbidden-notice';
 import { FormBuilder } from '@/components/forms/form-builder';
@@ -154,7 +155,7 @@ export default async function FormEditorPage({
                       {response.respondentName ?? response.respondentEmail ?? 'Anonymous'}
                     </span>
                     <span>·</span>
-                    <span>{response.submittedAt.toLocaleString()}</span>
+                    <span>{formatServerTime(response.submittedAt)}</span>
                   </div>
                   <dl className="grid gap-1 text-sm sm:grid-cols-[max-content_1fr] sm:gap-x-4">
                     {answerEntries(fields, response.answers).map((entry) => (

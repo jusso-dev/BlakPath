@@ -1,4 +1,5 @@
 import Link from 'next/link';
+import { formatServerTime } from '@/domains/calendar/format';
 import { formatAnswerValue, type FormField } from '@/lib/forms/fields';
 
 /**
@@ -61,12 +62,7 @@ export function CaseFormResponses({ responses }: { responses: CaseFormResponseVi
                 {response.respondentName ?? response.respondentEmail ?? 'Anonymous'}
               </span>
               <span>·</span>
-              <span>
-                {new Date(response.submittedAt).toLocaleString('en-AU', {
-                  dateStyle: 'medium',
-                  timeStyle: 'short',
-                })}
-              </span>
+              <span>{formatServerTime(new Date(response.submittedAt))}</span>
               {response.noticeAcknowledgedAt ? (
                 <>
                   <span>·</span>
