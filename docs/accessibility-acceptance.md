@@ -1,30 +1,49 @@
 # Accessibility acceptance
 
-BlakPath targets WCAG 2.2 AA for public, applicant and staff journeys. Automated
-checks are a release gate, not a substitute for testing with people who use
-assistive technology or for an assisted review with representative
-non-technical users.
+BlakPath targets WCAG 2.2 AA for public, applicant and staff journeys across
+the production Go HTTP server (`backend/bin/blakpath-server`) and Vite React 19
+single-page application (`frontend/dist`). Automated checks are a release gate,
+not a substitute for testing with people who use assistive technology or for an
+assisted review with representative non-technical users.
 
 ## Automated release gate
 
-`pnpm test:e2e` runs axe against these supported journeys in Chromium:
+`pnpm test:e2e` (running against the Go + Vite React 19 SPA stack by default via
+`PLAYWRIGHT_SERVER=go`) runs axe-core against these supported journeys in
+Chromium:
 
 - public landing, accessibility, privacy, support, organisation discovery,
-  the start-application page and certificate verification;
+  the start-application page and certificate verification (including legacy
+  pre-BlakPath certificate provenance);
 - the applicant portal: own applications, recorded status, evidence upload,
   shared notes and withdraw, including visible keyboard focus;
-- sign in, sign up, password reset and organisation selection;
+- sign in, sign up, password reset, MFA enrolment and organisation selection;
 - dashboard, application register and case view, work board, forms and the
   notifications menu;
 - keyboard-only notification-menu use, task creation and movement, form
   creation, and public form completion;
-- committee calendar import/view/export, membership lifecycle controls and
-  account-security failure/sign-out journeys;
+- committee meetings (`/meetings`), ICS calendar import/view/export, and the
+  Microsoft Outlook Calendar sync dialog (`tests/e2e/outlook-and-import-v2.spec.ts`),
+  including its expandable "How it works" confidentiality walkthrough, Escape
+  key dismissal, OAuth callback status/error banners, and 423/403/500 error
+  states;
+- Legacy Application Import v2 (`/imports`) CSV/text upload, dry-run preview,
+  and idempotent import UX (`tests/e2e/outlook-and-import-v2.spec.ts`);
+- representative authorisations (`/representatives`) including authority status,
+  linked consent, and expiry badges (`tests/e2e/outlook-and-import-v2.spec.ts`);
+- membership lifecycle controls and account-security failure/sign-out journeys;
+- full 11-role route access, Separation of Duties, and WCAG 2.2 AA matrix
+  (`tests/e2e/role-page-matrix.spec.ts`) covering `applicant`,
+  `applicant-representative`, `intake-officer`, `case-officer`,
+  `genealogy-officer`, `elder-cultural-authority`, `committee-member`,
+  `committee-chair`, `records-officer`, pure `organisation-admin`, and
+  `platform-operator` across both permitted and access-denied views;
 - chart accessible names, visible keyboard focus, status announcements, errors
   and focus transfer after successful form submission.
 
 The test fails for any axe violation tagged WCAG 2 A/AA, WCAG 2.1 AA or WCAG
-2.2 AA. CI runs the suite on every pull request to `main`.
+2.2 AA, as well as any uncaught page error or Content Security Policy
+violation. CI runs the suite on every pull request to `main`.
 
 ## Manual screen-reader and keyboard check
 
@@ -46,7 +65,10 @@ Record whether the reviewer can:
    drag instructions and result announcement;
 6. complete and submit a public form, correct an error and hear the success
    confirmation;
-7. understand every dashboard chart from its accessible name without relying
+7. open and dismiss the Microsoft Outlook Calendar sync dialog from `/meetings`,
+   navigate the `/imports` dry-run workflow, and read authority status and
+   expiry badges on `/representatives`;
+8. understand every dashboard chart from its accessible name without relying
    on colour, shape or position.
 
 ## Assisted usability review record

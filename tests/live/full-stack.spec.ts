@@ -121,7 +121,7 @@ test('seeded users complete the database, scan, email and public-form journey', 
       { timeout: 120_000, intervals: [1_000, 2_000, 5_000] },
     )
     .toBe(1);
-  await expect(page.getByRole('link', { name: 'Download' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Download' })).toBeVisible();
 
   await page.goto('/forms');
   await page.getByRole('button', { name: 'Create a form' }).click();

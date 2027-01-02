@@ -196,6 +196,7 @@ export const applicationAssignments = pgTable(
       table.organisationId,
       table.applicationId,
     ),
+    index('application_assignments_application_id_idx').on(table.applicationId),
     index('application_assignments_org_assignee_status_idx').on(
       table.organisationId,
       table.assigneeUserId,

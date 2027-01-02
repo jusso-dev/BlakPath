@@ -1,4 +1,6 @@
+import { randomUUID } from 'node:crypto';
 import type { Browser, Page } from '@playwright/test';
+import postgres from 'postgres';
 import {
   expect,
   expectNoCspViolations,
@@ -83,6 +85,65 @@ test.describe('all 11 system roles — page access, UI controls, and WCAG 2.2 AA
   let provisioner: RoleProvisioner;
   let ownCaseId: string;
   let otherCaseId: string;
+  const createdConsentIds: string[] = [];
+  const createdRepAuthIds: string[] = [];
+
+  async function linkRepresentativeAppendOnly(
+    organisationId: string,
+    representativeUserId: string,
+  ): Promise<void> {
+    const databaseUrl =
+      process.env.DATABASE_URL ??
+      'postgres://blakpath:blakpath@localhost:5432/blakpath_test';
+    const sql = postgres(databaseUrl, { max: 1 });
+    try {
+      const [applicant] = await sql<{ id: string }[]>`
+        select id from users where email = 'applicant@blakpath.local' limit 1
+      `;
+      if (!applicant) {
+        throw new Error('Seeded applicant@blakpath.local not found.');
+      }
+      const consentId = randomUUID();
+      const repAuthId = randomUUID();
+      const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+      await sql`
+        insert into consent_records (
+          id, organisation_id, subject_user_id, purpose, method, status, granted_at, expires_at
+        )
+        values (
+          ${consentId},
+          ${organisationId},
+          ${applicant.id},
+          'representative-access',
+          'online_portal',
+          'granted',
+          now(),
+          ${expiresAt}
+        )
+      `;
+      await sql`
+        insert into representative_authorisations (
+          id, organisation_id, subject_user_id, representative_user_id,
+          purpose, status, granted_at, expires_at, consent_record_id
+        )
+        values (
+          ${repAuthId},
+          ${organisationId},
+          ${applicant.id},
+          ${representativeUserId},
+          'Assist applicant with Confirmation of Aboriginality portal',
+          'active',
+          now(),
+          ${expiresAt},
+          ${consentId}
+        )
+      `;
+      createdConsentIds.push(consentId);
+      createdRepAuthIds.push(repAuthId);
+    } finally {
+      await sql.end({ timeout: 5 });
+    }
+  }
 
   test.beforeAll(async () => {
     provisioner = await createRoleProvisioner();
@@ -91,6 +152,31 @@ test.describe('all 11 system roles — page access, UI controls, and WCAG 2.2 AA
   });
 
   test.afterAll(async () => {
+    if (createdRepAuthIds.length > 0 || createdConsentIds.length > 0) {
+      const databaseUrl =
+        process.env.DATABASE_URL ??
+        'postgres://blakpath:blakpath@localhost:5432/blakpath_test';
+      const sql = postgres(databaseUrl, { max: 1 });
+      try {
+        if (createdRepAuthIds.length > 0) {
+          await sql`
+            delete from representative_authorisations
+            where id = any(${createdRepAuthIds}::uuid[])
+          `;
+        }
+        // consent_records is append-only (rejects direct DELETE while the
+        // organisation exists), so revoke test consents cleanly instead.
+        if (createdConsentIds.length > 0) {
+          await sql`
+            update consent_records
+            set status = 'revoked', revoked_at = now()
+            where id = any(${createdConsentIds}::uuid[])
+          `;
+        }
+      } finally {
+        await sql.end({ timeout: 5 });
+      }
+    }
     await provisioner?.cleanup();
   });
 
@@ -125,7 +211,7 @@ test.describe('all 11 system roles — page access, UI controls, and WCAG 2.2 AA
       label: 'matrix-representative',
       roleSlugs: ['applicant-representative'],
     });
-    await provisioner.linkRepresentativeToSeededApplicant(representative.userId);
+    await linkRepresentativeAppendOnly(provisioner.organisationId, representative.userId);
 
     // 1. Applicant (fresh account with no cases yet)
     await withRolePage(browser, applicant, async (page) => {
@@ -151,6 +237,9 @@ test.describe('all 11 system roles — page access, UI controls, and WCAG 2.2 AA
         '/forms',
         '/reports',
         '/imports',
+        '/consents',
+        '/representatives',
+        '/rights-requests',
         '/audit',
         '/settings/people',
         '/settings/organisation',
@@ -248,10 +337,13 @@ test.describe('all 11 system roles — page access, UI controls, and WCAG 2.2 AA
       await expectAllowedRoute(page, `/applications/${ownCaseId}`, /APP-OWN-CASE/);
       await expectAllowedRoute(page, '/clients', 'Clients');
       await expectAllowedRoute(page, '/board', 'Work board');
+      await expectAllowedRoute(page, '/meetings', /Committee meetings/i);
       await expectAllowedRoute(page, '/forms', 'Forms');
       await expectAllowedRoute(page, '/imports', 'Imports');
+      await expect(page.getByRole('button', { name: 'Check import' })).toBeVisible();
       await expectAllowedRoute(page, '/consents', 'Consents');
       await expectAllowedRoute(page, '/representatives', 'Representatives');
+      await expect(page.getByLabel('Authority expires on (optional)')).toBeVisible();
       await expectAllowedRoute(page, '/rights-requests', 'Rights requests');
       await expectAllowedRoute(page, '/notifications', 'Notifications');
       await expectAllowedRoute(page, '/settings/security', 'Account security');
@@ -295,9 +387,11 @@ test.describe('all 11 system roles — page access, UI controls, and WCAG 2.2 AA
 
       await expectAllowedRoute(page, '/clients', 'Clients');
       await expectAllowedRoute(page, '/board', 'Work board');
+      await expectAllowedRoute(page, '/meetings', /Committee meetings/i);
       await expectAllowedRoute(page, '/forms', 'Forms');
       await expectAllowedRoute(page, '/consents', 'Consents');
       await expectAllowedRoute(page, '/representatives', 'Representatives');
+      await expect(page.getByLabel('Authority expires on (optional)')).toBeVisible();
       await expectAllowedRoute(page, '/rights-requests', 'Rights requests');
       await expectAllowedRoute(page, '/notifications', 'Notifications');
       await expectAllowedRoute(page, '/settings/security', 'Account security');
@@ -398,6 +492,7 @@ test.describe('all 11 system roles — page access, UI controls, and WCAG 2.2 AA
         '/forms',
         '/imports',
         '/reports',
+        '/representatives',
         '/audit',
         '/settings/people',
         '/settings/teams',
@@ -453,6 +548,7 @@ test.describe('all 11 system roles — page access, UI controls, and WCAG 2.2 AA
       await expectAllowedRoute(page, `/applications/${ownCaseId}`, /APP-OWN-CASE/);
       await expectAllowedRoute(page, '/meetings', /Committee meetings/i);
       await expect(page.getByRole('button', { name: 'Add calendar file' })).toBeVisible();
+      await expect(page.getByRole('button', { name: /Outlook sync/ })).toBeVisible();
       await expectAllowedRoute(page, '/forms', 'Forms');
       await expectAllowedRoute(page, '/consents', 'Consents');
       await expectAllowedRoute(page, '/rights-requests', 'Rights requests');
@@ -463,6 +559,7 @@ test.describe('all 11 system roles — page access, UI controls, and WCAG 2.2 AA
         '/clients',
         '/imports',
         '/reports',
+        '/representatives',
         '/audit',
         '/settings/people',
         '/settings/teams',
@@ -506,6 +603,10 @@ test.describe('all 11 system roles — page access, UI controls, and WCAG 2.2 AA
       await expectAllowedRoute(page, '/applications', 'Applications');
       await expectAllowedRoute(page, `/applications/${ownCaseId}`, /APP-OWN-CASE/);
       await expectAllowedRoute(page, '/clients', 'Clients');
+      await expectAllowedRoute(page, '/meetings', /Committee meetings/i);
+      await expect(page.getByRole('button', { name: 'Add calendar file' })).toHaveCount(
+        0,
+      );
       await expectAllowedRoute(page, '/forms', 'Forms');
       await expectAllowedRoute(page, '/reports', 'Reports');
       await expectAllowedRoute(page, '/consents', 'Consents');
@@ -517,6 +618,7 @@ test.describe('all 11 system roles — page access, UI controls, and WCAG 2.2 AA
 
       for (const denied of [
         '/imports',
+        '/representatives',
         '/audit',
         '/settings/people',
         '/settings/teams',

@@ -1,44 +1,246 @@
 name: Deploy
 
-# Operator-triggered. scripts/eks-deploy.sh runs the release gate Job, then
-# the release-pinned migrate Job, then rolls web and worker. Every step uses
-# the same image digests; a failed step leaves the Deployments unchanged.
+# Continuous delivery pipeline (#57):
+#   - Tag push (`v*.*.*`): builds, pushes, and attests web + worker images via
+#     GitHub OIDC -> AWS ECR, deploys `staging`, then waits for required
+#     reviewer approval on the protected GitHub `production` environment.
+#   - Manual `workflow_dispatch`: targets `staging` or `production`, optionally
+#     reusing pre-built `@sha256` digests or building and attesting from source.
+#
+# Every rollout runs through scripts/eks-deploy.sh: release-check gate ->
+# release-pinned migrate Job -> web & worker Deployments -> in-cluster smoke
+# check with automatic rollback on timeout or probe failure.
 on:
+  push:
+    tags:
+      - 'v*.*.*'
   workflow_dispatch:
     inputs:
-      image_digest:
-        description: 'App image digest (sha256 hex, without the sha256: prefix)'
+      target_environment:
+        description: 'Target environment to roll out (staging or production)'
         required: true
+        default: staging
+        type: choice
+        options:
+          - staging
+          - production
+      release_id:
+        description: 'Git commit SHA (7-40 hex chars; defaults to github.sha)'
+        required: false
+        default: ''
+        type: string
+      image_digest:
+        description: 'Optional pre-built app image digest (sha256 hex, without sha256: prefix)'
+        required: false
+        default: ''
         type: string
       worker_image_digest:
-        description: 'Worker image digest (sha256 hex, without the sha256: prefix)'
-        required: true
-        type: string
-      release_id:
-        description: Git commit SHA
-        required: true
+        description: 'Optional pre-built worker image digest (sha256 hex, without sha256: prefix)'
+        required: false
+        default: ''
         type: string
 
-# One rollout at a time. A failed release gate or migration must not be
-# cancelled into a partial apply.
+# One rollout at a time. A failed release gate, migration, or smoke rollback
+# must not be cancelled mid-flight by another run.
 concurrency:
-  group: deploy-production
+  group: deploy-eks
   cancel-in-progress: false
 
 permissions:
   contents: read
+  id-token: write
+  packages: read
+  attestations: write
 
 env:
   NODE_VERSION: '24.24.0'
   PNPM_VERSION: '9.12.0'
+  AWS_REGION: ap-southeast-2
   IMAGE_REPOSITORY: 959038055523.dkr.ecr.ap-southeast-2.amazonaws.com/blakpath
 
 jobs:
-  rollout:
-    name: Release gate, migrate, then roll out
+  # ---------------------------------------------------------------------------
+  # Build, push to ECR via OIDC, and attest build provenance for both images.
+  # Skips the Docker build when pre-built digests are supplied via dispatch.
+  # ---------------------------------------------------------------------------
+  build-and-attest:
+    name: Build, push, and attest images
     runs-on: ubuntu-latest
-    environment: production
     timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+      packages: read
+      attestations: write
+    outputs:
+      app_digest: ${{ steps.finalize.outputs.app_digest }}
+      worker_digest: ${{ steps.finalize.outputs.worker_digest }}
+      release_id: ${{ steps.resolve.outputs.release_id }}
+      release_ref: ${{ steps.resolve.outputs.release_ref }}
+    steps:
+      - name: Resolve release inputs
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_NAME_VAL: ${{ github.ref_name }}
+          GITHUB_SHA_VAL: ${{ github.sha }}
+          INPUT_RELEASE_ID: ${{ inputs.release_id }}
+          INPUT_IMAGE_DIGEST: ${{ inputs.image_digest }}
+          INPUT_WORKER_IMAGE_DIGEST: ${{ inputs.worker_image_digest }}
+        run: |
+          set -euo pipefail
+          release_id="${INPUT_RELEASE_ID:-$GITHUB_SHA_VAL}"
+          if ! [[ "$release_id" =~ ^[0-9a-f]{7,40}$ ]]; then
+            echo "release_id must be 7-40 lowercase hex characters (got: ${release_id})" >&2
+            exit 1
+          fi
+
+          should_build="true"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            if [[ -n "$INPUT_IMAGE_DIGEST" && -n "$INPUT_WORKER_IMAGE_DIGEST" ]]; then
+              if ! [[ "$INPUT_IMAGE_DIGEST" =~ ^[0-9a-f]{64}$ ]]; then
+                echo "image_digest must be a 64-char lowercase sha256 hex string without prefix" >&2
+                exit 1
+              fi
+              if ! [[ "$INPUT_WORKER_IMAGE_DIGEST" =~ ^[0-9a-f]{64}$ ]]; then
+                echo "worker_image_digest must be a 64-char lowercase sha256 hex string without prefix" >&2
+                exit 1
+              fi
+              should_build="false"
+            elif [[ -n "$INPUT_IMAGE_DIGEST" || -n "$INPUT_WORKER_IMAGE_DIGEST" ]]; then
+              echo "Provide both image_digest and worker_image_digest, or omit both to build from source" >&2
+              exit 1
+            fi
+          fi
+
+          {
+            echo "release_id=${release_id}"
+            echo "release_ref=${GITHUB_REF_NAME_VAL}"
+            echo "should_build=${should_build}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check out source
+        if: steps.resolve.outputs.should_build == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Validate OIDC deploy role configuration
+        if: steps.resolve.outputs.should_build == 'true'
+        env:
+          AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+        run: |
+          if [ -z "${AWS_DEPLOY_ROLE_ARN}" ]; then
+            echo "Repository/environment variable AWS_DEPLOY_ROLE_ARN is not set." >&2
+            exit 1
+          fi
+
+      - name: Assume AWS deploy role via OIDC
+        if: steps.resolve.outputs.should_build == 'true'
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ap-southeast-2
+          role-session-name: blakpath-build-${{ github.run_id }}
+          mask-aws-account-id: true
+
+      - name: Log in to Amazon ECR
+        if: steps.resolve.outputs.should_build == 'true'
+        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
+
+      - name: Set up Docker Buildx
+        if: steps.resolve.outputs.should_build == 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build and push web image (runner target)
+        id: build_app
+        if: steps.resolve.outputs.should_build == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile
+          target: runner
+          push: true
+          tags: ${{ env.IMAGE_REPOSITORY }}/app:${{ steps.resolve.outputs.release_id }}
+          sbom: true
+          provenance: mode=max
+          build-args: |
+            OS_REFRESH=${{ github.run_id }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build and push worker image (worker target)
+        id: build_worker
+        if: steps.resolve.outputs.should_build == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile
+          target: worker
+          push: true
+          tags: ${{ env.IMAGE_REPOSITORY }}/worker:${{ steps.resolve.outputs.release_id }}
+          sbom: true
+          provenance: mode=max
+          build-args: |
+            OS_REFRESH=${{ github.run_id }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Attest web image build provenance
+        if: steps.resolve.outputs.should_build == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE_REPOSITORY }}/app
+          subject-digest: ${{ steps.build_app.outputs.digest }}
+          push-to-registry: true
+
+      - name: Attest worker image build provenance
+        if: steps.resolve.outputs.should_build == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE_REPOSITORY }}/worker
+          subject-digest: ${{ steps.build_worker.outputs.digest }}
+          push-to-registry: true
+
+      - name: Export resolved image digests
+        id: finalize
+        env:
+          SHOULD_BUILD: ${{ steps.resolve.outputs.should_build }}
+          BUILT_APP_DIGEST: ${{ steps.build_app.outputs.digest }}
+          BUILT_WORKER_DIGEST: ${{ steps.build_worker.outputs.digest }}
+          INPUT_IMAGE_DIGEST: ${{ inputs.image_digest }}
+          INPUT_WORKER_IMAGE_DIGEST: ${{ inputs.worker_image_digest }}
+        run: |
+          set -euo pipefail
+          if [[ "$SHOULD_BUILD" == "true" ]]; then
+            app_digest="${BUILT_APP_DIGEST#sha256:}"
+            worker_digest="${BUILT_WORKER_DIGEST#sha256:}"
+          else
+            app_digest="${INPUT_IMAGE_DIGEST}"
+            worker_digest="${INPUT_WORKER_IMAGE_DIGEST}"
+          fi
+
+          if ! [[ "$app_digest" =~ ^[0-9a-f]{64}$ && "$worker_digest" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Resolved image digests are invalid (app='${app_digest}', worker='${worker_digest}')" >&2
+            exit 1
+          fi
+
+          {
+            echo "app_digest=${app_digest}"
+            echo "worker_digest=${worker_digest}"
+          } >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------------------
+  # Staging rollout: runs automatically on tag push or manual staging dispatch.
+  # ---------------------------------------------------------------------------
+  deploy-staging:
+    name: Deploy staging
+    runs-on: ubuntu-latest
+    needs: [build-and-attest]
+    if: github.event_name == 'push' || inputs.target_environment == 'staging'
+    environment: staging
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -57,29 +259,158 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Configure cluster access
+      - name: Validate OIDC and cluster configuration
         env:
-          KUBECONFIG_CONTENT: ${{ secrets.KUBECONFIG }}
+          AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          EKS_CLUSTER_NAME: ${{ vars.EKS_CLUSTER_NAME }}
         run: |
-          if [ -z "${KUBECONFIG_CONTENT}" ]; then
-            echo "GitHub environment secret KUBECONFIG is not set. Refusing to roll out."
+          if [ -z "${AWS_DEPLOY_ROLE_ARN}" ] || [ -z "${EKS_CLUSTER_NAME}" ]; then
+            echo "GitHub variables AWS_DEPLOY_ROLE_ARN and EKS_CLUSTER_NAME must be set." >&2
             exit 1
           fi
-          mkdir -p "${HOME}/.kube"
-          printf '%s\n' "${KUBECONFIG_CONTENT}" > "${HOME}/.kube/config"
-          chmod 600 "${HOME}/.kube/config"
 
-      - name: Release gate, migrate, then roll web and worker
+      - name: Assume AWS deploy role via OIDC
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ap-southeast-2
+          role-session-name: blakpath-staging-${{ github.run_id }}
+          mask-aws-account-id: true
+
+      - name: Configure EKS kubeconfig via OIDC
         env:
-          IMAGE: ${{ env.IMAGE_REPOSITORY }}/app@sha256:${{ inputs.image_digest }}
-          WORKER_IMAGE: ${{ env.IMAGE_REPOSITORY }}/worker@sha256:${{ inputs.worker_image_digest }}
-          RELEASE_ID: ${{ inputs.release_id }}
-          ENVIRONMENT: production
-          # Overlay tokens. Set as variables on the GitHub `production`
-          # environment; they are not committed (docs/eks-runbook.md).
+          EKS_CLUSTER_NAME: ${{ vars.EKS_CLUSTER_NAME }}
+        run: |
+          aws eks update-kubeconfig \
+            --region ap-southeast-2 \
+            --name "${EKS_CLUSTER_NAME}"
+
+      - name: Release gate, migrate, roll out, and smoke-verify staging
+        env:
+          IMAGE: ${{ env.IMAGE_REPOSITORY }}/app@sha256:${{ needs.build-and-attest.outputs.app_digest }}
+          WORKER_IMAGE: ${{ env.IMAGE_REPOSITORY }}/worker@sha256:${{ needs.build-and-attest.outputs.worker_digest }}
+          RELEASE_ID: ${{ needs.build-and-attest.outputs.release_id }}
+          ENVIRONMENT: staging
+          # Overlay tokens configured on the GitHub `staging` environment.
           AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
           S3_BUCKET_EVIDENCE: ${{ vars.S3_BUCKET_EVIDENCE }}
           S3_BUCKET_QUARANTINE: ${{ vars.S3_BUCKET_QUARANTINE }}
           S3_BUCKET_AUDIT_ANCHORS: ${{ vars.S3_BUCKET_AUDIT_ANCHORS }}
           S3_KMS_KEY_ID: ${{ vars.S3_KMS_KEY_ID }}
         run: bash scripts/eks-deploy.sh
+
+      - name: Record staging release summary
+        env:
+          RELEASE_REF: ${{ needs.build-and-attest.outputs.release_ref }}
+          RELEASE_ID: ${{ needs.build-and-attest.outputs.release_id }}
+          APP_IMAGE: ${{ env.IMAGE_REPOSITORY }}/app@sha256:${{ needs.build-and-attest.outputs.app_digest }}
+          WORKER_IMAGE: ${{ env.IMAGE_REPOSITORY }}/worker@sha256:${{ needs.build-and-attest.outputs.worker_digest }}
+        run: |
+          {
+            echo "### Staging Rollout Complete"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Environment | \`staging\` (\`blakpath-staging\`) |"
+            echo "| Git Ref / Tag | \`${RELEASE_REF}\` |"
+            echo "| Release SHA | \`${RELEASE_ID}\` |"
+            echo "| Web Image | \`${APP_IMAGE}\` |"
+            echo "| Worker Image | \`${WORKER_IMAGE}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # Production rollout: protected by GitHub `production` environment required
+  # reviewers. Runs after `deploy-staging` on tag pushes, or directly when
+  # promoted via manual `workflow_dispatch` (`target_environment: production`).
+  # ---------------------------------------------------------------------------
+  deploy-production:
+    name: Deploy production
+    runs-on: ubuntu-latest
+    needs: [build-and-attest, deploy-staging]
+    if: >-
+      needs.build-and-attest.result == 'success' &&
+      (
+        (github.event_name == 'push' && needs.deploy-staging.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' && inputs.target_environment == 'production' && (needs.deploy-staging.result == 'success' || needs.deploy-staging.result == 'skipped'))
+      )
+    environment: production
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: ${{ env.PNPM_VERSION }}
+          run_install: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+
+      - uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Validate OIDC and cluster configuration
+        env:
+          AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          EKS_CLUSTER_NAME: ${{ vars.EKS_CLUSTER_NAME }}
+        run: |
+          if [ -z "${AWS_DEPLOY_ROLE_ARN}" ] || [ -z "${EKS_CLUSTER_NAME}" ]; then
+            echo "GitHub variables AWS_DEPLOY_ROLE_ARN and EKS_CLUSTER_NAME must be set." >&2
+            exit 1
+          fi
+
+      - name: Assume AWS deploy role via OIDC
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ap-southeast-2
+          role-session-name: blakpath-production-${{ github.run_id }}
+          mask-aws-account-id: true
+
+      - name: Configure EKS kubeconfig via OIDC
+        env:
+          EKS_CLUSTER_NAME: ${{ vars.EKS_CLUSTER_NAME }}
+        run: |
+          aws eks update-kubeconfig \
+            --region ap-southeast-2 \
+            --name "${EKS_CLUSTER_NAME}"
+
+      - name: Release gate, migrate, roll out, and smoke-verify production
+        env:
+          IMAGE: ${{ env.IMAGE_REPOSITORY }}/app@sha256:${{ needs.build-and-attest.outputs.app_digest }}
+          WORKER_IMAGE: ${{ env.IMAGE_REPOSITORY }}/worker@sha256:${{ needs.build-and-attest.outputs.worker_digest }}
+          RELEASE_ID: ${{ needs.build-and-attest.outputs.release_id }}
+          ENVIRONMENT: production
+          # Overlay tokens configured on the GitHub `production` environment.
+          AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+          S3_BUCKET_EVIDENCE: ${{ vars.S3_BUCKET_EVIDENCE }}
+          S3_BUCKET_QUARANTINE: ${{ vars.S3_BUCKET_QUARANTINE }}
+          S3_BUCKET_AUDIT_ANCHORS: ${{ vars.S3_BUCKET_AUDIT_ANCHORS }}
+          S3_KMS_KEY_ID: ${{ vars.S3_KMS_KEY_ID }}
+        run: bash scripts/eks-deploy.sh
+
+      - name: Record production release traceability summary
+        env:
+          RELEASE_REF: ${{ needs.build-and-attest.outputs.release_ref }}
+          RELEASE_ID: ${{ needs.build-and-attest.outputs.release_id }}
+          APP_IMAGE: ${{ env.IMAGE_REPOSITORY }}/app@sha256:${{ needs.build-and-attest.outputs.app_digest }}
+          WORKER_IMAGE: ${{ env.IMAGE_REPOSITORY }}/worker@sha256:${{ needs.build-and-attest.outputs.worker_digest }}
+        run: |
+          {
+            echo "### Production Release Summary"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Environment | \`production\` (\`blakpath\`) |"
+            echo "| Git Ref / Tag | \`${RELEASE_REF}\` |"
+            echo "| Release SHA | \`${RELEASE_ID}\` |"
+            echo "| Web Image | \`${APP_IMAGE}\` |"
+            echo "| Worker Image | \`${WORKER_IMAGE}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

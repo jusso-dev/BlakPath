@@ -1,0 +1,527 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  BlakPath storage, KMS, and container registry baseline for ap-southeast-2
+  (issue #62 drift remediation). Provisions dedicated app-secrets and
+  bucket-default CMKs (never the account-wide default EBS key), private
+  versioned SSE-KMS evidence and quarantine buckets with access logging,
+  lifecycle policies matching infra/aws/s3-lifecycle/, and immutable KMS-encrypted
+  ECR repositories for blakpath/app and blakpath/worker.
+
+Parameters:
+  Environment:
+    Type: String
+    Default: staging
+    AllowedValues: [staging, production]
+    Description: Target BlakPath environment (staging or production).
+
+Rules:
+  SydneyOnly:
+    Assertions:
+      - Assert: !Equals [!Ref 'AWS::Region', 'ap-southeast-2']
+        AssertDescription: Deploy this stack only in ap-southeast-2.
+
+Resources:
+  AppSecretsKmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: >-
+        Dedicated BlakPath app-secrets and ECR encryption CMK. Explicitly
+        separate from the account-wide default EBS key (alias/aws/ebs).
+      EnableKeyRotation: true
+      PendingWindowInDays: 30
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: EnableAccountAdmin
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+            Action: 'kms:*'
+            Resource: '*'
+          - Sid: AllowSecretsManagerUse
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+            Action:
+              - kms:Encrypt
+              - kms:Decrypt
+              - 'kms:ReEncrypt*'
+              - 'kms:GenerateDataKey*'
+              - kms:CreateGrant
+              - kms:DescribeKey
+            Resource: '*'
+            Condition:
+              StringEquals:
+                kms:CallerAccount: !Ref AWS::AccountId
+                kms:ViaService: !Sub 'secretsmanager.${AWS::Region}.amazonaws.com'
+          - Sid: AllowEcrEncryption
+            Effect: Allow
+            Principal:
+              Service: ecr.amazonaws.com
+            Action:
+              - kms:Encrypt
+              - kms:Decrypt
+              - 'kms:ReEncrypt*'
+              - 'kms:GenerateDataKey*'
+              - kms:DescribeKey
+              - kms:CreateGrant
+            Resource: '*'
+            Condition:
+              StringEquals:
+                kms:CallerAccount: !Ref AWS::AccountId
+                kms:ViaService: !Sub 'ecr.${AWS::Region}.amazonaws.com'
+      Tags:
+        - Key: app
+          Value: blakpath
+        - Key: environment
+          Value: !Ref Environment
+        - Key: component
+          Value: app-secrets
+
+  AppSecretsKmsAlias:
+    Type: AWS::KMS::Alias
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      AliasName: !Sub 'alias/blakpath-${Environment}-app-secrets'
+      TargetKeyId: !Ref AppSecretsKmsKey
+
+  EvidenceDefaultKmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: >-
+        Dedicated BlakPath bucket-default CMK for evidence and quarantine S3
+        buckets. Tenant objects use per-object SSE-KMS under each tenant CMK
+        with S3 Bucket Keys disabled.
+      EnableKeyRotation: true
+      PendingWindowInDays: 30
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: EnableAccountAdmin
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+            Action: 'kms:*'
+            Resource: '*'
+          - Sid: AllowS3DefaultEncryption
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+            Action:
+              - kms:Encrypt
+              - kms:Decrypt
+              - 'kms:ReEncrypt*'
+              - 'kms:GenerateDataKey*'
+              - kms:DescribeKey
+            Resource: '*'
+            Condition:
+              StringEquals:
+                kms:CallerAccount: !Ref AWS::AccountId
+                kms:ViaService: !Sub 's3.${AWS::Region}.amazonaws.com'
+      Tags:
+        - Key: app
+          Value: blakpath
+        - Key: environment
+          Value: !Ref Environment
+        - Key: component
+          Value: evidence-storage
+
+  EvidenceDefaultKmsAlias:
+    Type: AWS::KMS::Alias
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      AliasName: !Sub 'alias/blakpath-${Environment}-evidence'
+      TargetKeyId: !Ref EvidenceDefaultKmsKey
+
+  AccessLogsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub 'blakpath-${Environment}-s3-access-logs-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-s3-access-logs
+            Status: Enabled
+            Prefix: ''
+            ExpirationInDays: 365
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+      Tags:
+        - Key: app
+          Value: blakpath
+        - Key: environment
+          Value: !Ref Environment
+        - Key: component
+          Value: s3-access-logs
+
+  AccessLogsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref AccessLogsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt AccessLogsBucket.Arn
+              - !Sub '${AccessLogsBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+          - Sid: AllowS3ServerAccessLogDelivery
+            Effect: Allow
+            Principal:
+              Service: logging.s3.amazonaws.com
+            Action: s3:PutObject
+            Resource:
+              - !Sub '${AccessLogsBucket.Arn}/evidence/*'
+              - !Sub '${AccessLogsBucket.Arn}/quarantine/*'
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn:
+                  - !Sub 'arn:${AWS::Partition}:s3:::blakpath-${Environment}-evidence-${AWS::AccountId}-${AWS::Region}'
+                  - !Sub 'arn:${AWS::Partition}:s3:::blakpath-${Environment}-quarantine-${AWS::AccountId}-${AWS::Region}'
+
+  EvidenceBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: AccessLogsBucketPolicy
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub 'blakpath-${Environment}-evidence-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !GetAtt EvidenceDefaultKmsKey.Arn
+            # Keep Bucket Keys off so per-object tenant CMKs stay independently auditable.
+            BucketKeyEnabled: false
+      LoggingConfiguration:
+        DestinationBucketName: !Ref AccessLogsBucket
+        LogFilePrefix: evidence/
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-exports
+            Status: Enabled
+            TagFilters:
+              - Key: blakpath-lifecycle
+                Value: export
+            ExpirationInDays: 7
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 1
+          - Id: expire-noncurrent-versions
+            Status: Enabled
+            Prefix: ''
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+            ExpiredObjectDeleteMarker: true
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+      Tags:
+        - Key: app
+          Value: blakpath
+        - Key: environment
+          Value: !Ref Environment
+        - Key: component
+          Value: evidence
+
+  EvidenceBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref EvidenceBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt EvidenceBucket.Arn
+              - !Sub '${EvidenceBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+          - Sid: DenyUnencryptedPutObject
+            Effect: Deny
+            Principal: '*'
+            Action: s3:PutObject
+            Resource: !Sub '${EvidenceBucket.Arn}/*'
+            Condition:
+              StringNotEquals:
+                s3:x-amz-server-side-encryption: aws:kms
+          - Sid: DenyMissingEncryptionHeader
+            Effect: Deny
+            Principal: '*'
+            Action: s3:PutObject
+            Resource: !Sub '${EvidenceBucket.Arn}/*'
+            Condition:
+              'Null':
+                s3:x-amz-server-side-encryption: true
+
+  QuarantineBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: AccessLogsBucketPolicy
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub 'blakpath-${Environment}-quarantine-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !GetAtt EvidenceDefaultKmsKey.Arn
+            BucketKeyEnabled: false
+      LoggingConfiguration:
+        DestinationBucketName: !Ref AccessLogsBucket
+        LogFilePrefix: quarantine/
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-abandoned-uploads
+            Status: Enabled
+            Prefix: ''
+            ExpirationInDays: 2
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 1
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+          - Id: remove-expired-delete-markers
+            Status: Enabled
+            Prefix: ''
+            ExpiredObjectDeleteMarker: true
+      Tags:
+        - Key: app
+          Value: blakpath
+        - Key: environment
+          Value: !Ref Environment
+        - Key: component
+          Value: quarantine
+
+  QuarantineBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref QuarantineBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt QuarantineBucket.Arn
+              - !Sub '${QuarantineBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+          - Sid: DenyUnencryptedPutObject
+            Effect: Deny
+            Principal: '*'
+            Action: s3:PutObject
+            Resource: !Sub '${QuarantineBucket.Arn}/*'
+            Condition:
+              StringNotEquals:
+                s3:x-amz-server-side-encryption: aws:kms
+          - Sid: DenyMissingEncryptionHeader
+            Effect: Deny
+            Principal: '*'
+            Action: s3:PutObject
+            Resource: !Sub '${QuarantineBucket.Arn}/*'
+            Condition:
+              'Null':
+                s3:x-amz-server-side-encryption: true
+
+  AppEcrRepository:
+    Type: AWS::ECR::Repository
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      RepositoryName: blakpath/app
+      ImageTagMutability: IMMUTABLE
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EncryptionConfiguration:
+        EncryptionType: KMS
+        KmsKey: !GetAtt AppSecretsKmsKey.Arn
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {
+            "rules": [
+              {
+                "rulePriority": 1,
+                "description": "Expire untagged images after 14 days",
+                "selection": {
+                  "tagStatus": "untagged",
+                  "countType": "sinceImagePushed",
+                  "countUnit": "days",
+                  "countNumber": 14
+                },
+                "action": {
+                  "type": "expire"
+                }
+              },
+              {
+                "rulePriority": 2,
+                "description": "Retain the last 30 tagged images",
+                "selection": {
+                  "tagStatus": "tagged",
+                  "tagPatternList": ["*"],
+                  "countType": "imageCountMoreThan",
+                  "countNumber": 30
+                },
+                "action": {
+                  "type": "expire"
+                }
+              }
+            ]
+          }
+      Tags:
+        - Key: app
+          Value: blakpath
+        - Key: component
+          Value: app-image
+
+  WorkerEcrRepository:
+    Type: AWS::ECR::Repository
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      RepositoryName: blakpath/worker
+      ImageTagMutability: IMMUTABLE
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EncryptionConfiguration:
+        EncryptionType: KMS
+        KmsKey: !GetAtt AppSecretsKmsKey.Arn
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {
+            "rules": [
+              {
+                "rulePriority": 1,
+                "description": "Expire untagged images after 14 days",
+                "selection": {
+                  "tagStatus": "untagged",
+                  "countType": "sinceImagePushed",
+                  "countUnit": "days",
+                  "countNumber": 14
+                },
+                "action": {
+                  "type": "expire"
+                }
+              },
+              {
+                "rulePriority": 2,
+                "description": "Retain the last 30 tagged images",
+                "selection": {
+                  "tagStatus": "tagged",
+                  "tagPatternList": ["*"],
+                  "countType": "imageCountMoreThan",
+                  "countNumber": 30
+                },
+                "action": {
+                  "type": "expire"
+                }
+              }
+            ]
+          }
+      Tags:
+        - Key: app
+          Value: blakpath
+        - Key: component
+          Value: worker-image
+
+Outputs:
+  AppSecretsKmsKeyId:
+    Description: Dedicated app-secrets and ECR CMK ID.
+    Value: !Ref AppSecretsKmsKey
+  AppSecretsKmsKeyArn:
+    Description: Dedicated app-secrets and ECR CMK ARN (wire into Secrets Manager and eks-boundary).
+    Value: !GetAtt AppSecretsKmsKey.Arn
+  AppSecretsKmsAlias:
+    Value: !Ref AppSecretsKmsAlias
+  EvidenceDefaultKmsKeyId:
+    Description: Bucket-default CMK ID (wire into Kustomize S3_KMS_KEY_ID).
+    Value: !Ref EvidenceDefaultKmsKey
+  EvidenceDefaultKmsKeyArn:
+    Description: Bucket-default CMK ARN (wire into workload-roles and account-guardrails).
+    Value: !GetAtt EvidenceDefaultKmsKey.Arn
+  EvidenceDefaultKmsAlias:
+    Value: !Ref EvidenceDefaultKmsAlias
+  AccessLogsBucketName:
+    Value: !Ref AccessLogsBucket
+  AccessLogsBucketArn:
+    Value: !GetAtt AccessLogsBucket.Arn
+  EvidenceBucketName:
+    Description: Evidence bucket name (wire into Kustomize S3_BUCKET_EVIDENCE).
+    Value: !Ref EvidenceBucket
+  EvidenceBucketArn:
+    Value: !GetAtt EvidenceBucket.Arn
+  QuarantineBucketName:
+    Description: Quarantine bucket name (wire into Kustomize S3_BUCKET_QUARANTINE).
+    Value: !Ref QuarantineBucket
+  QuarantineBucketArn:
+    Value: !GetAtt QuarantineBucket.Arn
+  AppEcrRepositoryName:
+    Value: !Ref AppEcrRepository
+  AppEcrRepositoryArn:
+    Value: !GetAtt AppEcrRepository.Arn
+  AppEcrRepositoryUri:
+    Value: !GetAtt AppEcrRepository.RepositoryUri
+  WorkerEcrRepositoryName:
+    Value: !Ref WorkerEcrRepository
+  WorkerEcrRepositoryArn:
+    Value: !GetAtt WorkerEcrRepository.Arn
+  WorkerEcrRepositoryUri:
+    Value: !GetAtt WorkerEcrRepository.RepositoryUri
+  EcrRegistry:
+    Description: Account ECR registry host (wire into Kustomize __ECR_REGISTRY__).
+    Value: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com'

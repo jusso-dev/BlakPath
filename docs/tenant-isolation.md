@@ -5,10 +5,11 @@ and **their data must never leak across the tenant boundary.** This is the
 single most important security property in the system after "the software never
 determines Aboriginality".
 
-The model is **defence in depth**: no one control is trusted on its own. Today
-every guard on a database query lives in the application. PostgreSQL does not
-filter rows by tenant: Row-Level Security is planned under #72 and is **not in
-place** (section 7).
+The model is **defence in depth**: no one control is trusted on its own.
+Application-layer tenant scoping (`TenantScope` + `scope_guard_test.go` static
+enforcement) is backed by PostgreSQL Row-Level Security (`ENABLE` + `FORCE ROW
+LEVEL SECURITY` on every table carrying `organisation_id`, see section 7) and
+verified by live cross-tenant HTTP and database test suites.
 
 ## Non-negotiables
 
@@ -36,7 +37,7 @@ flowchart TD
     scope["4 Tenant-scoped data access<br/>scopeFor / currentScope → where(org_id = ...)"]
     assert["5 assertOwned / assertTenant re-check on fetched rows"]
     idx["6 DB: organisation_id NOT NULL + FK + tenant-leading composite indexes"]
-    rls["7 DB: Row-Level Security<br/>(planned, #72: not in place)"]
+    rls["7 DB: Row-Level Security<br/>(ENABLE + FORCE RLS, tenant_isolation policies,<br/>blakpath_current_org_id() via app.org_id)"]
     obj["8 Object storage: per-tenant key namespace"]
     queue["9 Queue payloads: Zod-validated, org id re-verified"]
     cache["10 Cache/rate-limit keys: per-tenant prefix"]
@@ -45,8 +46,7 @@ flowchart TD
 
   input --> session --> verify --> ctx
   ctx --> scope --> assert
-  scope --> idx
-  idx -. planned .-> rls
+  scope --> idx --> rls
   ctx --> obj
   input -. via worker .-> queue --> verify
   ctx --> cache
@@ -118,15 +118,52 @@ Some of those files still query tenant-owned tables with a hand-written
   `representative_authorisations_org_subject_idx`,
   `audit_events_org_timestamp_idx`) so scoped queries are both correct and fast.
 
-### 7. Row-Level Security (planned, not in place)
+### 7. Row-Level Security (Postgres `ENABLE + FORCE RLS`)
 
-There are **no** RLS policies in the database. No migration creates one, no table
-has row security enabled, and nothing sets a tenant session variable. A query
-that omits the `organisation_id` predicate returns every tenant's rows.
+Migration `0062_fk_indexes_and_tenant_rls.sql` enables and forces PostgreSQL
+Row-Level Security across **every** base table in `public` carrying an
+`organisation_id` column (67 tables):
 
-RLS is planned under #72 as a second wall behind the application predicate.
-Until it ships, sections 4 to 6 are the only protection for a database read or
-write, and a missing predicate must be treated as a leak.
+- **`public.blakpath_current_org_id()`** reads the transaction-local GUC via
+  `NULLIF(current_setting('app.org_id', true), '')::uuid`. When `app.org_id` is
+  unset or empty, it returns `NULL` so policy evaluation fails closed.
+- **Strict tenant tables (`organisation_id NOT NULL`, 63 tables)** carry the
+  `tenant_isolation` policy:
+  `USING (organisation_id = public.blakpath_current_org_id()) WITH CHECK (organisation_id = public.blakpath_current_org_id())`.
+  Any predicate-less `SELECT` with `app.org_id` unset returns zero rows, and any
+  cross-tenant `INSERT` or `UPDATE` fails with SQLSTATE `42501`.
+- **Nullable-org tables (`audit_events`, `audit_integrity_checkpoints`,
+  `feature_flags`, `roles`)** carry:
+  `USING (organisation_id IS NULL OR organisation_id = public.blakpath_current_org_id()) WITH CHECK (organisation_id IS NULL OR organisation_id = public.blakpath_current_org_id())`,
+  so platform rows (`organisation_id IS NULL`) remain readable while tenant rows
+  stay strictly partitioned.
+- **Go transaction binding (`backend/internal/db/context.go`)**:
+  `TenantScope.Begin`, `TenantScope.BeginTx`, and `TenantScope.WithTx` execute
+  `SELECT set_config('app.org_id', $1, true)` at transaction start. Because
+  `is_local = true`, the GUC is strictly transaction-scoped (RDS-Proxy-safe) and
+  cannot leak across pooled connections.
+- **Static & live verification**:
+  - `backend/internal/db/scope_guard_test.go` statically inspects every Go query
+    under `backend/internal/domains/**` touching any of the 67 tenant tables and
+    fails CI if a query omits `organisation_id` scoping outside the vetted
+    allowlist.
+  - `backend/cmd/server/cross_tenant_test.go` runs a 61-probe live HTTP
+    cross-tenant isolation matrix across 23 domains against Postgres.
+  - `backend/internal/db/rls_test.go` verifies `relrowsecurity = true`,
+    `relforcerowsecurity = true`, and `tenant_isolation` policies on every
+    `organisation_id` table, then exercises a live `NOBYPASSRLS` non-superuser
+    role to prove predicate-less `SELECT` isolation, fail-closed unset
+    `app.org_id`, `42501` rejection on cross-tenant `INSERT`, and automatic
+    `TenantScope.WithTx` enforcement.
+
+**Remaining operational gap:** superuser / `BYPASSRLS` connections (including
+the local dev `blakpath` role and migration owner role) bypass RLS by design in
+PostgreSQL. Production RDS cutover to a `NOBYPASSRLS` application role for
+runtime traffic requires migrating remaining direct `TenantScope.Query` /
+`QueryRow` read paths (and vetted public/platform lookup paths via dedicated
+`SECURITY DEFINER` helpers or separate connection pool) onto transaction-scoped
+`TenantScope.WithTx` / `BeginTx` so `app.org_id` is set on every tenant read
+before `NOBYPASSRLS` is enforced in production.
 
 ### 8. Object-storage namespace
 
@@ -164,30 +201,33 @@ Any change that would let one of these tests fail must not merge. A gate marked
 **no test** or **partly** is a known gap, not a passing gate. The integration
 tests need a migrated Postgres and run only with `RUN_INTEGRATION=true`.
 
-| #   | Gate                                         | Status     |
-| --- | -------------------------------------------- | ---------- |
-| 1   | Row insert stamps the tenant                 | Tested     |
-| 2   | Cross-tenant access returns nothing          | Tested     |
-| 3   | `assertOwned` rejects foreign rows           | Tested     |
-| 4   | `assertTenant` mismatch throws               | Tested     |
-| 5   | Missing context throws                       | Tested     |
-| 6   | Browser-supplied organisation id is verified | Tested     |
-| 7   | RLS stops a query with no predicate          | **No RLS** |
-| 8   | Object-key namespace enforced                | Tested     |
-| 9   | Queue payload with a bad organisation        | Tested     |
-| 10  | Cache keys are tenant-prefixed               | Tested     |
-| 11  | Audit reads are tenant-scoped                | Tested     |
-| 12  | Closing a tenant removes its rows            | Tested     |
+| #   | Gate                                         | Status                                                    |
+| --- | -------------------------------------------- | --------------------------------------------------------- |
+| 1   | Row insert stamps the tenant                 | Tested                                                    |
+| 2   | Cross-tenant access returns nothing          | Tested                                                    |
+| 3   | `assertOwned` rejects foreign rows           | Tested                                                    |
+| 4   | `assertTenant` mismatch throws               | Tested                                                    |
+| 5   | Missing context throws                       | Tested                                                    |
+| 6   | Browser-supplied organisation id is verified | Tested                                                    |
+| 7   | RLS stops a query with no predicate          | Tested (partly — `NOBYPASSRLS` prod role cutover pending) |
+| 8   | Object-key namespace enforced                | Tested                                                    |
+| 9   | Queue payload with a bad organisation        | Tested                                                    |
+| 10  | Cache keys are tenant-prefixed               | Tested                                                    |
+| 11  | Audit reads are tenant-scoped                | Tested                                                    |
+| 12  | Closing a tenant removes its rows            | Tested                                                    |
 
 1. **Row insert stamps the tenant.** `scope.insertValues` sets `organisation_id`
    and overrides one supplied by the caller. The database refuses a row with no
    organisation, but not one stamped with the wrong organisation.
    _Proved by_ `tests/integration/security-boundaries.test.ts`.
-2. **Cross-tenant access returns nothing.** A domain function called in tenant
-   A's context with tenant B's ids is refused or comes back empty, and B's rows
-   are unchanged. _Proved by_ `tests/integration/cross-tenant-domains.test.ts`,
-   which also lists what it does not cover and why, and by
-   `security-boundaries.test.ts` and `tenant-scope.test.ts` beside it.
+2. **Cross-tenant access returns nothing.** A domain function or HTTP endpoint
+   called in tenant A's context with tenant B's ids is refused or comes back
+   empty, and B's rows are unchanged. _Proved by_
+   `backend/cmd/server/cross_tenant_test.go` (61 live HTTP probes across 23
+   domains), `backend/internal/db/scope_guard_test.go` (static SQL tenant-scope
+   enforcement), `backend/internal/db/tenant_isolation_test.go`, and the
+   Drizzle integration tests `tests/integration/cross-tenant-domains.test.ts`,
+   `security-boundaries.test.ts`, and `tenant-scope.test.ts`.
 3. **`assertOwned` rejects foreign rows.** Handing a tenant-B row to tenant A's
    scope throws `TenantIsolationError`. _Proved by_
    `tests/unit/tenant-isolation-gates.test.ts`.
@@ -200,8 +240,15 @@ tests need a migrated Postgres and run only with `RUN_INTEGRATION=true`.
    not an active member of is refused; the context is built only from the
    DB-verified membership. _Proved by_ `tests/unit/tenancy-resolve.test.ts` and
    `tests/unit/tenancy-selection.test.ts`.
-7. **RLS stops a query with no predicate.** **Not in place.** There is no RLS to
-   test (section 7). Planned under #72.
+7. **RLS stops a query with no predicate.** **Tested (with prod role cutover
+   remaining).** Migration `0062_fk_indexes_and_tenant_rls.sql` enables and
+   forces RLS (`tenant_isolation` policy via `public.blakpath_current_org_id()`)
+   on all 67 `organisation_id` tables, and `TenantScope.WithTx` / `Begin` /
+   `BeginTx` bind transaction-local `app.org_id`. _Proved by_
+   `backend/internal/db/rls_test.go` using a live `NOBYPASSRLS` non-superuser
+   role and `backend/internal/db/tenant_isolation_test.go` (`TestTenantScopeTransactionLocalOrgID`).
+   Remaining gap: migrating all Go read paths onto `WithTx`/`BeginTx` before
+   cutting the production RDS application role over to `NOBYPASSRLS` (section 7).
 8. **Object-key namespace enforced.** Presigning an upload or a download, or
    moving a file out of quarantine, is refused for a key outside the caller's
    `{organisation_id}/` prefix. _Proved by_ `tests/unit/s3-presign.test.ts` and

@@ -58,6 +58,7 @@ export const decisions = pgTable(
   },
   (table) => [
     index('decisions_org_application_idx').on(table.organisationId, table.applicationId),
+    index('decisions_application_id_idx').on(table.applicationId),
     index('decisions_org_meeting_idx').on(table.organisationId, table.meetingId),
   ],
 );

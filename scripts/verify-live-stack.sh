@@ -2,7 +2,11 @@
 set -euo pipefail
 
 # Runs an isolated, disposable copy of every local dependency, then exercises
-# the real browser, database, worker, object-storage, scanner and email paths.
+# the real browser, database, Go server + Vite SPA, Go worker, object-storage,
+# scanner and email paths.
+docker_context="${DOCKER_CONTEXT:-$(docker context show)}"
+docker_cmd=(docker --context "$docker_context")
+
 project="${BLAKPATH_LIVE_PROJECT:-blakpath-live-verification}"
 export BLAKPATH_POSTGRES_PORT="${BLAKPATH_POSTGRES_PORT:-55441}"
 export BLAKPATH_REDIS_PORT="${BLAKPATH_REDIS_PORT:-56387}"
@@ -34,10 +38,22 @@ export SMTP_HOST=127.0.0.1
 export SMTP_PORT="$BLAKPATH_SMTP_PORT"
 export LIVE_BASE_URL="$APP_URL"
 export LIVE_MAILPIT_URL="http://127.0.0.1:${BLAKPATH_MAILPIT_UI_PORT}"
+export FRONTEND_DIST_DIR="${PWD}/frontend/dist"
+export WORKER_HEARTBEAT_FILE="${TMPDIR:-/tmp}/blakpath-live-worker-$$.heartbeat"
 
-compose=(docker compose -p "$project")
+compose=("${docker_cmd[@]}" compose -p "$project")
 worker_pid=''
 worker_log=''
+
+frontend_needs_build() {
+  if [[ "${BLAKPATH_LIVE_REBUILD:-0}" == 1 || ! -f frontend/dist/index.html ]]; then
+    return 0
+  fi
+  if [[ -n "$(find frontend/src frontend/index.html frontend/package.json -newer frontend/dist/index.html -print -quit 2>/dev/null)" ]]; then
+    return 0
+  fi
+  return 1
+}
 
 cleanup() {
   exit_code=$?
@@ -46,6 +62,7 @@ cleanup() {
     kill "$worker_pid" 2>/dev/null || true
     wait "$worker_pid" 2>/dev/null || true
   fi
+  rm -f "$WORKER_HEARTBEAT_FILE"
   if [[ "$exit_code" -ne 0 && -n "$worker_log" && -f "$worker_log" ]]; then
     echo 'Background worker log:' >&2
     tail -n 200 "$worker_log" >&2
@@ -57,12 +74,21 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+if frontend_needs_build; then
+  pnpm --dir frontend build
+fi
+(
+  cd backend
+  go build -o bin/blakpath-server ./cmd/server
+  go build -o bin/blakpath-worker ./cmd/worker
+)
+
 "${compose[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
 "${compose[@]}" up -d postgres redis minio minio-init clamav mailpit
 
 clamav_id="$("${compose[@]}" ps -q clamav)"
 for _ in $(seq 1 120); do
-  health="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$clamav_id")"
+  health="$("${docker_cmd[@]}" inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$clamav_id")"
   if [[ "$health" == healthy ]]; then
     break
   fi
@@ -81,12 +107,25 @@ fi
 pnpm db:migrate
 pnpm db:seed
 
+rm -f "$WORKER_HEARTBEAT_FILE"
 worker_log="${TMPDIR:-/tmp}/blakpath-live-worker-$$.log"
-pnpm worker >"$worker_log" 2>&1 &
+./backend/bin/blakpath-worker >"$worker_log" 2>&1 &
 worker_pid=$!
-sleep 2
-if ! kill -0 "$worker_pid" 2>/dev/null; then
-  wait "$worker_pid"
+
+worker_ready=0
+for _ in $(seq 1 20); do
+  if ! kill -0 "$worker_pid" 2>/dev/null; then
+    wait "$worker_pid"
+  fi
+  if REDIS_URL="$REDIS_URL" WORKER_HEARTBEAT_FILE="$WORKER_HEARTBEAT_FILE" ./backend/bin/blakpath-worker --healthcheck >/dev/null 2>&1; then
+    worker_ready=1
+    break
+  fi
+  sleep 1
+done
+if [[ "$worker_ready" -ne 1 ]]; then
+  echo 'Go worker did not become healthy within 20 seconds.' >&2
+  exit 1
 fi
 
 pnpm exec playwright test --config playwright.live.config.ts

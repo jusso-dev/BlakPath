@@ -1,0 +1,429 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  BlakPath production observability baseline for ap-southeast-2 (issue #63):
+  KMS-encrypted application log group, HTTP RED metric filters, CloudWatch
+  operational dashboard graphing EMF and operational-alerts metrics, and a
+  Synthetics canary probing /api/ready and /sign-in every 5 minutes.
+
+Parameters:
+  ClusterName:
+    Type: String
+    AllowedPattern: '^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$'
+    Description: EKS cluster name hosting BlakPath workloads.
+  Environment:
+    Type: String
+    Default: production
+    AllowedValues: [staging, production]
+    Description: Target BlakPath environment.
+  LogRetentionInDays:
+    Type: Number
+    Default: 365
+    AllowedValues: [90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2557, 3653]
+    Description: CloudWatch Logs retention period (minimum 90 days, default 365).
+  LogKmsKeyArn:
+    Type: String
+    AllowedPattern: '^arn:aws:kms:ap-southeast-2:[0-9]{12}:key/[0-9a-fA-F-]+$'
+    Description: >-
+      CMK in ap-southeast-2 for encrypting the application log group and canary
+      artifacts bucket. Key policy must allow logs.ap-southeast-2.amazonaws.com.
+  BaseUrl:
+    Type: String
+    Default: https://blakpath.yumait.au
+    AllowedPattern: '^https://[A-Za-z0-9.-]+$'
+    Description: External HTTPS base URL probed by the readiness canary (no trailing slash).
+  OnCallTopicArn:
+    Type: String
+    AllowedPattern: '^arn:aws:sns:ap-southeast-2:[0-9]{12}:[A-Za-z0-9_-]+$'
+    Description: Existing ap-southeast-2 SNS topic integrated with the on-call channel.
+  CanaryRuntimeVersion:
+    Type: String
+    Default: syn-nodejs-puppeteer-9.1
+    Description: Current supported CloudWatch Synthetics Node.js runtime version.
+
+Rules:
+  SydneyOnly:
+    Assertions:
+      - Assert: !Equals [!Ref 'AWS::Region', 'ap-southeast-2']
+        AssertDescription: Deploy this stack only in ap-southeast-2.
+
+Resources:
+  ApplicationLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      LogGroupName: !Sub '/aws/eks/${ClusterName}/${Environment}/application'
+      KmsKeyId: !Ref LogKmsKeyArn
+      RetentionInDays: !Ref LogRetentionInDays
+
+  # Structured HTTP completion logs emitted by backend/internal/observability/middleware.go
+  # (signal = "http_request", component = "web", statusClass, durationMs).
+  HttpRequestsMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref ApplicationLogGroup
+      FilterPattern: '{ $.signal = "http_request" }'
+      MetricTransformations:
+        - MetricNamespace: BlakPath
+          MetricName: HttpRequests
+          MetricValue: '1'
+          DefaultValue: 0
+          Unit: Count
+
+  Http5xxErrorsMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref ApplicationLogGroup
+      FilterPattern: '{ $.signal = "http_request" && $.statusClass = "5xx" }'
+      MetricTransformations:
+        - MetricNamespace: BlakPath
+          MetricName: Http5xxErrors
+          MetricValue: '1'
+          DefaultValue: 0
+          Unit: Count
+
+  HttpRequestDurationMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref ApplicationLogGroup
+      FilterPattern: '{ $.signal = "http_request" }'
+      MetricTransformations:
+        - MetricNamespace: BlakPath
+          MetricName: HttpRequestDurationMs
+          MetricValue: $.durationMs
+          Unit: Milliseconds
+
+  ObservabilityDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub 'BlakPath-${Environment}-Overview'
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric",
+              "x": 0,
+              "y": 0,
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "title": "HTTP Requests & 5xx Errors",
+                "region": "${AWS::Region}",
+                "view": "timeSeries",
+                "stacked": false,
+                "period": 60,
+                "metrics": [
+                  [ "BlakPath", "HttpRequests", { "stat": "Sum", "label": "Total Requests" } ],
+                  [ "BlakPath", "Http5xxErrors", { "stat": "Sum", "label": "5xx Errors", "yAxis": "right" } ]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12,
+              "y": 0,
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "title": "HTTP Request Duration (p50 / p95 / p99)",
+                "region": "${AWS::Region}",
+                "view": "timeSeries",
+                "stacked": false,
+                "period": 60,
+                "metrics": [
+                  [ "BlakPath", "HttpRequestDurationMs", { "stat": "p50", "label": "p50 (ms)" } ],
+                  [ "BlakPath", "HttpRequestDurationMs", { "stat": "p95", "label": "p95 (ms)" } ],
+                  [ "BlakPath", "HttpRequestDurationMs", { "stat": "p99", "label": "p99 (ms)" } ]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 0,
+              "y": 6,
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "title": "Worker Job Runs, Retries & Failures",
+                "region": "${AWS::Region}",
+                "view": "timeSeries",
+                "stacked": false,
+                "period": 300,
+                "metrics": [
+                  [ { "expression": "SEARCH('{BlakPath,component,outcome,queue,task} MetricName=\"WorkerJobsProcessed\"', 'Sum', 300)", "id": "processed", "label": "Processed" } ],
+                  [ { "expression": "SEARCH('{BlakPath,component,outcome,queue,task} MetricName=\"WorkerJobsRetried\"', 'Sum', 300)", "id": "retried", "label": "Retried" } ],
+                  [ { "expression": "SEARCH('{BlakPath,component,outcome,queue,task} MetricName=\"WorkerJobsFailed\"', 'Sum', 300)", "id": "failed", "label": "Failed" } ],
+                  [ "BlakPath/Operations", "QueueJobsExhausted", { "stat": "Sum", "label": "Exhausted Jobs" } ]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12,
+              "y": 6,
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "title": "Worker Job Duration p95 by Queue",
+                "region": "${AWS::Region}",
+                "view": "timeSeries",
+                "stacked": false,
+                "period": 300,
+                "metrics": [
+                  [ { "expression": "SEARCH('{BlakPath,component,outcome,queue,task} MetricName=\"WorkerJobDurationMs\"', 'p95', 300)", "id": "workerDurationP95", "label": "p95 Duration (ms)" } ]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 0,
+              "y": 12,
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "title": "Quarantine Backlog & Oldest Scan Age",
+                "region": "${AWS::Region}",
+                "view": "timeSeries",
+                "stacked": false,
+                "period": 300,
+                "metrics": [
+                  [ "BlakPath/Operations", "OldestQuarantinedAgeSeconds", { "stat": "Maximum", "label": "Oldest Quarantined Age (s)" } ],
+                  [ "BlakPath/Operations", "QuarantinedEvidenceCount", { "stat": "Maximum", "label": "Quarantined Count", "yAxis": "right" } ],
+                  [ "BlakPath/Operations", "MalwareScanDlqDepth", { "stat": "Maximum", "label": "Malware Scan DLQ Depth", "yAxis": "right" } ]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12,
+              "y": 12,
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "title": "ClamAV Signature Age & Key Health Signals",
+                "region": "${AWS::Region}",
+                "view": "timeSeries",
+                "stacked": false,
+                "period": 300,
+                "metrics": [
+                  [ "BlakPath/Operations", "ClamAvSignatureAgeHours", { "stat": "Maximum", "label": "ClamAV Signature Age (h)" } ],
+                  [ "BlakPath/Operations", "KeyHealthStateChanges", { "stat": "Sum", "label": "Key Health State Changes", "yAxis": "right" } ],
+                  [ "BlakPath/Operations", "ScannerUnavailable", { "stat": "Sum", "label": "Scanner Unavailable", "yAxis": "right" } ],
+                  [ "BlakPath/Operations", "AuditIntegrityFailures", { "stat": "Sum", "label": "Audit Integrity Failures", "yAxis": "right" } ],
+                  [ "BlakPath/Operations", "ReadinessDependencyFailures", { "stat": "Sum", "label": "Readiness Dependency Failures", "yAxis": "right" } ]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 0,
+              "y": 18,
+              "width": 24,
+              "height": 6,
+              "properties": {
+                "title": "Synthetics Readiness Canary (/api/ready & /sign-in)",
+                "region": "${AWS::Region}",
+                "view": "timeSeries",
+                "stacked": false,
+                "period": 300,
+                "metrics": [
+                  [ "CloudWatchSynthetics", "SuccessPercent", "CanaryName", "bp-${Environment}-ready", { "stat": "Average", "label": "Success (%)" } ],
+                  [ "CloudWatchSynthetics", "Duration", "CanaryName", "bp-${Environment}-ready", { "stat": "p95", "label": "Canary Duration p95 (ms)", "yAxis": "right" } ]
+                ]
+              }
+            }
+          ]
+        }
+
+  CanaryArtifactsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'blakpath-${Environment}-canary-artifacts-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !Ref LogKmsKeyArn
+            BucketKeyEnabled: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-canary-artifacts
+            Status: Enabled
+            Prefix: ''
+            ExpirationInDays: 30
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 7
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+      Tags:
+        - Key: app
+          Value: blakpath
+        - Key: environment
+          Value: !Ref Environment
+        - Key: component
+          Value: synthetics-canary
+
+  CanaryArtifactsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref CanaryArtifactsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt CanaryArtifactsBucket.Arn
+              - !Sub '${CanaryArtifactsBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+
+  ReadyCanaryRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'blakpath-${Environment}-ready-canary'
+      Description: Execution role for the BlakPath /api/ready and /sign-in Synthetics canary.
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ReadyCanaryExecution
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteCanaryArtifacts
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                Resource: !Sub '${CanaryArtifactsBucket.Arn}/*'
+              - Sid: ReadCanaryBucketLocation
+                Effect: Allow
+                Action:
+                  - s3:GetBucketLocation
+                Resource: !GetAtt CanaryArtifactsBucket.Arn
+              - Sid: WriteCanaryLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/cwsyn-bp-${Environment}-ready-*'
+              - Sid: PublishCanaryMetrics
+                Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace: CloudWatchSynthetics
+              - Sid: EncryptCanaryArtifacts
+                Effect: Allow
+                Action:
+                  - kms:GenerateDataKey
+                  - kms:Decrypt
+                Resource: !Ref LogKmsKeyArn
+
+  ReadyCanary:
+    Type: AWS::Synthetics::Canary
+    DependsOn: CanaryArtifactsBucketPolicy
+    Properties:
+      Name: !Sub 'bp-${Environment}-ready'
+      ArtifactS3Location: !Sub 's3://${CanaryArtifactsBucket}/canary'
+      ExecutionRoleArn: !GetAtt ReadyCanaryRole.Arn
+      RuntimeVersion: !Ref CanaryRuntimeVersion
+      StartCanaryAfterCreation: true
+      SuccessRetentionPeriod: 30
+      FailureRetentionPeriod: 30
+      Schedule:
+        Expression: 'rate(5 minutes)'
+        DurationInSeconds: '0'
+      RunConfig:
+        TimeoutInSeconds: 60
+        MemoryInMB: 960
+        ActiveTracing: false
+        EnvironmentVariables:
+          BASE_URL: !Ref BaseUrl
+      Code:
+        Handler: index.handler
+        Script: |
+          const https = require('https');
+
+          function probe(url) {
+            return new Promise((resolve, reject) => {
+              const req = https.get(url, { timeout: 15000 }, (res) => {
+                res.resume();
+                if (res.statusCode !== 200) {
+                  reject(new Error(`Probe ${url} returned HTTP ${res.statusCode}, expected 200`));
+                  return;
+                }
+                resolve();
+              });
+              req.on('timeout', () => {
+                req.destroy(new Error(`Probe ${url} timed out`));
+              });
+              req.on('error', reject);
+            });
+          }
+
+          exports.handler = async () => {
+            const baseUrl = (process.env.BASE_URL || '').replace(/\/+$/, '');
+            if (!baseUrl) {
+              throw new Error('BASE_URL environment variable is required');
+            }
+            await probe(`${baseUrl}/api/ready`);
+            await probe(`${baseUrl}/sign-in`);
+          };
+
+  ReadyCanaryAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'blakpath-${Environment}-ready-canary-failed'
+      AlarmDescription: >-
+        Synthetics canary failed to get HTTP 200 from /api/ready and /sign-in
+        for two consecutive 5-minute runs.
+      Namespace: CloudWatchSynthetics
+      MetricName: SuccessPercent
+      Dimensions:
+        - Name: CanaryName
+          Value: !Ref ReadyCanary
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      Threshold: 100
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref OnCallTopicArn]
+      OKActions: [!Ref OnCallTopicArn]
+
+Outputs:
+  ApplicationLogGroupName:
+    Description: Wire into operational-alerts.example.yaml ApplicationLogGroupName.
+    Value: !Ref ApplicationLogGroup
+  ApplicationLogGroupArn:
+    Value: !GetAtt ApplicationLogGroup.Arn
+  ObservabilityDashboardName:
+    Value: !Ref ObservabilityDashboard
+  ReadyCanaryName:
+    Value: !Ref ReadyCanary
+  ReadyCanaryAlarmName:
+    Value: !Ref ReadyCanaryAlarm
+  CanaryArtifactsBucketName:
+    Value: !Ref CanaryArtifactsBucket

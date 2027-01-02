@@ -13,13 +13,28 @@ test('a restored tenant can sign in and read authorised clean evidence', async (
     .click();
 
   await expect(page.getByText('Scan clean', { exact: true })).toBeVisible();
-  const download = page.getByRole('link', { name: 'Download' });
+  const download = page.getByRole('button', { name: 'Download' });
   await expect(download).toBeVisible();
-  const href = await download.getAttribute('href');
-  if (!href) throw new Error('restored evidence download link is missing');
 
-  const response = await page.request.get(href);
-  expect(response.ok()).toBe(true);
-  expect(response.headers()['content-disposition']).toContain('attachment');
-  expect((await response.body()).byteLength).toBeGreaterThan(0);
+  const [downloadResponse] = await Promise.all([
+    page.waitForResponse(
+      (res) =>
+        /\/api\/evidence\/[^/]+\/download/.test(res.url()) &&
+        res.request().method() === 'GET',
+    ),
+    download.click(),
+  ]);
+  expect(downloadResponse.ok()).toBe(true);
+
+  const contentType = downloadResponse.headers()['content-type'] ?? '';
+  if (contentType.includes('application/json')) {
+    const payload = (await downloadResponse.json()) as { url?: string };
+    expect(payload.url).toBeTruthy();
+    const objectResponse = await fetch(payload.url!);
+    expect(objectResponse.ok).toBe(true);
+    expect((await objectResponse.arrayBuffer()).byteLength).toBeGreaterThan(0);
+  } else {
+    expect(downloadResponse.headers()['content-disposition']).toContain('attachment');
+    expect((await downloadResponse.body()).byteLength).toBeGreaterThan(0);
+  }
 });

@@ -71,6 +71,30 @@ with resources owned by the production environment.
   `eks-cluster-guardrails.json` is the control-plane setting to apply to the
   existing cluster: all five log types, deletion protection, and secrets
   envelope encryption with that CMK.
+- `storage-and-registry.example.yaml` closes the `#62` storage, KMS, and
+  registry drift items in one stack. It creates dedicated rotating CMKs for
+  app secrets/ECR (`alias/blakpath-<env>-app-secrets`, explicitly separate from
+  the account-wide default EBS key) and bucket defaults
+  (`alias/blakpath-<env>-evidence`), a private server access logs bucket, the
+  versioned SSE-KMS `evidence` and `quarantine` buckets (BucketOwnerEnforced,
+  Bucket Keys off for tenant CMK compatibility, TLS-only and mandatory
+  `aws:kms` upload policies, lifecycle rules matching `s3-lifecycle/`), and
+  immutable KMS-encrypted ECR repositories for `blakpath/app` and
+  `blakpath/worker` with scan-on-push and image retention policies. Outputs map
+  directly to the staging and production Kustomize overlay tokens.
+- `observability-dashboard.example.yaml` creates the KMS-encrypted application
+  log group (`/aws/eks/<cluster>/<env>/application`, 365-day default retention,
+  minimum 90 days), HTTP RED metric filters for structured `http_request` logs,
+  the `BlakPath-<env>-Overview` CloudWatch dashboard graphing EMF worker
+  metrics (`BlakPath`) and operational alert metrics (`BlakPath/Operations`),
+  and a CloudWatch Synthetics canary probing `/api/ready` and `/sign-in` every
+  5 minutes with an on-call alarm after two consecutive failures (`#63`).
+- `vpc-endpoints.example.yaml` provisions private VPC endpoints inside the
+  dedicated BlakPath VPC (`#64`): an S3 Gateway endpoint on the private route
+  tables and `PrivateDnsEnabled` Interface endpoints for `kms`,
+  `secretsmanager`, `ecr.api`, `ecr.dkr`, `logs`, `sts`, and `email-smtp`,
+  fronted by a dedicated security group admitting TCP 443 only from the EKS pod
+  security group (no `0.0.0.0/0` rules).
 
 Network boundaries expected by these templates:
 
@@ -284,3 +308,19 @@ existing Kubernetes secrets so new data keys use the CMK.
 
 `eks-cluster-guardrails.json` is that desired state. It is not a cluster
 create document.
+
+## Drift remediation checklist (#62)
+
+Map each live infrastructure drift item from `#62` to the owning template before
+cutover or fresh staging/production bootstrap:
+
+| Drift item                                      | Remediation control                                                                                                                                                                             | Owning template                                                           |
+| ----------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| KMS automatic key rotation                      | `EnableKeyRotation: true` on `AppSecretsKmsKey` and `EvidenceDefaultKmsKey`                                                                                                                     | `storage-and-registry.example.yaml`                                       |
+| EBS default key separation                      | Dedicated `alias/blakpath-<env>-app-secrets` CMK for Secrets Manager and ECR — never reuse `alias/aws/ebs`                                                                                      | `storage-and-registry.example.yaml`                                       |
+| S3 TLS & SSE-KMS enforcement                    | Bucket policies denying `aws:SecureTransport: false` and any `s3:PutObject` without `s3:x-amz-server-side-encryption: aws:kms`                                                                  | `storage-and-registry.example.yaml`                                       |
+| S3 lifecycle, versioning & access logs          | PublicAccessBlock (all 4 true), Versioning enabled, `BucketOwnerEnforced`, `AccessLogsBucket` (`evidence/`, `quarantine/`), and rules matching `s3-lifecycle/{evidence,quarantine}-bucket.json` | `storage-and-registry.example.yaml`                                       |
+| ECR immutability, scanning, KMS & lifecycle     | `ImageTagMutability: IMMUTABLE`, `ScanOnPush: true`, `EncryptionType: KMS`, expire untagged after 14 days, retain last 30 tagged images for `blakpath/app` and `blakpath/worker`                | `storage-and-registry.example.yaml`                                       |
+| SES configuration set & bounce/complaint SNS    | `ConfigurationSet` (`TlsPolicy: REQUIRE`) with `ConfigurationSetEventDestination` publishing `BOUNCE` and `COMPLAINT` to encrypted SNS topic                                                    | `ses-sending.example.yaml`                                                |
+| Application log group, dashboard & canary (#63) | KMS-encrypted `/aws/eks/<cluster>/<env>/application` log group, `BlakPath-<env>-Overview` dashboard, and 5-minute `/api/ready` + `/sign-in` Synthetics canary                                   | `observability-dashboard.example.yaml`, `operational-alerts.example.yaml` |
+| Private AWS service routing (#64)               | S3 Gateway endpoint and `PrivateDnsEnabled` Interface endpoints (`kms`, `secretsmanager`, `ecr.api`, `ecr.dkr`, `logs`, `sts`, `email-smtp`) restricted to pod SG TCP 443                       | `vpc-endpoints.example.yaml`                                              |

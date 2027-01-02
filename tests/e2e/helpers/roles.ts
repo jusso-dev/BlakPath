@@ -256,8 +256,10 @@ export async function createRoleProvisioner(): Promise<RoleProvisioner> {
         }
         if (createdConsentIds.length > 0) {
           await sql`
-            delete from consent_records
+            update consent_records
+            set status = 'revoked', revoked_at = now()
             where id = any(${createdConsentIds}::uuid[])
+              and status = 'active'
           `;
         }
         if (createdUserIds.length > 0) {

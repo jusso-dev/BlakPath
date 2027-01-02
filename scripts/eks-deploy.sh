@@ -19,6 +19,7 @@
 #   ENVIRONMENT   production (default, namespace blakpath) or staging
 #                 (namespace blakpath-staging)
 #   DRY_RUN=1     render and kustomize only; do not call kubectl apply
+#   SKIP_SMOKE=1  skip post-rollout in-cluster smoke verification (off by default)
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -131,7 +132,56 @@ echo "Release gate passed. Running ${migrate_job}"
 kubectl apply -n "$namespace" -f - <<<"$migrate"
 wait_for_job "$migrate_job" 900 'migrate job'
 
+rollback_deployments() {
+  local reason="$1"
+  echo "Rollout failed (${reason}); automatically rolling back web and worker in ${namespace}" >&2
+  kubectl -n "$namespace" rollout undo deployment/blakpath-app >&2 || true
+  kubectl -n "$namespace" rollout undo deployment/blakpath-worker >&2 || true
+  kubectl -n "$namespace" rollout status deployment/blakpath-app --timeout=300s >&2 || true
+  kubectl -n "$namespace" rollout status deployment/blakpath-worker --timeout=300s >&2 || true
+  exit 1
+}
+
+run_smoke_checks() {
+  local service_url="http://blakpath-app.${namespace}.svc.cluster.local:3000"
+  local attempt
+  echo "Running post-rollout smoke verification in ${namespace}"
+  for attempt in 1 2 3; do
+    if kubectl -n "$namespace" exec deployment/blakpath-app -- \
+      curl -fsS --max-time 10 "http://127.0.0.1:3000/api/live" >/dev/null \
+      && (
+        kubectl -n "$namespace" exec deployment/blakpath-app -- \
+          curl -fsS --max-time 10 "${service_url}/api/ready" >/dev/null 2>&1 \
+        || (
+          kubectl -n "$namespace" exec deployment/blakpath-app -- \
+            curl -fsS --max-time 10 "http://127.0.0.1:3000/api/ready" >/dev/null \
+          && kubectl get --raw "/api/v1/namespaces/${namespace}/services/blakpath-app:3000/proxy/api/ready" >/dev/null
+        )
+      ) \
+      && kubectl -n "$namespace" exec deployment/blakpath-worker -- \
+        /app/blakpath-worker --healthcheck; then
+      echo "Post-rollout smoke verification passed in ${namespace}"
+      return 0
+    fi
+    echo "Smoke check attempt ${attempt}/3 failed; retrying in 5s" >&2
+    sleep 5
+  done
+  return 1
+}
+
 echo "Migrations complete. Rolling web and worker"
 kubectl apply -n "$namespace" -f - <<<"$rendered"
-kubectl -n "$namespace" rollout status deployment/blakpath-app --timeout=300s
-kubectl -n "$namespace" rollout status deployment/blakpath-worker --timeout=300s
+if ! kubectl -n "$namespace" rollout status deployment/blakpath-app --timeout=300s; then
+  rollback_deployments "blakpath-app rollout timed out or failed"
+fi
+if ! kubectl -n "$namespace" rollout status deployment/blakpath-worker --timeout=300s; then
+  rollback_deployments "blakpath-worker rollout timed out or failed"
+fi
+
+if [[ "${SKIP_SMOKE:-}" == "1" ]]; then
+  echo "SKIP_SMOKE=1 set; skipping post-rollout smoke verification"
+else
+  if ! run_smoke_checks; then
+    rollback_deployments "post-rollout smoke verification failed"
+  fi
+fi

@@ -43,7 +43,8 @@ The staging tokens are `__STAGING_S3_BUCKET_EVIDENCE__`,
 `__STAGING_S3_KMS_KEY_ID__`. `scripts/eks-deploy.sh` pins the images to the
 release digests, fills the tokens for the chosen `ENVIRONMENT`, and refuses
 a missing value or any token left over. The Deploy workflow reads the values
-from variables on the GitHub `production` environment.
+from variables on the corresponding GitHub environment (`staging` or
+`production`).
 `node scripts/check-k8s-overlays.mjs --source` rejects a committed account
 id, key id, or ARN with a real account field.
 
@@ -127,6 +128,95 @@ id, key id, or ARN with a real account field.
     Liveness and startup use `/api/live`. A public request to `/api/health` is
     refused; read that report from inside the VPC. From a pod in another
     namespace, confirm it cannot open BlakPath ports.
+
+## Continuous delivery pipeline
+
+`.github/workflows/deploy.yml` runs on GitHub-hosted `ubuntu-latest` runners
+with zero static AWS keys and no `KUBECONFIG` secret. Every AWS and EKS call
+authenticates through GitHub Actions OIDC (`id-token: write`) assuming a
+short-lived IAM role in `ap-southeast-2`.
+
+### OIDC IAM role and GitHub variables
+
+Configure an IAM OIDC provider for `https://token.actions.githubusercontent.com`
+(audience `sts.amazonaws.com`) and a deploy role trusted only by this
+repository's release tags and protected environments (`staging`, `production`):
+
+- **ECR permissions** (scoped to the `blakpath/app` and `blakpath/worker`
+  repositories in `ap-southeast-2`): `ecr:GetAuthorizationToken`,
+  `ecr:BatchCheckLayerAvailability`, `ecr:CompleteLayerUpload`,
+  `ecr:InitiateLayerUpload`, `ecr:PutImage`, `ecr:UploadLayerPart`.
+- **EKS permissions**: `eks:DescribeCluster` on the target cluster, paired with
+  an EKS Access Entry granting namespace-scoped deploy rights to `blakpath` and
+  `blakpath-staging`.
+
+Set these GitHub Actions variables (never committed):
+
+| Variable                  | Scope                               | Purpose                                                |
+| ------------------------- | ----------------------------------- | ------------------------------------------------------ |
+| `AWS_DEPLOY_ROLE_ARN`     | Repository (or per-environment)     | IAM role ARN assumed via GitHub OIDC                   |
+| `EKS_CLUSTER_NAME`        | Repository (or per-environment)     | EKS cluster name passed to `aws eks update-kubeconfig` |
+| `AWS_ACCOUNT_ID`          | `staging`, `production` environment | 12-digit AWS account ID for overlay tokens             |
+| `S3_BUCKET_EVIDENCE`      | `staging`, `production` environment | Environment evidence bucket name                       |
+| `S3_BUCKET_QUARANTINE`    | `staging`, `production` environment | Environment quarantine bucket name                     |
+| `S3_BUCKET_AUDIT_ANCHORS` | `staging`, `production` environment | Environment audit-anchor bucket name                   |
+| `S3_KMS_KEY_ID`           | `staging`, `production` environment | Environment S3 default KMS key ARN/ID                  |
+
+### Staging-to-production approval flow
+
+1. **Release tag push (`v*.*.*`)**:
+   - `build-and-attest` assumes `AWS_DEPLOY_ROLE_ARN` via OIDC, logs into ECR,
+     builds and pushes both `Dockerfile` targets (`runner` -> `blakpath/app`,
+     `worker` -> `blakpath/worker`) with `sbom: true` and `provenance: mode=max`,
+     and signs build provenance attestations for both `@sha256` digests with
+     `actions/attest-build-provenance`.
+   - `deploy-staging` (`environment: staging`) fetches a short-lived kubeconfig
+     with `aws eks update-kubeconfig --region ap-southeast-2 --name "$EKS_CLUSTER_NAME"`
+     and executes `scripts/eks-deploy.sh` with `ENVIRONMENT=staging`.
+   - `deploy-production` (`environment: production`) waits for `deploy-staging`
+     to succeed and pauses for required reviewer approval configured on the
+     GitHub `production` environment before deploying the exact same `@sha256`
+     digests to `blakpath`. A release traceability summary (git ref/tag, release
+     SHA, and both image digests) is written to the GitHub Step Summary.
+2. **Manual `workflow_dispatch`**:
+   - Choose `target_environment` (`staging` or `production`) and optionally
+     supply `release_id`, `image_digest`, and `worker_image_digest`. When both
+     digests are omitted, the workflow builds, pushes, and attests from source
+     before rolling out.
+
+### Verifying image attestations
+
+Verify the SLSA build provenance attestation for any deployed web or worker
+digest before or after promotion:
+
+```bash
+gh attestation verify \
+  "oci://<account-id>.dkr.ecr.ap-southeast-2.amazonaws.com/blakpath/app@sha256:<app-digest>" \
+  --owner <github-org-or-owner>
+
+gh attestation verify \
+  "oci://<account-id>.dkr.ecr.ap-southeast-2.amazonaws.com/blakpath/worker@sha256:<worker-digest>" \
+  --owner <github-org-or-owner>
+```
+
+### Automatic smoke test and rollback
+
+After `kubectl rollout status` completes for `deployment/blakpath-app` and
+`deployment/blakpath-worker`, `scripts/eks-deploy.sh` runs in-cluster smoke
+verification:
+
+- Web liveness (`GET /api/live`) and readiness (`GET /api/ready` against the
+  `blakpath-app` Service in the target namespace, with loopback + Kubernetes API
+  Service proxy fallback under strict default-deny egress NetworkPolicy).
+- Worker Redis heartbeat check (`kubectl exec deployment/blakpath-worker -- /app/blakpath-worker --healthcheck`).
+
+If either rollout times out or smoke verification fails after retries,
+`scripts/eks-deploy.sh` automatically runs
+`kubectl -n "$namespace" rollout undo deployment/blakpath-app` and
+`kubectl -n "$namespace" rollout undo deployment/blakpath-worker`, waits for the
+rollback to settle, and exits non-zero so the workflow fails cleanly (blocking
+production promotion on tag pushes). Smoke verification is on by default and can
+only be skipped explicitly with `SKIP_SMOKE=1` during an emergency intervention.
 
 ## Hand-applied jobs
 
@@ -272,11 +362,14 @@ shape) waits until N-1 is gone.
    Deployments. Transactional DDL rolled back. Fix the migration forward and
    release again. A lock wait aborts in under five seconds
    (`lock_timeout` 4s) instead of stalling the rollout.
-2. If the new code is up and misbehaving but the data is intact, point the
-   web and worker Deployments back at the previous digests. Do not run a
-   migrate Job for that rollback. Schema stays at N. The previous digest
-   still works because N was expand-only. Confirm `/api/ready`, sign-in and
-   one staff flow.
+2. If the new code is up and misbehaving but the data is intact, note that
+   `scripts/eks-deploy.sh` automatically runs `kubectl rollout undo` for both
+   web and worker if rollout status or post-rollout smoke verification fails.
+   For a later manual rollback, point the web and worker Deployments back at
+   the previous digests (or dispatch `.github/workflows/deploy.yml` with the
+   previous `image_digest` and `worker_image_digest`). Do not run a migrate Job
+   for that rollback. Schema stays at N. The previous digest still works because
+   N was expand-only. Confirm `/api/ready`, sign-in and one staff flow.
 3. If a migration committed bad or destroyed data, stop writes, take a fresh
    recovery point, and restore into a new isolated namespace using the
    restore drill below. Promote that namespace only after sign-in, tenant

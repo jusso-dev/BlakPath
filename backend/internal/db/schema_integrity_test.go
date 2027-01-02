@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -417,9 +418,24 @@ func TestHotFKAndAuditIndexesExist(t *testing.T) {
 			wantCols:  "(organisation_id, application_id)",
 		},
 		{
+			table:     "evidence",
+			indexName: "evidence_application_id_idx",
+			wantCols:  "(application_id)",
+		},
+		{
 			table:     "decisions",
 			indexName: "decisions_org_application_idx",
 			wantCols:  "(organisation_id, application_id)",
+		},
+		{
+			table:     "decisions",
+			indexName: "decisions_application_id_idx",
+			wantCols:  "(application_id)",
+		},
+		{
+			table:     "application_assignments",
+			indexName: "application_assignments_application_id_idx",
+			wantCols:  "(application_id)",
 		},
 		{
 			table:     "certificates",
@@ -430,6 +446,26 @@ func TestHotFKAndAuditIndexesExist(t *testing.T) {
 			table:     "organisation_domains",
 			indexName: "organisation_domains_org_idx",
 			wantCols:  "(organisation_id)",
+		},
+		{
+			table:     "membership_roles",
+			indexName: "membership_roles_role_idx",
+			wantCols:  "(role_id)",
+		},
+		{
+			table:     "accounts",
+			indexName: "accounts_user_id_idx",
+			wantCols:  "(user_id)",
+		},
+		{
+			table:     "sessions",
+			indexName: "sessions_user_id_idx",
+			wantCols:  "(user_id)",
+		},
+		{
+			table:     "verifications",
+			indexName: "verifications_identifier_idx",
+			wantCols:  "(identifier)",
 		},
 		{
 			table:     "webhook_deliveries",
@@ -463,5 +499,246 @@ func TestHotFKAndAuditIndexesExist(t *testing.T) {
 				t.Fatalf("index %s definition %q does not contain expected columns %q", tc.indexName, indexDef, tc.wantCols)
 			}
 		})
+	}
+}
+
+type explainPlanNode struct {
+	NodeType  string            `json:"Node Type"`
+	IndexName string            `json:"Index Name"`
+	Plans     []explainPlanNode `json:"Plans"`
+}
+
+func planUsesIndex(node explainPlanNode, wantIndex string) bool {
+	if strings.Contains(node.NodeType, "Index") && node.IndexName == wantIndex {
+		return true
+	}
+	for _, child := range node.Plans {
+		if planUsesIndex(child, wantIndex) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestHotFKIndexesUsedByPlanner(t *testing.T) {
+	pool := openIsolationTestPool(t)
+	ctx := context.Background()
+
+	probeUUID := NewUUIDv7()
+	cases := []struct {
+		name      string
+		query     string
+		arg       any
+		wantIndex string
+	}{
+		{
+			name:      "sessions_user_id",
+			query:     `EXPLAIN (FORMAT JSON) SELECT id FROM sessions WHERE user_id = $1`,
+			arg:       probeUUID,
+			wantIndex: "sessions_user_id_idx",
+		},
+		{
+			name:      "accounts_user_id",
+			query:     `EXPLAIN (FORMAT JSON) SELECT id FROM accounts WHERE user_id = $1`,
+			arg:       probeUUID,
+			wantIndex: "accounts_user_id_idx",
+		},
+		{
+			name:      "verifications_identifier",
+			query:     `EXPLAIN (FORMAT JSON) SELECT id FROM verifications WHERE identifier = $1`,
+			arg:       "probe@example.test",
+			wantIndex: "verifications_identifier_idx",
+		},
+		{
+			name:      "evidence_application_id",
+			query:     `EXPLAIN (FORMAT JSON) SELECT id FROM evidence WHERE application_id = $1`,
+			arg:       probeUUID,
+			wantIndex: "evidence_application_id_idx",
+		},
+		{
+			name:      "decisions_application_id",
+			query:     `EXPLAIN (FORMAT JSON) SELECT id FROM decisions WHERE application_id = $1`,
+			arg:       probeUUID,
+			wantIndex: "decisions_application_id_idx",
+		},
+		{
+			name:      "organisation_domains_organisation_id",
+			query:     `EXPLAIN (FORMAT JSON) SELECT id FROM organisation_domains WHERE organisation_id = $1`,
+			arg:       probeUUID,
+			wantIndex: "organisation_domains_org_idx",
+		},
+		{
+			name:      "application_assignments_application_id",
+			query:     `EXPLAIN (FORMAT JSON) SELECT id FROM application_assignments WHERE application_id = $1`,
+			arg:       probeUUID,
+			wantIndex: "application_assignments_application_id_idx",
+		},
+		{
+			name:      "membership_roles_role_id",
+			query:     `EXPLAIN (FORMAT JSON) SELECT id FROM membership_roles WHERE role_id = $1`,
+			arg:       probeUUID,
+			wantIndex: "membership_roles_role_idx",
+		},
+	}
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin tx: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Discourage seqscans on small local dev tables so Postgres picks any usable index.
+	if _, err := tx.Exec(ctx, `SET LOCAL enable_seqscan = off`); err != nil {
+		t.Fatalf("SET LOCAL enable_seqscan = off: %v", err)
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var rawJSON []byte
+			if err := tx.QueryRow(ctx, tc.query, tc.arg).Scan(&rawJSON); err != nil {
+				t.Fatalf("EXPLAIN %s: %v", tc.name, err)
+			}
+			var plans []struct {
+				Plan explainPlanNode `json:"Plan"`
+			}
+			if err := json.Unmarshal(rawJSON, &plans); err != nil {
+				t.Fatalf("unmarshal EXPLAIN JSON for %s: %v (%s)", tc.name, err, string(rawJSON))
+			}
+			if len(plans) == 0 || !planUsesIndex(plans[0].Plan, tc.wantIndex) {
+				t.Fatalf("EXPLAIN plan for %s did not use index %s; got plan: %s", tc.name, tc.wantIndex, string(rawJSON))
+			}
+		})
+	}
+}
+
+func TestGovernanceRecordsSurviveUserDelete(t *testing.T) {
+	pool := openIsolationTestPool(t)
+	ctx := context.Background()
+
+	orgID := NewUUIDv7()
+	appID := NewUUIDv7()
+	decisionID := NewUUIDv7()
+	voteID := NewUUIDv7()
+	conflictID := NewUUIDv7()
+	consentID := NewUUIDv7()
+
+	voterID := NewUUIDv7()
+	declarerID := NewUUIDv7()
+	consentSubjectID := NewUUIDv7()
+	consentRecorderID := NewUUIDv7()
+	unreferencedID := NewUUIDv7()
+
+	suffix := orgID[:8]
+
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = pool.Exec(cleanupCtx, `DELETE FROM organisations WHERE id = $1`, orgID)
+		_, _ = pool.Exec(cleanupCtx, `DELETE FROM users WHERE id = ANY($1)`, []string{
+			voterID, declarerID, consentSubjectID, consentRecorderID, unreferencedID,
+		})
+	})
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO organisations (id, legal_name, slug, status)
+		VALUES ($1, 'Governance Delete Guard Org', $2, 'active')
+	`, orgID, "gov-del-guard-"+suffix); err != nil {
+		t.Fatalf("insert org: %v", err)
+	}
+
+	for _, u := range []struct {
+		id    string
+		label string
+	}{
+		{voterID, "voter"},
+		{declarerID, "declarer"},
+		{consentSubjectID, "consent-subject"},
+		{consentRecorderID, "consent-recorder"},
+		{unreferencedID, "unreferenced"},
+	} {
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO users (id, name, email, email_verified)
+			VALUES ($1, $2, $3, true)
+		`, u.id, "Gov Test "+u.label, fmt.Sprintf("gov-%s-%s@example.test", u.label, suffix)); err != nil {
+			t.Fatalf("insert user %s: %v", u.label, err)
+		}
+	}
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO applications (id, organisation_id, reference, applicant_name)
+		VALUES ($1, $2, $3, 'Governance Applicant')
+	`, appID, orgID, "GOV-APP-"+suffix); err != nil {
+		t.Fatalf("insert application: %v", err)
+	}
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO decisions (id, organisation_id, application_id, proposed_outcome)
+		VALUES ($1, $2, $3, 'confirmed')
+	`, decisionID, orgID, appID); err != nil {
+		t.Fatalf("insert decision: %v", err)
+	}
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO decision_votes (id, organisation_id, decision_id, voter_user_id, choice)
+		VALUES ($1, $2, $3, $4, 'for')
+	`, voteID, orgID, decisionID, voterID); err != nil {
+		t.Fatalf("insert decision_vote: %v", err)
+	}
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO conflict_declarations (id, organisation_id, application_id, declared_by_user_id)
+		VALUES ($1, $2, $3, $4)
+	`, conflictID, orgID, appID, declarerID); err != nil {
+		t.Fatalf("insert conflict_declaration: %v", err)
+	}
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO consent_records (id, organisation_id, subject_user_id, recorded_by_user_id, purpose)
+		VALUES ($1, $2, $3, $4, 'evidence-handling')
+	`, consentID, orgID, consentSubjectID, consentRecorderID); err != nil {
+		t.Fatalf("insert consent_record: %v", err)
+	}
+
+	// 1. Deleting a user who cast a decision_votes row MUST be rejected with FK violation (23503).
+	_, err := pool.Exec(ctx, `DELETE FROM users WHERE id = $1`, voterID)
+	assertPgSQLState(t, err, "23503", "DELETE user referenced by decision_votes.voter_user_id")
+
+	// 2. Deleting a user who filed a conflict_declarations row MUST be rejected with FK violation (23503).
+	_, err = pool.Exec(ctx, `DELETE FROM users WHERE id = $1`, declarerID)
+	assertPgSQLState(t, err, "23503", "DELETE user referenced by conflict_declarations.declared_by_user_id")
+
+	// 3. Deleting a user referenced by consent_records.subject_user_id MUST be rejected with FK violation (23503),
+	//    preserving both the append-only consent ledger and consent_subject_or_client_chk.
+	_, err = pool.Exec(ctx, `DELETE FROM users WHERE id = $1`, consentSubjectID)
+	assertPgSQLState(t, err, "23503", "DELETE user referenced by consent_records.subject_user_id")
+
+	// 4. Deleting a user referenced only by consent_records.recorded_by_user_id (ON DELETE SET NULL)
+	//    MUST succeed and preserve the consent record with recorded_by_user_id IS NULL.
+	if _, err := pool.Exec(ctx, `DELETE FROM users WHERE id = $1`, consentRecorderID); err != nil {
+		t.Fatalf("DELETE user referenced by consent_records.recorded_by_user_id failed: %v", err)
+	}
+	var recorderAfter *string
+	if err := pool.QueryRow(ctx, `SELECT recorded_by_user_id::text FROM consent_records WHERE id = $1`, consentID).Scan(&recorderAfter); err != nil {
+		t.Fatalf("verify consent_record survived recorder delete: %v", err)
+	}
+	if recorderAfter != nil {
+		t.Fatalf("consent_records.recorded_by_user_id = %q after recorder delete, want NULL", *recorderAfter)
+	}
+
+	// 5. Verify all three governance records still exist intact.
+	var voteCount, conflictCount, consentCount int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM decision_votes WHERE id = $1`, voteID).Scan(&voteCount); err != nil || voteCount != 1 {
+		t.Fatalf("decision_votes row did not survive: count=%d err=%v", voteCount, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM conflict_declarations WHERE id = $1`, conflictID).Scan(&conflictCount); err != nil || conflictCount != 1 {
+		t.Fatalf("conflict_declarations row did not survive: count=%d err=%v", conflictCount, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM consent_records WHERE id = $1 AND subject_user_id = $2`, consentID, consentSubjectID).Scan(&consentCount); err != nil || consentCount != 1 {
+		t.Fatalf("consent_records row did not survive: count=%d err=%v", consentCount, err)
+	}
+
+	// 6. Deleting an unreferenced user MUST still succeed cleanly.
+	if _, err := pool.Exec(ctx, `DELETE FROM users WHERE id = $1`, unreferencedID); err != nil {
+		t.Fatalf("DELETE unreferenced user failed: %v", err)
 	}
 }

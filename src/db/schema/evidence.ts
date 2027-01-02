@@ -153,6 +153,7 @@ export const evidence = pgTable(
   },
   (table) => [
     index('evidence_org_application_idx').on(table.organisationId, table.applicationId),
+    index('evidence_application_id_idx').on(table.applicationId),
     index('evidence_org_form_invitation_idx').on(
       table.organisationId,
       table.formInvitationId,

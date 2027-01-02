@@ -6,6 +6,9 @@ set -euo pipefail
 # root-owned. Compose runs the server itself as uid 65532.
 object_storage_image="pgsty/silo@sha256:e4c99e238f95c277084ff4ea3d1767cda5cd53739d1405d86f5bb6cfa5022d8f"
 
+docker_context="${DOCKER_CONTEXT:-$(docker context show)}"
+docker_cmd=(docker --context "$docker_context")
+
 source_project="${RESTORE_SOURCE_PROJECT:-blakpath-restore-source}"
 target_project="${RESTORE_TARGET_PROJECT:-blakpath-restore-target}"
 backup_volume="${source_project}-backup-$$"
@@ -24,7 +27,7 @@ source_compose() {
     BLAKPATH_CLAMAV_PORT=53320 \
     BLAKPATH_SMTP_PORT=51035 \
     BLAKPATH_MAILPIT_UI_PORT=58035 \
-    docker compose -p "$source_project" "$@"
+    "${docker_cmd[@]}" compose -p "$source_project" "$@"
 }
 
 target_compose() {
@@ -34,7 +37,7 @@ target_compose() {
     BLAKPATH_MINIO_CONSOLE_PORT=59029 \
     S3_ACCESS_KEY_ID=blakpath \
     S3_SECRET_ACCESS_KEY=blakpath-dev-secret \
-    docker compose -p "$target_project" "$@"
+    "${docker_cmd[@]}" compose -p "$target_project" "$@"
 }
 
 cleanup() {
@@ -42,7 +45,7 @@ cleanup() {
   trap - EXIT INT TERM
   source_compose down -v --remove-orphans >/dev/null 2>&1 || true
   target_compose down -v --remove-orphans >/dev/null 2>&1 || true
-  docker volume rm "$backup_volume" >/dev/null 2>&1 || true
+  "${docker_cmd[@]}" volume rm "$backup_volume" >/dev/null 2>&1 || true
   rm -f "$dump_file"
   exit "$exit_code"
 }
@@ -51,7 +54,8 @@ trap cleanup EXIT INT TERM
 source_compose down -v --remove-orphans >/dev/null 2>&1 || true
 target_compose down -v --remove-orphans >/dev/null 2>&1 || true
 
-BLAKPATH_LIVE_PROJECT="$source_project" \
+DOCKER_CONTEXT="$docker_context" \
+  BLAKPATH_LIVE_PROJECT="$source_project" \
   BLAKPATH_LIVE_KEEP=1 \
   BLAKPATH_POSTGRES_PORT=55451 \
   BLAKPATH_REDIS_PORT=56397 \
@@ -79,8 +83,8 @@ NODE_ENV=development \
 
 source_compose exec -T postgres \
   pg_dump -U blakpath -d blakpath --format=custom --no-owner >"$dump_file"
-docker volume create "$backup_volume" >/dev/null
-docker run --rm \
+"${docker_cmd[@]}" volume create "$backup_volume" >/dev/null
+"${docker_cmd[@]}" run --rm \
   --network "${source_project}_default" \
   -v "${backup_volume}:/backup" \
   --user 0:0 --entrypoint /bin/sh "$object_storage_image" -c '
@@ -94,9 +98,9 @@ target_compose up -d postgres redis minio minio-init
 postgres_id="$(target_compose ps -q postgres)"
 minio_init_id="$(target_compose ps -q minio-init)"
 for _ in $(seq 1 60); do
-  postgres_health="$(docker inspect --format '{{.State.Health.Status}}' "$postgres_id")"
-  init_status="$(docker inspect --format '{{.State.Status}}' "$minio_init_id")"
-  init_exit="$(docker inspect --format '{{.State.ExitCode}}' "$minio_init_id")"
+  postgres_health="$("${docker_cmd[@]}" inspect --format '{{.State.Health.Status}}' "$postgres_id")"
+  init_status="$("${docker_cmd[@]}" inspect --format '{{.State.Status}}' "$minio_init_id")"
+  init_exit="$("${docker_cmd[@]}" inspect --format '{{.State.ExitCode}}' "$minio_init_id")"
   if [[ "$postgres_health" == healthy && "$init_status" == exited && "$init_exit" == 0 ]]; then
     break
   fi
@@ -110,7 +114,7 @@ fi
 
 target_compose exec -T postgres pg_restore \
   -U blakpath -d blakpath --clean --if-exists --no-owner <"$dump_file"
-docker run --rm \
+"${docker_cmd[@]}" run --rm \
   --network "${target_project}_default" \
   -v "${backup_volume}:/backup:ro" \
   --user 0:0 --entrypoint /bin/sh "$object_storage_image" -c '
@@ -118,6 +122,13 @@ docker run --rm \
     mc mirror --overwrite /backup/evidence target/blakpath-evidence &&
     mc mirror --overwrite /backup/quarantine target/blakpath-quarantine
   '
+
+if [[ ! -f frontend/dist/index.html ]]; then
+  pnpm --dir frontend build
+fi
+if [[ ! -x backend/bin/blakpath-server ]]; then
+  (cd backend && go build -o bin/blakpath-server ./cmd/server)
+fi
 
 export NODE_ENV=development
 export DATABASE_URL=postgres://blakpath:blakpath@127.0.0.1:55461/blakpath
@@ -140,6 +151,7 @@ export SMTP_PORT=51035
 export BLAKPATH_LIVE_WEB_PORT=3038
 export LIVE_BASE_URL="$APP_URL"
 export LIVE_TEST_MATCH=restored-stack.spec.ts
+export FRONTEND_DIST_DIR="${PWD}/frontend/dist"
 
 verification_json="$(pnpm exec tsx scripts/verify-restored-data.ts)"
 pnpm exec playwright test --config playwright.live.config.ts
