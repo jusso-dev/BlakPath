@@ -286,10 +286,9 @@ type ShellOrganisation struct {
 func (h *Handler) listMembershipsForUser(ctx context.Context, userID string) ([]ShellOrganisation, error) {
 	rows, err := h.deps.Pool.Query(ctx, `
 		SELECT m.organisation_id, o.legal_name, o.trading_name, o.slug
-		FROM memberships m
+		FROM public.blakpath_list_user_memberships($1) m
 		INNER JOIN organisations o ON o.id = m.organisation_id
-		WHERE m.user_id = $1
-		  AND m.status = 'active'
+		WHERE m.membership_status = 'active'
 		  AND o.status IN ('draft', 'onboarding', 'active')
 		ORDER BY o.legal_name ASC
 	`, userID)
@@ -320,7 +319,7 @@ func (h *Handler) listMembershipsForUser(ctx context.Context, userID string) ([]
 // "unavailable" (active membership + suspended/closed org), or "none".
 func (h *Handler) organisationAccessForUser(ctx context.Context, userID, orgID string) (string, error) {
 	var orgStatus string
-	err := h.deps.Pool.QueryRow(ctx, `
+	err := db.ScopeFor(h.deps.Pool, orgID).QueryRow(ctx, `
 		SELECT o.status
 		FROM memberships m
 		INNER JOIN organisations o ON o.id = m.organisation_id
@@ -346,10 +345,9 @@ func (h *Handler) hasUnavailableMembership(ctx context.Context, userID string) (
 	err := h.deps.Pool.QueryRow(ctx, `
 		SELECT EXISTS (
 			SELECT 1
-			FROM memberships m
+			FROM public.blakpath_list_user_memberships($1) m
 			INNER JOIN organisations o ON o.id = m.organisation_id
-			WHERE m.user_id = $1
-			  AND m.status = 'active'
+			WHERE m.membership_status = 'active'
 			  AND o.status NOT IN ('draft', 'onboarding', 'active')
 		)
 	`, userID).Scan(&exists)
@@ -357,7 +355,7 @@ func (h *Handler) hasUnavailableMembership(ctx context.Context, userID string) (
 }
 
 func (h *Handler) listRoleSlugsForUserOrg(ctx context.Context, userID, orgID string) ([]string, error) {
-	rows, err := h.deps.Pool.Query(ctx, `
+	rows, err := db.ScopeFor(h.deps.Pool, orgID).Query(ctx, `
 		SELECT r.slug
 		FROM memberships m
 		INNER JOIN membership_roles mr ON mr.membership_id = m.id
@@ -382,7 +380,7 @@ func (h *Handler) listRoleSlugsForUserOrg(ctx context.Context, userID, orgID str
 
 func (h *Handler) loadStaffIdleTimeoutMinutes(ctx context.Context, orgID string) int {
 	var sec *int
-	err := h.deps.Pool.QueryRow(ctx, `
+	err := db.ScopeFor(h.deps.Pool, orgID).QueryRow(ctx, `
 		SELECT staff_idle_timeout_seconds
 		FROM organisation_settings
 		WHERE organisation_id = $1
@@ -402,7 +400,7 @@ func (h *Handler) loadStaffIdleTimeoutMinutes(ctx context.Context, orgID string)
 // has an organisation_keys row whose status is not "active".
 func (h *Handler) loadOrgKeyLockedStatus(ctx context.Context, orgID string) (*string, error) {
 	var status string
-	err := h.deps.Pool.QueryRow(ctx, `
+	err := db.ScopeFor(h.deps.Pool, orgID).QueryRow(ctx, `
 		SELECT status::text
 		FROM organisation_keys
 		WHERE organisation_id = $1

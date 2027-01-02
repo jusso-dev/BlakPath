@@ -59,10 +59,63 @@ The quarantine bucket is included. Uploads can contain personal information
 before malware scanning finishes. A restored quarantine object is still
 unscanned and must not be promoted or downloaded around the scanner.
 
+## Tenant offboarding purge and destruction certificate
+
+When an organisation completes offboarding, a platform operator executes the
+live-system purge through `POST /api/admin/organisations/{id}/offboard`
+(implemented by `ExecuteTenantOffboarding` in
+`backend/internal/domains/governance/offboarding.go`). The endpoint requires
+platform-operator authorisation, verified MFA, a `Destructive` step-up
+authentication window, and a non-empty `reason` (5–500 characters).
+
+The workflow fails closed before modifying any data:
+
+1. **Closed-status precondition (`409 ORG_NOT_CLOSED`)** — The organisation's
+   `organisations.status` must already be `closed`. Active, draft, onboarding,
+   and suspended organisations are refused with zero S3 objects or database rows
+   touched.
+2. **Zero-legal-hold precondition (`409 OFFBOARDING_BLOCKED_LEGAL_HOLD`)** —
+   Any active `legal_holds` row (`released_at IS NULL`) for the organisation
+   blocks offboarding. Both the status and legal-hold checks are re-verified
+   inside the final transaction under per-organisation advisory locks to prevent
+   race conditions.
+3. **Tenant-isolated S3 version purging** — Before any database rows are
+   deleted, every object version and delete marker under the strictly validated
+   `{organisation_id}/` prefix is removed from both the evidence bucket and the
+   quarantine bucket (`S3PrefixPurger.PurgePrefixVersions`). Any S3 error aborts
+   the offboarding immediately so database rows are never wiped ahead of object
+   storage.
+4. **Tenant-scoped database purge and statutory ledger preservation** — Inside a
+   single RLS-scoped transaction (`db.ScopeFor(pool, orgID)`), operational
+   tenant tables (applications, clients, meetings, decisions, certificates,
+   evidence metadata, tasks, webhooks, API keys, SCIM/SSO credentials,
+   correspondence, forms, teams, groups, memberships, retention policies,
+   released legal holds, settings, and break-glass requests) are deleted in
+   foreign-key-safe order:
+   - Append-only statutory ledgers — **`audit_events`**,
+     **`audit_integrity_checkpoints`**, and **`consent_records`** — are never
+     deleted. Database triggers block `DELETE` on these ledgers while the
+     organisation record exists, preserving tamper-evident audit and consent
+     evidence. Where a `clients` row is referenced by a preserved
+     `consent_records` row, its personal fields are scrubbed in place instead of
+     cascading a delete into the consent ledger.
+   - `organisations` remains in `closed` status and `organisation_keys` custody
+     metadata is retained for key-destruction ceremonies.
+5. **Non-PII destruction certificate and platform audit event** — Within the
+   same transaction, BlakPath inserts a row into `destruction_certificates`
+   containing strictly non-PII metadata (organisation ID, KMS key ARN and
+   version or `"none"`/`0`, offboarding reason, purged table names and row
+   counts, purged S3 object counts for evidence and quarantine buckets,
+   preserved `audit_events` and `consent_records` counts, and completion
+   timestamp) and appends a platform-chain `organisation.offboarded` event
+   (`organisation_id = NULL`) to `audit_events`.
+
 ## What operators do on erasure or offboarding
 
-1. Remove or export custody in the live database and both buckets through the
-   audited retention path. Record what was removed and when.
+1. Transition the organisation to `closed` (`POST /api/admin/organisations/{id}/status`),
+   confirm all active legal holds are released, and run
+   `POST /api/admin/organisations/{id}/offboard` to purge live buckets and
+   operational tables and mint the `destruction_certificates` record.
 2. Say, in the privacy notice, that backup copies can remain for up to 90 days
    and cannot be deleted sooner than the vault lock allows.
 3. Do not restore a recovery point over the live environment to recover a
@@ -70,9 +123,9 @@ unscanned and must not be promoted or downloaded around the scanner.
 4. When an incident restore is required, restore into an isolated target.
    Before anyone is given access, re-apply every audited deletion that
    happened after the recovery point.
-5. A litigation hold stops the retention job from purging the live record. The
-   hold does not extend backup retention past 90 days. Keep anything that must
-   outlive 90 days in the live system under the hold.
+5. A litigation hold stops both retention jobs and tenant offboarding from
+   purging live records. The hold does not extend backup retention past 90 days.
+   Keep anything that must outlive 90 days in the live system under the hold.
 
 ## What this does not change
 

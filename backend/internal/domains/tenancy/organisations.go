@@ -33,11 +33,10 @@ func (h *Handler) handleListOrganisations(w http.ResponseWriter, r *http.Request
 	}
 
 	rows, err := h.Pool.Query(r.Context(), `
-		SELECT m.organisation_id, o.legal_name, o.trading_name, o.slug, m.status
-		FROM memberships m
+		SELECT m.organisation_id, o.legal_name, o.trading_name, o.slug, m.membership_status
+		FROM public.blakpath_list_user_memberships($1) m
 		INNER JOIN organisations o ON o.id = m.organisation_id
-		WHERE m.user_id = $1
-		  AND m.status = 'active'
+		WHERE m.membership_status = 'active'
 		  AND o.status IN ('draft', 'onboarding', 'active')
 		ORDER BY o.legal_name ASC
 	`, sess.UserID)

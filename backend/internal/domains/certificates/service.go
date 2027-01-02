@@ -94,7 +94,7 @@ func sydneyYear(now time.Time) int {
 }
 
 func (h *Handler) assertNotConflicted(ctx context.Context, orgID, applicationID, actorUserID string) error {
-	rows, err := h.Pool.Query(ctx,
+	rows, err := db.ScopeFor(h.Pool, orgID).Query(ctx,
 		`SELECT declared_by_user_id FROM conflict_declarations
 		 WHERE organisation_id = $1 AND application_id = $2 AND status <> 'cleared'`,
 		orgID, applicationID,
@@ -1180,12 +1180,20 @@ type sealCheckResult struct {
 }
 
 func (h *Handler) findCertificateByCode(ctx context.Context, code string) (*certificateFullRow, error) {
-	full, err := scanCertificateFull(h.Pool.QueryRow(ctx,
+	var resolvedOrgID *string
+	if err := h.Pool.QueryRow(ctx, `SELECT public.blakpath_lookup_certificate_verify_org($1)::text`, code).Scan(&resolvedOrgID); err != nil {
+		return nil, err
+	}
+	if resolvedOrgID == nil || *resolvedOrgID == "" {
+		return nil, nil
+	}
+
+	full, err := scanCertificateFull(db.ScopeFor(h.Pool, *resolvedOrgID).QueryRow(ctx,
 		`SELECT `+certSelectCols+`
 		 FROM certificates
-		 WHERE verification_code = $1 AND deleted_at IS NULL
+		 WHERE organisation_id = $1 AND verification_code = $2 AND deleted_at IS NULL
 		 LIMIT 1`,
-		code,
+		*resolvedOrgID, code,
 	))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
@@ -1203,9 +1211,9 @@ func (h *Handler) checkSealOffline(ctx context.Context, cert *certificateFullRow
 	}
 
 	var outcome *string
-	_ = h.Pool.QueryRow(ctx,
-		`SELECT final_outcome FROM decisions WHERE id = $1 LIMIT 1`,
-		cert.DecisionID,
+	_ = db.ScopeFor(h.Pool, cert.OrganisationID).QueryRow(ctx,
+		`SELECT final_outcome FROM decisions WHERE organisation_id = $1 AND id = $2 LIMIT 1`,
+		cert.OrganisationID, cert.DecisionID,
 	).Scan(&outcome)
 	outcomeStr := "unknown"
 	if outcome != nil && *outcome != "" {

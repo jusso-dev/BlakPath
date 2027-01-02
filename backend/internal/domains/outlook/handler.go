@@ -728,19 +728,26 @@ type webhookSubRecord struct {
 
 // lookupConnectionBySubscriptionID resolves an unauthenticated Microsoft Graph
 // webhook subscriptionId to its tenant connection so clientState can be verified
-// in constant time. Pre-tenant lookup: orgID is unknown until subscription_id is
-// resolved (under NOBYPASSRLS with FORCE RLS on outlook_calendar_connections,
-// this requires a SECURITY DEFINER helper function). Listed in
-// backend/internal/db/scope_guard_test.go allowlist.
+// in constant time. Resolves the routing organisation_id via the minimal
+// SECURITY DEFINER helper blakpath_lookup_outlook_subscription_org, then reads
+// the connection record under db.ScopeFor(pool, orgID) (RLS-enforced).
 func (h *Handler) lookupConnectionBySubscriptionID(ctx context.Context, subID string) (*webhookSubRecord, error) {
+	var resolvedOrgID *string
+	if err := h.Service.pool.QueryRow(ctx, `SELECT public.blakpath_lookup_outlook_subscription_org($1)::text`, subID).Scan(&resolvedOrgID); err != nil {
+		return nil, err
+	}
+	if resolvedOrgID == nil || *resolvedOrgID == "" {
+		return nil, nil
+	}
+
 	var rec webhookSubRecord
 	var hash *string
-	err := h.Service.pool.QueryRow(ctx,
+	err := db.ScopeFor(h.Service.pool, *resolvedOrgID).QueryRow(ctx,
 		`SELECT id, organisation_id, subscription_client_state_hash, status
 		 FROM outlook_calendar_connections
-		 WHERE subscription_id = $1
+		 WHERE organisation_id = $1 AND subscription_id = $2
 		 LIMIT 1`,
-		subID,
+		*resolvedOrgID, subID,
 	).Scan(&rec.ConnectionID, &rec.OrganisationID, &hash, &rec.Status)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil

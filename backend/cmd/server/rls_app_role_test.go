@@ -76,13 +76,17 @@ func TestHTTPServerUnderNoBypassRLSRole(t *testing.T) {
 		baseDSN = defaultCrossTenantDSN
 	}
 
-	// Verify migration 0062 (blakpath_current_org_id + FORCE RLS) is applied.
+	// Verify migrations 0062 (blakpath_current_org_id + FORCE RLS) and 0064
+	// (pre-tenant SECURITY DEFINER lookup helpers) are applied.
 	var hasFn bool
-	if err := adminPool.QueryRow(ctx, `SELECT to_regprocedure('public.blakpath_current_org_id()') IS NOT NULL`).Scan(&hasFn); err != nil {
-		t.Fatalf("check blakpath_current_org_id(): %v", err)
+	if err := adminPool.QueryRow(ctx, `
+		SELECT to_regprocedure('public.blakpath_current_org_id()') IS NOT NULL
+		   AND to_regprocedure('public.blakpath_list_user_memberships(uuid)') IS NOT NULL
+	`).Scan(&hasFn); err != nil {
+		t.Fatalf("check RLS helper functions: %v", err)
 	}
 	if !hasFn {
-		t.Skip("migration 0062 (blakpath_current_org_id) not applied in target database")
+		t.Skip("migrations 0062/0064 (RLS helpers) not applied in target database")
 	}
 
 	ensureCrossTenantPermissions(t, adminPool)
@@ -122,6 +126,12 @@ func TestHTTPServerUnderNoBypassRLSRole(t *testing.T) {
 		// Match infra/postgres/audit-roles.sql: audit tables are append-only (SELECT, INSERT only).
 		fmt.Sprintf(`REVOKE UPDATE, DELETE ON public.audit_events, public.audit_integrity_checkpoints FROM %s`, roleIdent),
 		fmt.Sprintf(`GRANT EXECUTE ON FUNCTION public.blakpath_current_org_id() TO %s`, roleIdent),
+		fmt.Sprintf(`GRANT EXECUTE ON FUNCTION public.blakpath_list_user_memberships(uuid) TO %s`, roleIdent),
+		fmt.Sprintf(`GRANT EXECUTE ON FUNCTION public.blakpath_lookup_api_key_org(text) TO %s`, roleIdent),
+		fmt.Sprintf(`GRANT EXECUTE ON FUNCTION public.blakpath_lookup_form_invitation_org(text) TO %s`, roleIdent),
+		fmt.Sprintf(`GRANT EXECUTE ON FUNCTION public.blakpath_lookup_correspondence_token_org(text) TO %s`, roleIdent),
+		fmt.Sprintf(`GRANT EXECUTE ON FUNCTION public.blakpath_lookup_outlook_subscription_org(text) TO %s`, roleIdent),
+		fmt.Sprintf(`GRANT EXECUTE ON FUNCTION public.blakpath_lookup_certificate_verify_org(text) TO %s`, roleIdent),
 	}
 	for _, stmt := range grants {
 		if _, err := adminPool.Exec(ctx, stmt); err != nil {
@@ -589,6 +599,224 @@ func TestHTTPServerUnderNoBypassRLSRole(t *testing.T) {
 		// Real RequireTenant middleware resolves membership & roles under NOBYPASSRLS.
 		assertDomainMatrix(t, false, func(method, path string, body any) *httptest.ResponseRecorder {
 			return liveClient.do(method, path, body, nil)
+		})
+
+		// 4. All 6 pre-tenant lookup paths exercised end-to-end through the real
+		//    buildRouter backed strictly by the NOBYPASSRLS appPool.
+		t.Run("pretenant_1_org_switcher_under_nobypassrls", func(t *testing.T) {
+			rec := liveClient.do(http.MethodGet, "/api/organisations", nil, nil)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET /api/organisations under NOBYPASSRLS: got %d, want 200; body=%s", rec.Code, rec.Body.String())
+			}
+			body := rec.Body.String()
+			if !strings.Contains(body, orgA.OrgID) || !strings.Contains(body, orgA.OrgSlug) {
+				t.Fatalf("GET /api/organisations missing orgA (%s/%s); body=%s", orgA.OrgID, orgA.OrgSlug, body)
+			}
+			assertNoOrgBLeak(t, "GET /api/organisations", body, orgB)
+
+			// Also verify pagedata select-organisation endpoint under NOBYPASSRLS.
+			pdRec := liveClient.do(http.MethodGet, "/api/page-data/select-organisation", nil, nil)
+			if pdRec.Code != http.StatusOK {
+				t.Fatalf("GET /api/page-data/select-organisation under NOBYPASSRLS: got %d, want 200; body=%s", pdRec.Code, pdRec.Body.String())
+			}
+			if !strings.Contains(pdRec.Body.String(), orgA.OrgID) {
+				t.Fatalf("GET /api/page-data/select-organisation missing orgA %s; body=%s", orgA.OrgID, pdRec.Body.String())
+			}
+			assertNoOrgBLeak(t, "GET /api/page-data/select-organisation", pdRec.Body.String(), orgB)
+		})
+
+		t.Run("pretenant_2_api_key_bearer_auth_under_nobypassrls", func(t *testing.T) {
+			keyTokA, err := crypto.GenerateAPIKey()
+			if err != nil {
+				t.Fatalf("GenerateAPIKey orgA: %v", err)
+			}
+			if _, err := adminPool.Exec(ctx, `
+				INSERT INTO api_keys (id, organisation_id, name, key_hash, prefix, scopes, created_by_user_id, created_at, updated_at)
+				VALUES ($1, $2, 'RLS Live v1 Key A', $3, $4, '["application:read-any"]'::jsonb, $5, now(), now())
+			`, db.NewUUIDv7(), orgA.OrgID, keyTokA.Hash, keyTokA.Prefix, orgA.AdminUserID); err != nil {
+				t.Fatalf("seed orgA live API key: %v", err)
+			}
+
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/applications", nil)
+			req.Header.Set("Authorization", "Bearer "+keyTokA.Raw)
+			rec := httptest.NewRecorder()
+			liveRouter.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET /api/v1/applications with Bearer orgA key under NOBYPASSRLS: got %d, want 200; body=%s", rec.Code, rec.Body.String())
+			}
+			body := rec.Body.String()
+			if !strings.Contains(body, orgA.AppID) {
+				t.Fatalf("GET /api/v1/applications missing orgA app %s; body=%s", orgA.AppID, body)
+			}
+			assertNoOrgBLeak(t, "GET /api/v1/applications", body, orgB)
+
+			// Unknown API key fails closed with 401.
+			badReq := httptest.NewRequest(http.MethodGet, "/api/v1/applications", nil)
+			badReq.Header.Set("Authorization", "Bearer bp_0000000000000000000000000000000000000000")
+			badRec := httptest.NewRecorder()
+			liveRouter.ServeHTTP(badRec, badReq)
+			if badRec.Code != http.StatusUnauthorized {
+				t.Fatalf("GET /api/v1/applications with unknown key: got %d, want 401; body=%s", badRec.Code, badRec.Body.String())
+			}
+		})
+
+		t.Run("pretenant_3_public_form_lookup_under_nobypassrls", func(t *testing.T) {
+			rawFormToken, err := crypto.NanoID(36)
+			if err != nil {
+				t.Fatalf("NanoID form token: %v", err)
+			}
+			if _, err := adminPool.Exec(ctx, `
+				INSERT INTO form_invitations (
+					id, organisation_id, form_id, token_hash, recipient_name,
+					status, expires_at, sent_by_user_id, created_at, updated_at
+				) VALUES ($1, $2, $3, $4, 'Public Form Recipient', 'pending', now() + interval '7 days', $5, now(), now())
+			`, db.NewUUIDv7(), orgA.OrgID, orgA.FormID, crypto.SHA256Hex(rawFormToken), orgA.AdminUserID); err != nil {
+				t.Fatalf("seed orgA form_invitation: %v", err)
+			}
+
+			req := httptest.NewRequest(http.MethodGet, "/api/page-data/public-forms/"+rawFormToken, nil)
+			rec := httptest.NewRecorder()
+			liveRouter.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET /api/page-data/public-forms/{token} under NOBYPASSRLS: got %d, want 200; body=%s", rec.Code, rec.Body.String())
+			}
+			body := rec.Body.String()
+			if !strings.Contains(body, `"status":"ok"`) || !strings.Contains(body, orgA.FormID) {
+				t.Fatalf("GET /api/page-data/public-forms/{token} did not resolve orgA form %s; body=%s", orgA.FormID, body)
+			}
+			assertNoOrgBLeak(t, "GET /api/page-data/public-forms/{token}", body, orgB)
+		})
+
+		t.Run("pretenant_4_public_certificate_verify_under_nobypassrls", func(t *testing.T) {
+			verifyCode, err := crypto.GenerateVerificationCode()
+			if err != nil {
+				t.Fatalf("GenerateVerificationCode: %v", err)
+			}
+			certID := db.NewUUIDv7()
+			certRef := "CERT-2026-" + strings.ToUpper(strings.ReplaceAll(certID, "-", "")[24:])
+			signedAt := time.Now().UTC().Truncate(time.Millisecond)
+			if _, err := adminPool.Exec(ctx, `
+				INSERT INTO certificates (
+					id, organisation_id, application_id, decision_id,
+					reference, status, payload_version, verification_code,
+					signed_by_user_id, signed_at, created_at, updated_at
+				) VALUES ($1, $2, $3, $4, $5, 'signed', 'legacy', $6, $7, $8, now(), now())
+			`, certID, orgA.OrgID, orgA.AppID, orgA.DecisionID, certRef, verifyCode, orgA.AdminUserID, signedAt); err != nil {
+				t.Fatalf("seed orgA certificate: %v", err)
+			}
+
+			req := httptest.NewRequest(http.MethodGet, "/api/page-data/verify/"+verifyCode, nil)
+			rec := httptest.NewRecorder()
+			liveRouter.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET /api/page-data/verify/{code} under NOBYPASSRLS: got %d, want 200; body=%s", rec.Code, rec.Body.String())
+			}
+			body := rec.Body.String()
+			if !strings.Contains(body, `"status":"ok"`) || !strings.Contains(body, certRef) || !strings.Contains(body, `"valid":true`) {
+				t.Fatalf("GET /api/page-data/verify/{code} did not verify orgA cert %s; body=%s", certRef, body)
+			}
+			assertNoOrgBLeak(t, "GET /api/page-data/verify/{code}", body, orgB)
+		})
+
+		t.Run("pretenant_5_outlook_webhook_lookup_under_nobypassrls", func(t *testing.T) {
+			subID := "sub-rls-" + db.NewUUIDv7()
+			clientState := "cs-secret-" + db.NewUUIDv7()
+			if _, err := adminPool.Exec(ctx, `
+				INSERT INTO outlook_calendar_connections (
+					id, organisation_id, user_id, microsoft_user_id,
+					access_token_enc, refresh_token_enc, token_expires_at,
+					scopes, outlook_calendar_id, outlook_calendar_name,
+					status, subscription_id, subscription_client_state_hash,
+					subscription_expires_at, created_at, updated_at
+				) VALUES (
+					$1, $2, $3, $4,
+					'enc:v1:access', 'enc:v1:refresh', now() + interval '1 hour',
+					'Calendars.ReadWrite', 'cal-rls-a', 'Committee Calendar',
+					'active', $5, $6,
+					now() + interval '2 days', now(), now()
+				)
+			`, db.NewUUIDv7(), orgA.OrgID, orgA.AdminUserID, "ms-rls-"+suffix, subID, crypto.SHA256Hex(clientState)); err != nil {
+				t.Fatalf("seed orgA outlook_calendar_connection: %v", err)
+			}
+
+			payload, err := json.Marshal(map[string]any{
+				"value": []map[string]any{
+					{
+						"subscriptionId": subID,
+						"clientState":    clientState,
+						"changeType":     "updated",
+						"resource":       "me/events/evt-1",
+					},
+				},
+			})
+			if err != nil {
+				t.Fatalf("marshal webhook payload: %v", err)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/api/calendar/outlook/webhook", bytes.NewReader(payload))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			liveRouter.ServeHTTP(rec, req)
+			if rec.Code != http.StatusAccepted {
+				t.Fatalf("POST /api/calendar/outlook/webhook under NOBYPASSRLS: got %d, want 202; body=%s", rec.Code, rec.Body.String())
+			}
+			if !strings.Contains(rec.Body.String(), `"accepted":1`) {
+				t.Fatalf("POST /api/calendar/outlook/webhook did not accept orgA notification; body=%s", rec.Body.String())
+			}
+
+			// Mismatched clientState is rejected cleanly (accepted: 0).
+			badPayload, _ := json.Marshal(map[string]any{
+				"value": []map[string]any{
+					{
+						"subscriptionId": subID,
+						"clientState":    "wrong-client-state",
+						"changeType":     "updated",
+						"resource":       "me/events/evt-1",
+					},
+				},
+			})
+			badReq := httptest.NewRequest(http.MethodPost, "/api/calendar/outlook/webhook", bytes.NewReader(badPayload))
+			badReq.Header.Set("Content-Type", "application/json")
+			badRec := httptest.NewRecorder()
+			liveRouter.ServeHTTP(badRec, badReq)
+			if badRec.Code != http.StatusAccepted || !strings.Contains(badRec.Body.String(), `"accepted":0`) {
+				t.Fatalf("POST /api/calendar/outlook/webhook bad clientState: code=%d body=%s, want 202 accepted:0", badRec.Code, badRec.Body.String())
+			}
+		})
+
+		t.Run("pretenant_6_public_correspondence_lookup_under_nobypassrls", func(t *testing.T) {
+			rawCorrToken, err := crypto.NanoID(36)
+			if err != nil {
+				t.Fatalf("NanoID correspondence token: %v", err)
+			}
+			corrSubject := "RLS Public Letter Subject " + orgA.Canary
+			corrBody := "RLS Public Letter Body " + orgA.Canary
+			if _, err := adminPool.Exec(ctx, `
+				INSERT INTO correspondence_items (
+					id, organisation_id, application_id, kind, channel, status,
+					subject_template, body_template, rendered_subject, rendered_body,
+					portal_token_hash, portal_expires_at, sent_by_user_id, sent_at,
+					created_by_user_id, created_at, updated_at
+				) VALUES (
+					$1, $2, $3, 'general', 'email', 'sent',
+					$4, $5, $4, $5,
+					$6, now() + interval '14 days', $7, now(),
+					$7, now(), now()
+				)
+			`, db.NewUUIDv7(), orgA.OrgID, orgA.AppID, corrSubject, corrBody, crypto.SHA256Hex(rawCorrToken), orgA.AdminUserID); err != nil {
+				t.Fatalf("seed orgA correspondence_item: %v", err)
+			}
+
+			req := httptest.NewRequest(http.MethodGet, "/api/page-data/public-correspondence/"+rawCorrToken, nil)
+			rec := httptest.NewRecorder()
+			liveRouter.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET /api/page-data/public-correspondence/{token} under NOBYPASSRLS: got %d, want 200; body=%s", rec.Code, rec.Body.String())
+			}
+			body := rec.Body.String()
+			if !strings.Contains(body, `"status":"ok"`) || !strings.Contains(body, corrSubject) || !strings.Contains(body, corrBody) {
+				t.Fatalf("GET /api/page-data/public-correspondence/{token} did not resolve orgA letter; body=%s", body)
+			}
+			assertNoOrgBLeak(t, "GET /api/page-data/public-correspondence/{token}", body, orgB)
 		})
 	})
 }

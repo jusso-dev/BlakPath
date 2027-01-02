@@ -47,6 +47,17 @@ export async function expectNoWcagViolations(page: Page): Promise<void> {
       }
     ).axe;
 
+    // Wait for finite CSS color/opacity transitions to settle so axe inspects
+    // steady-state contrast rather than an intermediate 150ms interpolation frame.
+    if (typeof document.getAnimations === 'function') {
+      await Promise.all(
+        document
+          .getAnimations()
+          .filter((anim) => anim.effect?.getComputedTiming().iterations !== Infinity)
+          .map((anim) => anim.finished.catch(() => undefined)),
+      );
+    }
+
     const result = await runner.run(document, {
       runOnly: {
         type: 'tag',

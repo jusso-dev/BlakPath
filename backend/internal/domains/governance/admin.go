@@ -1009,3 +1009,89 @@ func (h *Handler) handleSetOrganisationStatus(w http.ResponseWriter, r *http.Req
 	}
 	middleware.WriteJSON(w, http.StatusOK, map[string]string{"id": orgID, "status": body.Status})
 }
+
+func (h *Handler) resolveOffboardingPurger(ctx context.Context) (purger OffboardingObjectPurger, evidenceBucket, quarantineBucket string, err error) {
+	if h.cfg != nil {
+		evidenceBucket = strings.TrimSpace(h.cfg.S3BucketEvidence)
+		quarantineBucket = strings.TrimSpace(h.cfg.S3BucketQuarantine)
+	}
+	if bucketProvider, ok := h.store.(interface {
+		EvidenceBucket() string
+		QuarantineBucket() string
+	}); ok {
+		if evidenceBucket == "" {
+			evidenceBucket = strings.TrimSpace(bucketProvider.EvidenceBucket())
+		}
+		if quarantineBucket == "" {
+			quarantineBucket = strings.TrimSpace(bucketProvider.QuarantineBucket())
+		}
+	}
+
+	if h.offboardingPurger != nil {
+		return h.offboardingPurger, evidenceBucket, quarantineBucket, nil
+	}
+	if p, ok := h.store.(OffboardingObjectPurger); ok {
+		return p, evidenceBucket, quarantineBucket, nil
+	}
+	if h.store != nil && h.cfg != nil && (evidenceBucket != "" || quarantineBucket != "") {
+		p, err := NewS3PrefixPurger(ctx, h.cfg)
+		if err != nil {
+			return nil, "", "", err
+		}
+		return p, evidenceBucket, quarantineBucket, nil
+	}
+	return nil, evidenceBucket, quarantineBucket, nil
+}
+
+func (h *Handler) handleOffboardOrganisation(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	sess, ok := middleware.GetAuthSession(ctx)
+	if !ok {
+		middleware.WriteError(w, r, db.ErrUnauthorized())
+		return
+	}
+	orgID := chi.URLParam(r, "id")
+	if !db.IsUUID(orgID) {
+		middleware.WriteError(w, r, db.ErrNotFound())
+		return
+	}
+
+	var body struct {
+		Reason string `json:"reason"`
+	}
+	if err := decodeStrictJSON(r, &body); err != nil {
+		middleware.WriteError(w, r, err)
+		return
+	}
+
+	purger, evidenceBucket, quarantineBucket, err := h.resolveOffboardingPurger(ctx)
+	if err != nil {
+		middleware.WriteError(w, r, err)
+		return
+	}
+
+	actorID, role, sessID, corrID, reqID, ipPtr, uaPtr := h.operatorAuditBase(r, sess)
+	result, err := executeTenantOffboarding(
+		ctx,
+		h.pool,
+		purger,
+		evidenceBucket,
+		quarantineBucket,
+		orgID,
+		actorID,
+		body.Reason,
+		&offboardingAuditMeta{
+			actingRole:    &role,
+			sessionID:     &sessID,
+			correlationID: &corrID,
+			requestID:     &reqID,
+			ipAddress:     ipPtr,
+			userAgent:     uaPtr,
+		},
+	)
+	if err != nil {
+		middleware.WriteError(w, r, err)
+		return
+	}
+	middleware.WriteJSON(w, http.StatusOK, result)
+}

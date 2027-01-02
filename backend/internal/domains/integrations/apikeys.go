@@ -332,6 +332,18 @@ func (h *Handler) ResolveAPIKey(ctx context.Context, r *http.Request, policy mid
 		return nil, errAPIKeyInvalid()
 	}
 
+	keyHash := crypto.SHA256Hex(raw)
+	// Resolve routing organisation_id via minimal SECURITY DEFINER helper, then
+	// perform all reads and writes under db.ScopeFor(pool, orgID) (RLS-enforced).
+	var resolvedOrgID *string
+	if err := h.pool.QueryRow(ctx, `SELECT public.blakpath_lookup_api_key_org($1)::text`, keyHash).Scan(&resolvedOrgID); err != nil {
+		return nil, err
+	}
+	if resolvedOrgID == nil || *resolvedOrgID == "" {
+		return nil, errAPIKeyInvalid()
+	}
+
+	scope := db.ScopeFor(h.pool, *resolvedOrgID)
 	var (
 		keyID     string
 		orgID     string
@@ -340,16 +352,13 @@ func (h *Handler) ResolveAPIKey(ctx context.Context, r *http.Request, policy mid
 		expiresAt *time.Time
 		orgStatus string
 	)
-	// Pre-tenant credential lookup: orgID is unknown until key_hash is resolved.
-	// Note: under a NOBYPASSRLS role with FORCE RLS on api_keys, this lookup
-	// requires a SECURITY DEFINER helper function (e.g. resolve_api_key_by_hash).
-	err := h.pool.QueryRow(ctx,
+	err := scope.QueryRow(ctx,
 		`SELECT k.id, k.organisation_id, k.scopes, k.revoked_at, k.expires_at, o.status
 		 FROM api_keys k
 		 INNER JOIN organisations o ON o.id = k.organisation_id
-		 WHERE k.key_hash = $1
+		 WHERE k.organisation_id = $1 AND k.key_hash = $2
 		 LIMIT 1`,
-		crypto.SHA256Hex(raw),
+		*resolvedOrgID, keyHash,
 	).Scan(&keyID, &orgID, &scopesRaw, &revokedAt, &expiresAt, &orgStatus)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, errAPIKeyInvalid()
@@ -376,7 +385,7 @@ func (h *Handler) ResolveAPIKey(ctx context.Context, r *http.Request, policy mid
 	}
 
 	// Best-effort last_used_at update; must not fail an authenticated call.
-	_, _ = db.ScopeFor(h.pool, orgID).Exec(ctx, `UPDATE api_keys SET last_used_at = $1 WHERE organisation_id = $2 AND id = $3`, h.now(), orgID, keyID)
+	_, _ = scope.Exec(ctx, `UPDATE api_keys SET last_used_at = $1 WHERE organisation_id = $2 AND id = $3`, h.now(), orgID, keyID)
 
 	var scopeList []string
 	if len(scopesRaw) > 0 {

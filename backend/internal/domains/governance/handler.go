@@ -37,6 +37,7 @@ type Options struct {
 	Auth                *middleware.Authenticator
 	Crypto              *tenantcrypto.Service
 	Store               DownloadPresigner
+	OffboardingPurger   OffboardingObjectPurger
 	EnqueueExport       func(ctx context.Context, orgID, exportRequestID, correlationID string) error
 	EnqueueNotification func(ctx context.Context, orgID, notificationID, correlationID string) error
 	Now                 func() time.Time
@@ -51,6 +52,7 @@ type Handler struct {
 	auth                *middleware.Authenticator
 	crypto              *tenantcrypto.Service
 	store               DownloadPresigner
+	offboardingPurger   OffboardingObjectPurger
 	enqueueExport       func(ctx context.Context, orgID, exportRequestID, correlationID string) error
 	enqueueNotification func(ctx context.Context, orgID, notificationID, correlationID string) error
 	nowFn               func() time.Time
@@ -64,6 +66,7 @@ func NewHandler(opts Options) *Handler {
 		auth:                opts.Auth,
 		crypto:              opts.Crypto,
 		store:               opts.Store,
+		offboardingPurger:   opts.OffboardingPurger,
 		enqueueExport:       opts.EnqueueExport,
 		enqueueNotification: opts.EnqueueNotification,
 		nowFn:               opts.Now,
@@ -217,6 +220,8 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 		Delete("/api/admin/feature-flags", h.handleDeleteFeatureFlag)
 	r.With(withOperator(middleware.StepUpWindows.Privileged)).
 		Post("/api/admin/organisations/{id}/status", h.handleSetOrganisationStatus)
+	r.With(withOperator(middleware.StepUpWindows.Destructive)).
+		Post("/api/admin/organisations/{id}/offboard", h.handleOffboardOrganisation)
 }
 
 func decodeJSON(r *http.Request, dst any) error {

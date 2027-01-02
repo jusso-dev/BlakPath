@@ -102,18 +102,6 @@ var scopeGuardAllowlist = map[allowlistKey]string{
 	// Background/synchronous bulk import row helper (caller verifies orgID via requireStaffImporter or ProcessImportJob).
 	{"applications/imports.go", "importSingleApplicationRow"}: "row importer scoped to caller-verified actor.orgID",
 
-	// Public certificate /verify flow (unguessable verification_code lookup + offline seal check).
-	{"certificates/service.go", "findCertificateByCode"}: "public /verify lookup by unguessable verification_code",
-	{"certificates/service.go", "checkSealOffline"}:      "offline seal check for already-loaded certificate decision",
-
-	// Public correspondence portal token lookup (SHA-256 token_hash).
-	{"correspondence/service.go", "loadByToken"}:                     "public correspondence portal lookup by token_hash",
-	{"correspondence/service.go", "GetPublicCorrespondence"}:         "public correspondence portal read after token_hash verification",
-	{"correspondence/service.go", "GetPublicCertificateDownloadURL"}: "public correspondence certificate download after token_hash verification",
-
-	// Public form invitation flow (SHA-256 token_hash binds invitation to a single organisation).
-	{"forms/service.go", "resolveUsableInvitation"}: "public form lookup by token_hash",
-
 	// Platform-operator administration (cross-tenant feature flags, org status, break-glass workflow).
 	{"governance/admin.go", "ListOperatorFeatureFlags"}:        "platform-operator global + per-org feature flag listing",
 	{"governance/admin.go", "handleSetFeatureFlag"}:            "platform-operator feature flag update (global or per-org)",
@@ -122,22 +110,18 @@ var scopeGuardAllowlist = map[allowlistKey]string{
 	{"governance/break_glass.go", "resolveBreakGlassContext"}:  "break-glass middleware grant resolution & expiry",
 	{"governance/audit_log.go", "selectAuditRows"}:             "helper receiving TenantScope and org-scoped whereClause from callers",
 
-	// API key & SCIM bearer token authentication and SCIM provisioning.
+	// SCIM provisioning updates membership ID resolved within path org.
 	{"integrations/scim.go", "handleSCIMPostUsers"}:   "SCIM user provisioning updates membership ID resolved within path org",
 	{"integrations/scim.go", "handleSCIMPatchUsers"}:  "SCIM user patch updates membership ID resolved within path org",
 	{"integrations/scim.go", "handleSCIMDeleteUsers"}: "SCIM user deprovisioning revokes membership ID resolved within path org",
 
-	// Public join/invitation flows and authenticated user's own organisation selector.
-	{"outlook/handler.go", "lookupConnectionBySubscriptionID"}: "unauthenticated Graph webhook lookup by subscription_id followed by constant-time SHA-256 clientState verification",
-	{"pagedata/handler.go", "listMembershipsForUser"}:          "lists authenticated user's own active memberships for org switcher",
-	{"pagedata/handler.go", "hasUnavailableMembership"}:        "checks if authenticated user belongs to a suspended/closed organisation",
-	{"pagedata/public_auth.go", "handleJoinInvitation"}:        "public join invitation lookup & expiry by token_hash",
-	{"tenancy/memberships.go", "loadAssignableRole"}:           "loads role by ID and enforces IsRoleAssignableToOrganisation(orgID)",
-	{"tenancy/memberships.go", "handleAddMember"}:              "reactivates membership ID already resolved with organisation_id = $1",
-	{"tenancy/memberships.go", "resolvePendingInvitation"}:     "invitation lookup & expiry by SHA-256 token_hash",
-	{"tenancy/memberships.go", "handleAcceptInvitation"}:       "invitation acceptance by verified token_hash and membership ID",
-	{"tenancy/organisations.go", "handleListOrganisations"}:    "lists authenticated user's own active memberships across orgs",
-	{"tenancy/keys.go", "markKeyUnavailable"}:                  "KMS health check helper scoped by rec.OrganisationID",
+	// Public join/invitation flows and internal role/key helpers.
+	{"pagedata/public_auth.go", "handleJoinInvitation"}:    "public join invitation lookup & expiry by token_hash",
+	{"tenancy/memberships.go", "loadAssignableRole"}:       "loads role by ID and enforces IsRoleAssignableToOrganisation(orgID)",
+	{"tenancy/memberships.go", "handleAddMember"}:          "reactivates membership ID already resolved with organisation_id = $1",
+	{"tenancy/memberships.go", "resolvePendingInvitation"}: "invitation lookup & expiry by SHA-256 token_hash",
+	{"tenancy/memberships.go", "handleAcceptInvitation"}:   "invitation acceptance by verified token_hash and membership ID",
+	{"tenancy/keys.go", "markKeyUnavailable"}:              "KMS health check helper scoped by rec.OrganisationID",
 }
 
 var (

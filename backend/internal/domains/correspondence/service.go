@@ -1423,12 +1423,22 @@ func (h *Handler) loadByToken(ctx context.Context, token string) (*Correspondenc
 	if len(token) < 20 || len(token) > 80 {
 		return nil, "", nil
 	}
-	item, err := scanCorrItem(h.Pool.QueryRow(ctx,
+	tokenHash := crypto.SHA256Hex(token)
+	var resolvedOrgID *string
+	if err := h.Pool.QueryRow(ctx, `SELECT public.blakpath_lookup_correspondence_token_org($1)::text`, tokenHash).Scan(&resolvedOrgID); err != nil {
+		return nil, "", err
+	}
+	if resolvedOrgID == nil || *resolvedOrgID == "" {
+		return nil, "", nil
+	}
+
+	scope := db.ScopeFor(h.Pool, *resolvedOrgID)
+	item, err := scanCorrItem(scope.QueryRow(ctx,
 		`SELECT `+corrItemCols+`
 		 FROM correspondence_items
-		 WHERE portal_token_hash = $1
+		 WHERE organisation_id = $1 AND portal_token_hash = $2
 		 LIMIT 1`,
-		crypto.SHA256Hex(token),
+		*resolvedOrgID, tokenHash,
 	))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, "", nil
@@ -1449,7 +1459,7 @@ func (h *Handler) loadByToken(ctx context.Context, token string) (*Correspondenc
 		return nil, "", nil
 	}
 	var appLive bool
-	if err := h.Pool.QueryRow(ctx,
+	if err := scope.QueryRow(ctx,
 		`SELECT EXISTS (
 			SELECT 1 FROM applications
 			WHERE organisation_id = $1 AND id = $2 AND deleted_at IS NULL
@@ -1476,7 +1486,7 @@ func (h *Handler) GetPublicCorrespondence(ctx context.Context, token string) (*P
 	if item.Kind == "certificate" && item.CertificateID != nil {
 		var status string
 		var key *string
-		if err := h.Pool.QueryRow(ctx,
+		if err := db.ScopeFor(h.Pool, item.OrganisationID).QueryRow(ctx,
 			`SELECT status, pdf_object_key FROM certificates
 			 WHERE organisation_id = $1 AND id = $2 AND deleted_at IS NULL LIMIT 1`,
 			item.OrganisationID, *item.CertificateID,
@@ -1536,7 +1546,7 @@ func (h *Handler) GetPublicCertificateDownloadURL(ctx context.Context, token str
 		pdfKey  *string
 		certRef string
 	)
-	err = h.Pool.QueryRow(ctx,
+	err = db.ScopeFor(h.Pool, item.OrganisationID).QueryRow(ctx,
 		`SELECT id, status, pdf_object_key, reference FROM certificates
 		 WHERE organisation_id = $1 AND id = $2 AND deleted_at IS NULL
 		 LIMIT 1`,

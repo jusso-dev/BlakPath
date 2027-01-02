@@ -110,7 +110,10 @@ read as the software making an identity determination, it does not ship.
   defaults to `false`; see `docs/privacy-architecture.md`).
 - **Strict tenant isolation.** Every tenant-owned row carries an
   `organisation_id`. The tenant id is **never** trusted from the browser — it is
-  derived and DB-verified in the tenancy layer (`docs/tenant-isolation.md`).
+  derived and DB-verified in the tenancy layer, reinforced by PostgreSQL
+  `FORCE ROW LEVEL SECURITY` across all 67 tenant tables (verified across Go
+  server and worker paths under a `NOBYPASSRLS` application role) and 16
+  same-tenant composite foreign keys (`docs/tenant-isolation.md`).
 - **Permission-checked, audit-logged.** Every sensitive action is authorised
   against a permission key and written to an append-only, hash-chained audit
   trail (`docs/authorization-matrix.md`, `docs/audit-log-design.md`).
@@ -126,20 +129,25 @@ read as the software making an identity determination, it does not ship.
 
 - **Backend API, SPA Server & Worker:** **Go 1.26** (`chi/v5`, `pgx/v5` with
   RDS-Proxy-safe `SimpleProtocol`, `hibiken/asynq` over Redis, `go-webauthn`,
-  `aws-sdk-go-v2`, `gopdf`, `slog` JSON logging)
+  `aws-sdk-go-v2`, `gopdf`, `slog` JSON logging, stdlib OTLP/HTTP JSON tracing,
+  and CloudWatch EMF metrics)
 - **Frontend SPA:** **Vite 6** + **React 19** + **React Router v7** +
   **TypeScript** (strict) + **Tailwind CSS v4** (`@tailwindcss/vite`) + Radix UI
   - Zod v4 (`jitless: true` for strict nonce CSP)
 - **Database & Migrations:** **PostgreSQL 16** (74-table schema managed via
-  Drizzle SQL migrations in `src/db/migrations/` and seeds in `src/db/seeds/`)
+  Drizzle SQL migrations in `src/db/migrations/` and seeds in `src/db/seeds/`,
+  with `FORCE RLS` across 67 tenant tables, 16 same-tenant composite foreign
+  keys, and audited retention/tenant offboarding purge)
 - **Authentication & Crypto:** Argon2id PHC password hashing, WebAuthn passkeys,
   TOTP & recovery codes, step-up re-authentication, per-org Entra ID OIDC SSO,
   SCIM 2.0, AES-256-GCM per-tenant KMS envelope encryption (`blakpath-aad-v2`),
   and offline-verifiable signed CoA certificates
 - **Storage & Scanning:** S3-compatible object storage (MinIO/Silo locally, AWS
   S3 `ap-southeast-2` in production) + **ClamAV** (`zINSTREAM` malware scanning)
-- **Testing:** Go `go test -race`, Vitest (frontend & repo invariant suites),
-  and Playwright E2E + WCAG 2.2 AA axe checks across all 11 system roles
+- **Delivery & Testing:** OIDC-to-AWS continuous delivery with build provenance
+  attestation and digest-pinned Kubernetes overlays (`.github/workflows/deploy.yml`),
+  Go `go test -race`, Vitest (frontend & repo invariant suites), and Playwright
+  E2E + WCAG 2.2 AA axe checks across all 11 system roles
 
 ## Quickstart
 
@@ -218,17 +226,18 @@ BlakPath/
 │       ├── auth/                 Sessions, Argon2id, passkeys, TOTP, step-up, Entra SSO
 │       ├── config/               Centralised environment validation
 │       ├── crypto/               AES-256-GCM envelope v1/v2, KMS, blind indexes, CoA signing
-│       ├── db/                   pgx pool (SimpleProtocol), TenantScope, break-glass guard
+│       ├── db/                   pgx pool (SimpleProtocol), auto-RLS TenantScope, break-glass guard
 │       ├── domains/              applications, certificates, correspondence, forms,
-│       │                         governance, integrations, meetings, pagedata, tenancy
+│       │                         governance, integrations, meetings, outlook, pagedata, tenancy
 │       ├── email/                SMTP/SES sender + SNS bounce/complaint verifier
 │       ├── ics/                  Calendar ICS import/export
 │       ├── middleware/           CSP nonces, Origin/CSRF/JSON guard, Redis rate limiting
+│       ├── observability/        Stdlib Go OTLP/HTTP JSON tracing, CloudWatch EMF metrics, /api/metrics
 │       ├── pdf/                  Certificates, letters, and APP 12 subject bundles
 │       ├── permissions/          50 permissions, 11 system roles, separation of duties
 │       ├── storage/              S3/MinIO client + ClamAV zINSTREAM scanner
 │       ├── tenantcrypto/         Per-tenant field encryption service
-│       └── worker/               13+ Asynq queues, active-org/key gates, scheduler, heartbeat
+│       └── worker/               15 Asynq queues, active-org/key gates, scheduler, heartbeat
 ├── frontend/                     Vite 6 + React 19 + React Router v7 + Tailwind v4 SPA
 │   ├── src/
 │   │   ├── components/           UI primitives and domain workspaces
@@ -268,9 +277,11 @@ BlakPath/
 | [`docs/privacy-roles-and-training.md`](docs/privacy-roles-and-training.md)   | Named privacy/security roles, onboarding contacts, and privacy & cultural-safety training    |
 | [`docs/security-assurance-roadmap.md`](docs/security-assurance-roadmap.md)   | Independent pentest scope, ASD Essential Eight self-assessment, and ISO/SOC 2/IRAP roadmap   |
 | [`docs/subprocessors.md`](docs/subprocessors.md)                             | Public sub-processor register and Australian data residency commitments                      |
-| [`docs/offboarding.md`](docs/offboarding.md)                                 | Erasure, offboarding, and how long deleted data remains in locked backups                    |
+| [`docs/offboarding.md`](docs/offboarding.md)                                 | Audited tenant offboarding purge, erasure, and locked backup expiry windows                  |
 | [`docs/customer-held-keys.md`](docs/customer-held-keys.md)                   | Client trust pack: key custody modes, revocation, crypto-shredding, auditor checks           |
 | [`docs/adr/0001-customer-held-keys.md`](docs/adr/0001-customer-held-keys.md) | ADR: key custody modes, trust boundaries, escrow; what is implemented and what is deferred   |
+| [`docs/production-readiness-status.md`](docs/production-readiness-status.md) | Production-readiness scorecard mapping shipped milestones and open issues (`#18`–`#124`)     |
+| [`docs/product-backlog-triage.md`](docs/product-backlog-triage.md)           | Issue `#115` UX and product backlog triage against the Go + Vite stack                       |
 | [`docs/production-readiness.md`](docs/production-readiness.md)               | Production release gate, monitoring, backups and restore drills                              |
 | [`docs/operations-runbook.md`](docs/operations-runbook.md)                   | Alert signals and incident response actions                                                  |
 | [`docs/key-escrow-runbook.md`](docs/key-escrow-runbook.md)                   | Optional key escrow: offline ceremony CLI, escrow vault, dual-control release, drills        |

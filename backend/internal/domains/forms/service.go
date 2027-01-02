@@ -1338,21 +1338,29 @@ func (s *Service) resolveUsableInvitation(ctx context.Context, rawToken string) 
 	}
 	hash := crypto.SHA256Hex(rawToken)
 
+	// Resolve routing organisation_id via minimal SECURITY DEFINER helper, then
+	// perform all reads under db.ScopeFor(pool, orgID) (RLS-enforced).
+	var resolvedOrgID *string
+	if err := s.pool.QueryRow(ctx, `SELECT public.blakpath_lookup_form_invitation_org($1)::text`, hash).Scan(&resolvedOrgID); err != nil {
+		return nil, err
+	}
+	if resolvedOrgID == nil || *resolvedOrgID == "" {
+		return nil, ErrFormTokenInvalid()
+	}
+
+	scope := db.ScopeFor(s.pool, *resolvedOrgID)
 	var (
 		inv      FormInvitation
 		draftRaw []byte
 	)
-	// Pre-tenant token lookup: orgID is unknown until token_hash is resolved.
-	// Note: under a NOBYPASSRLS role with FORCE RLS on form_invitations, this
-	// lookup requires a SECURITY DEFINER helper function (e.g. resolve_form_invitation_by_hash).
-	err := s.pool.QueryRow(ctx, `
+	err := scope.QueryRow(ctx, `
 		SELECT id, organisation_id, form_id, token_hash, recipient_name, recipient_email,
 		       status, expires_at, sent_by_user_id, opened_at, completed_at,
 		       draft_saved_at, draft_expires_at, created_at, updated_at, draft_answers
 		FROM form_invitations
-		WHERE token_hash = $1
+		WHERE organisation_id = $1 AND token_hash = $2
 		LIMIT 1
-	`, hash).Scan(
+	`, *resolvedOrgID, hash).Scan(
 		&inv.ID, &inv.OrganisationID, &inv.FormID, &inv.TokenHash,
 		&inv.RecipientName, &inv.RecipientEmail, &inv.Status, &inv.ExpiresAt,
 		&inv.SentByUserID, &inv.OpenedAt, &inv.CompletedAt,
@@ -1371,7 +1379,7 @@ func (s *Service) resolveUsableInvitation(ctx context.Context, rawToken string) 
 		return nil, ErrFormTokenInvalid()
 	}
 
-	form, err := scanFormRow(db.ScopeFor(s.pool, inv.OrganisationID).QueryRow(ctx, `
+	form, err := scanFormRow(scope.QueryRow(ctx, `
 		SELECT id, organisation_id, title, description, fields, status,
 		       application_id, created_by_user_id, created_at, updated_at,
 		       version, deleted_at
