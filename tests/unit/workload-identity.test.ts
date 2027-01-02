@@ -316,11 +316,61 @@ describe('EKS Pod Identity roles', () => {
       's3:DeleteObjectVersion',
     ]);
 
-    expect(workerPolicy).not.toContain('certificates');
+    // Retention deletes certificate and letter PDFs. Nothing lets the worker
+    // read or write one.
+    for (const [sid, body] of workerStatements) {
+      if (!/\/(certificates|correspondence)\//.test(body)) continue;
+      expect(sid).toBe('CasePdfRetentionDelete');
+      expect(actions(body)).toEqual(['s3:DeleteObject', 's3:DeleteObjectVersion']);
+    }
     expect(workerPolicy).not.toContain('CoaSigningKeyArn');
     expect(workerStatements.get('AuditAnchorList')).toContain(
       'Resource: !Ref AuditAnchorBucketArn',
     );
+  });
+
+  it('covers every place the app stores a file', () => {
+    // Each kind of key, from the callers of `objectKey`.
+    const evidence = ['applications/*/evidence/*', 'forms/*/evidence/*'];
+    const grants = (policy: Map<string, string>, action: string, bucket: string) =>
+      [...policy.values()]
+        .filter((body) => /^\s*Effect:\s*Allow\s*$/m.test(body))
+        .filter((body) => actions(body).includes(action))
+        .flatMap((body) =>
+          [...body.matchAll(/\$\{(\w+)BucketArn\}\/\*\/([^']+)'/g)]
+            .filter((match) => match[1] === bucket)
+            .map((match) => match[2]),
+        )
+        .sort();
+    const pdfs = ['certificate-logos/*', 'certificates/*', 'correspondence/*'];
+    const everything = [...evidence, ...pdfs, 'exports/*'].sort();
+
+    expect(grants(webStatements, 's3:PutObject', 'Quarantine')).toEqual(evidence);
+    expect(grants(webStatements, 's3:GetObject', 'Quarantine')).toEqual(evidence);
+    expect(grants(webStatements, 's3:PutObject', 'Evidence')).toEqual(pdfs);
+    expect(grants(webStatements, 's3:GetObject', 'Evidence')).toEqual(everything);
+
+    expect(grants(workerStatements, 's3:GetObject', 'Quarantine')).toEqual(evidence);
+    expect(grants(workerStatements, 's3:DeleteObject', 'Quarantine')).toEqual(evidence);
+    expect(grants(workerStatements, 's3:PutObject', 'Evidence')).toEqual(
+      [...evidence, 'exports/*'].sort(),
+    );
+    expect(grants(workerStatements, 's3:DeleteObject', 'Evidence')).toEqual(
+      everything.filter((key) => key !== 'certificate-logos/*'),
+    );
+
+    const source = [
+      'src/domains/certificates/service.ts',
+      'src/domains/certificates/templates.ts',
+      'src/domains/correspondence/service.ts',
+      'src/domains/evidence/service.ts',
+      'src/domains/reporting/generate.ts',
+    ]
+      .map(read)
+      .join('\n');
+    for (const key of everything) {
+      expect(source, key).toContain(`'${key.split('/')[0]}'`);
+    }
   });
 
   it('scopes tenant kms:Encrypt by encryption context or S3', () => {
