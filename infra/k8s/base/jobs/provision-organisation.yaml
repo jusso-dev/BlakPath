@@ -51,10 +51,8 @@ spec:
           image: blakpath/worker:unset
           imagePullPolicy: IfNotPresent
           command:
-            - pnpm
-            - exec
-            - tsx
-            - scripts/provision-organisation.ts
+            - node
+            - /app/provision-organisation.cjs
             - provision
             - --legal-name
             - REPLACE_LEGAL_NAME

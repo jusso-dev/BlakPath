@@ -63,6 +63,85 @@ jobs:
         run: pnpm db:drift
 
   # ---------------------------------------------------------------------------
+  # Go backend: formatting, vet, race-enabled tests, and server/worker builds.
+  # ---------------------------------------------------------------------------
+  backend:
+    name: Go backend checks & tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+
+      - name: Format check (gofmt)
+        working-directory: backend
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Vet
+        working-directory: backend
+        run: go vet ./...
+
+      - name: Test (race detector)
+        working-directory: backend
+        run: go test -race -count=1 ./...
+
+      - name: Build server and worker binaries
+        working-directory: backend
+        run: |
+          go build -o bin/blakpath-server ./cmd/server
+          go build -o bin/blakpath-worker ./cmd/worker
+
+  # ---------------------------------------------------------------------------
+  # Vite React 19 SPA frontend: typecheck, unit tests, and production bundle.
+  # ---------------------------------------------------------------------------
+  frontend:
+    name: Frontend SPA checks & build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: ${{ env.PNPM_VERSION }}
+          run_install: false
+
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        working-directory: frontend
+        run: pnpm typecheck
+
+      - name: Unit tests
+        working-directory: frontend
+        run: pnpm test
+
+      - name: Production bundle
+        working-directory: frontend
+        run: pnpm build
+
+  # ---------------------------------------------------------------------------
   # Unit + integration tests. Integration tests get real Postgres + Redis.
   # ---------------------------------------------------------------------------
   test:

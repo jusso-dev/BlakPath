@@ -47,8 +47,6 @@ spec:
       volumes:
         - name: tmp
           emptyDir: {}
-        - name: next-cache
-          emptyDir: {}
       containers:
         - name: web
           image: blakpath/app:unset
@@ -63,6 +61,8 @@ spec:
                 name: blakpath-runtime
           # Overrides envFrom. The runtime secret must not raise the pool.
           env:
+            - name: FRONTEND_DIST_DIR
+              value: /app/frontend/dist
             - name: DATABASE_POOL_MAX
               valueFrom:
                 configMapKeyRef:
@@ -71,8 +71,6 @@ spec:
           volumeMounts:
             - mountPath: /tmp
               name: tmp
-            - mountPath: /app/.next/cache
-              name: next-cache
           # Hold the process until ALB deregistration (15s) finishes.
           lifecycle:
             preStop:

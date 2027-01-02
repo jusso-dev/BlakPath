@@ -123,48 +123,58 @@ jobs:
           push: false
           load: true
           tags: blakpath:ci
-          # These public placeholders satisfy Next.js route validation while
-          # building. They exist only in the intermediate build stage.
           build-args: |
-            DATABASE_URL=postgres://blakpath:blakpath@localhost:5432/blakpath
-            REDIS_URL=redis://localhost:6379
-            BETTER_AUTH_SECRET=ci-build-secret-value-at-least-32-characters-long
-            ENCRYPTION_MASTER_KEY=Ymxha3BhdGgtY2ktdGVzdC1tYXN0ZXIta2V5LTMyYiE=
-            S3_ACCESS_KEY_ID=test
-            S3_SECRET_ACCESS_KEY=test-secret
             OS_REFRESH=${{ github.run_id }}
           # A new OS_REFRESH each run re-runs the runtime stage's `apk upgrade`
           # and every runner layer after it, so Trivy scans current Alpine
-          # packages rather than a cached snapshot. `no-cache-filters` did not
-          # do this: the cached runner layers came back with the old runtime.
-          # The pnpm and Next.js build stages stay cached.
+          # packages rather than a cached snapshot.
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      # Record the OS package versions actually in the image, so a scan result
+      - name: Build worker image (worker target)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile
+          target: worker
+          push: false
+          load: true
+          tags: blakpath-worker:ci
+          build-args: |
+            OS_REFRESH=${{ github.run_id }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Record the OS package versions actually in the images, so a scan result
       # can be checked against what was built.
-      - name: List image OS package versions
+      - name: List web image OS package versions
         run: >-
           docker run --rm --entrypoint sh blakpath:ci -c
           'cat /etc/alpine-release; apk info -v 2>/dev/null | sort'
 
-      - name: Trivy vulnerability scan (SARIF)
+      - name: Verify worker image excludes dev tooling
+        run: >-
+          docker run --rm --entrypoint sh blakpath-worker:ci -c
+          '! command -v pnpm && ! command -v npm && ! command -v tsx && test ! -d /app/node_modules'
+
+      - name: Trivy vulnerability scan — web (SARIF)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: blakpath:ci
           format: sarif
-          output: trivy-results.sarif
+          output: trivy-web-results.sarif
           severity: CRITICAL,HIGH
           ignore-unfixed: true
           trivyignores: .trivyignore
 
-      - name: Upload Trivy results to code scanning
+      - name: Upload web Trivy results to code scanning
         uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         if: always()
         with:
-          sarif_file: trivy-results.sarif
+          sarif_file: trivy-web-results.sarif
+          category: trivy-web
 
-      - name: Trivy scan (gate — fail on CRITICAL,HIGH)
+      - name: Trivy scan — web (gate — fail on CRITICAL,HIGH)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: blakpath:ci
@@ -177,9 +187,45 @@ jobs:
           # keep this gate independent of setup-action availability.
           skip-setup-trivy: true
 
-      - name: Generate SBOM (Syft, SPDX JSON)
+      - name: Trivy vulnerability scan — worker (SARIF)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: blakpath-worker:ci
+          format: sarif
+          output: trivy-worker-results.sarif
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          trivyignores: .trivyignore
+          skip-setup-trivy: true
+
+      - name: Upload worker Trivy results to code scanning
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        if: always()
+        with:
+          sarif_file: trivy-worker-results.sarif
+          category: trivy-worker
+
+      - name: Trivy scan — worker (gate — fail on CRITICAL,HIGH)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: blakpath-worker:ci
+          format: table
+          exit-code: '1'
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          trivyignores: .trivyignore
+          skip-setup-trivy: true
+
+      - name: Generate web SBOM (Syft, SPDX JSON)
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: blakpath:ci
           format: spdx-json
-          output-file: sbom.spdx.json
+          output-file: sbom-web.spdx.json
+
+      - name: Generate worker SBOM (Syft, SPDX JSON)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: blakpath-worker:ci
+          format: spdx-json
+          output-file: sbom-worker.spdx.json

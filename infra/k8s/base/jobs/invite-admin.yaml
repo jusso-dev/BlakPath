@@ -32,7 +32,7 @@ spec:
         - name: invite-admin
           image: blakpath/worker:unset
           imagePullPolicy: IfNotPresent
-          command: [pnpm, exec, tsx, scripts/invite-first-admin.ts]
+          command: ['node', '/app/invite-first-admin.cjs']
           envFrom:
             - configMapRef:
                 name: blakpath-config

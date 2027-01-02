@@ -4,12 +4,16 @@ package main
 
 import (
 	"context"
+	"flag"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 
 	"github.com/jusso-dev/BlakPath/backend/internal/config"
 	"github.com/jusso-dev/BlakPath/backend/internal/crypto"
@@ -21,6 +25,21 @@ import (
 )
 
 func main() {
+	healthcheck := flag.Bool("healthcheck", false, "verify worker heartbeat freshness and exit")
+	flag.Parse()
+
+	if *healthcheck {
+		if err := worker.CheckHeartbeat(
+			worker.HeartbeatPathFromEnv(),
+			worker.HeartbeatMaxAgeFromEnv(),
+			time.Now(),
+		); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "worker healthcheck failed: %v\n", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+
 	cfg, err := config.Load()
 	if err != nil {
 		slog.Error("failed to load configuration", slog.String("err", err.Error()))
@@ -91,6 +110,14 @@ func main() {
 	}
 	defer func() { _ = enqueuer.Close() }()
 
+	redisOpt, err := redis.ParseURL(cfg.RedisURL)
+	if err != nil {
+		logger.Error("invalid REDIS_URL", slog.String("err", err.Error()))
+		os.Exit(1)
+	}
+	redisClient := redis.NewClient(redisOpt)
+	defer func() { _ = redisClient.Close() }()
+
 	srv, err := worker.NewServer(cfg.RedisURL, worker.Deps{
 		Pool:     pool,
 		Config:   cfg,
@@ -121,6 +148,16 @@ func main() {
 		os.Exit(1)
 	}
 
+	heartbeatDone := worker.StartHeartbeatLoop(
+		ctx,
+		worker.HeartbeatPathFromEnv(),
+		worker.DefaultHeartbeatInterval,
+		func(c context.Context) error {
+			return redisClient.Ping(c).Err()
+		},
+		logger,
+	)
+
 	logger.Info("blakpath worker started",
 		slog.Any("queues", worker.AllQueues),
 		slog.Int("concurrency", cfg.DatabaseWorkerPoolMax),
@@ -135,6 +172,7 @@ func main() {
 	go func() {
 		sched.Shutdown()
 		srv.Shutdown()
+		<-heartbeatDone
 		close(done)
 	}()
 

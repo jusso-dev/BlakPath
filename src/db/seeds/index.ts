@@ -1,6 +1,5 @@
 import 'dotenv/config';
 import { and, eq, isNull } from 'drizzle-orm';
-import { hash as argon2Hash } from '@node-rs/argon2';
 import { uuidv7 } from 'uuidv7';
 import { db, sqlClient } from '@/db/client';
 import { decideDevSeed } from '@/db/seeds/dev-seed-policy';
@@ -54,6 +53,19 @@ const ARGON2_OPTIONS = {
   parallelism: 1,
   outputLen: 32,
 } as const;
+
+/**
+ * Lazy-load Argon2 only when seeding local developer accounts. Production
+ * catalogue seeds never create accounts and run in a minimal image without
+ * native password-hashing addons.
+ */
+async function argon2Hash(
+  password: string,
+  options: typeof ARGON2_OPTIONS,
+): Promise<string> {
+  const { hash } = await import('@node-rs/argon2');
+  return hash(password, options);
+}
 
 /** Upsert every catalogue permission. */
 async function seedPermissions(): Promise<void> {

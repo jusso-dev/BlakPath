@@ -31,7 +31,7 @@ x-restart: &default-restart
   restart: unless-stopped
 
 services:
-  # --- Web (Next.js standalone) --------------------------------------------
+  # --- Web (Go HTTP/SPA server + Vite React 19 SPA) ------------------------
   web:
     # Release tag for this repo version. Set WEB_IMAGE to the published digest.
     image: ${WEB_IMAGE:-ghcr.io/jusso-dev/blakpath:0.1.0}
@@ -47,6 +47,7 @@ services:
       NODE_ENV: production
       APP_REGION: ap-southeast-2
       PORT: '3000'
+      FRONTEND_DIST_DIR: /app/frontend/dist
       DATABASE_POOL_MAX: '10'
     ports:
       - '3000:3000'
@@ -54,7 +55,6 @@ services:
     read_only: true
     tmpfs:
       - /tmp
-      - /app/.next/cache
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -77,7 +77,7 @@ services:
           cpus: '0.5'
           memory: 512M
 
-  # --- Background worker (BullMQ) ------------------------------------------
+  # --- Background worker (Go Asynq worker) ---------------------------------
   worker:
     # Set WORKER_IMAGE to the published digest for the same release.
     image: ${WORKER_IMAGE:-ghcr.io/jusso-dev/blakpath-worker:0.1.0}
@@ -93,6 +93,7 @@ services:
       APP_REGION: ap-southeast-2
       BLAKPATH_PROCESS: worker
       DATABASE_WORKER_POOL_MAX: '33'
+      WORKER_HEARTBEAT_FILE: /tmp/blakpath-worker.heartbeat
     read_only: true
     tmpfs:
       - /tmp
@@ -104,7 +105,7 @@ services:
     # worker enforces a hard deadline internally. Give it room to finish.
     stop_grace_period: 40s
     healthcheck:
-      test: ['CMD-SHELL', 'pgrep -f "worker/index.ts" > /dev/null || exit 1']
+      test: ['CMD', '/app/blakpath-worker', '--healthcheck']
       interval: 30s
       timeout: 5s
       retries: 3

@@ -29,7 +29,7 @@ spec:
         - name: seed
           image: blakpath/worker:unset
           imagePullPolicy: IfNotPresent
-          command: [pnpm, exec, tsx, src/db/seeds/index.ts]
+          command: ['node', '/app/seed.cjs']
           envFrom:
             - configMapRef:
                 name: blakpath-config
