@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   decideKeyHealth,
+  preserveCustodyStatus,
   runKeyHealthCheck,
   shouldAlertKeyHealth,
   type KeyHealthAlert,
@@ -72,6 +73,23 @@ describe('key health', () => {
     expect(shouldAlertKeyHealth(null, 'Disabled')).toBe(true);
   });
 
+  it('preserves human custody states against healthy probes and transient refusals', () => {
+    expect(preserveCustodyStatus('disabled', 'active')).toBe('disabled');
+    expect(preserveCustodyStatus('disabled', 'unavailable')).toBe('disabled');
+    expect(preserveCustodyStatus('disabled', 'pending_deletion')).toBe(
+      'pending_deletion',
+    );
+    expect(preserveCustodyStatus('pending_deletion', 'active')).toBe('pending_deletion');
+    expect(preserveCustodyStatus('pending_deletion', 'disabled')).toBe(
+      'pending_deletion',
+    );
+    expect(preserveCustodyStatus('pending_deletion', 'unavailable')).toBe(
+      'pending_deletion',
+    );
+    expect(preserveCustodyStatus('unavailable', 'active')).toBe('active');
+    expect(preserveCustodyStatus('active', 'disabled')).toBe('disabled');
+  });
+
   it('notifies tenant admins and on-call when DescribeKey reports Disabled', async () => {
     const harness = deps(
       {
@@ -101,6 +119,30 @@ describe('key health', () => {
         previousStatus: 'active',
       }),
     ]);
+  });
+
+  it('does not lift disabled or pending_deletion back to active when KMS reports Enabled', async () => {
+    for (const custodyStatus of ['disabled', 'pending_deletion'] as const) {
+      const harness = deps(
+        {
+          describeKey: async () => ({ keyState: 'Enabled', enabled: true }),
+          decrypt: vi.fn(async () => Buffer.alloc(32)),
+        },
+        subject({ status: custodyStatus, lastHealthState: 'Enabled' }),
+      );
+      const outcome = await runKeyHealthCheck(harness.deps, {
+        organisationId: ORG,
+        correlationId: `corr-${custodyStatus}`,
+      });
+      expect(outcome).toEqual({ checked: true, alerted: false, healthState: 'Enabled' });
+      expect(harness.saves).toEqual([
+        expect.objectContaining({
+          status: custodyStatus,
+          healthState: 'Enabled',
+          previousStatus: custodyStatus,
+        }),
+      ]);
+    }
   });
 
   it('does not notify when the key stays enabled', async () => {

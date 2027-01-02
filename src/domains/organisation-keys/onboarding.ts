@@ -2,6 +2,7 @@ import { requirePermission, subjectFromContext } from '@/lib/permissions/check';
 import { requireTenantContext } from '@/lib/tenancy/context';
 import {
   getOrganisationKey,
+  OrganisationKeyAlreadyActiveError,
   registerOrganisationKey,
   resetOrganisationKeyForValidation,
   toPublicOrganisationKey,
@@ -24,9 +25,13 @@ export async function getCurrentOrganisationKey(): Promise<PublicOrganisationKey
 }
 
 /**
- * Register a CMK ARN and run the handshake. The caller has already stepped up.
- * The key stays unusable until both the round trip and the wrong-context
- * negative test succeed.
+ * Register a CMK ARN and run the handshake during initial onboarding. The
+ * caller has already stepped up. The key stays unusable until both the round
+ * trip and the wrong-context negative test succeed.
+ *
+ * Once a key has passed validation (or entered any live or custody-locked
+ * state), changing ARNs must go through key replacement (`rotateOrganisationKey`
+ * + re-wrap) rather than overwriting the active ARN in place.
  */
 export async function submitOrganisationKey(
   input: SubmitOrganisationKeyInput,
@@ -35,6 +40,13 @@ export async function submitOrganisationKey(
   requirePermission(subjectFromContext(ctx), 'tenant:configure');
   const existing = await getOrganisationKey(ctx.organisationId);
   if (existing) {
+    if (
+      existing.status !== 'pending_validation' ||
+      existing.validationStatus === 'passed' ||
+      existing.previousKmsKeyArn !== null
+    ) {
+      throw new OrganisationKeyAlreadyActiveError();
+    }
     await resetOrganisationKeyForValidation({
       organisationId: ctx.organisationId,
       custodyMode: input.custodyMode,

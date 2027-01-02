@@ -45,7 +45,7 @@ Resources:
             Condition:
               StringEquals:
                 kms:EncryptionContext:org_id: !Ref OrganisationId
-                aws:SourceAccount: !Ref 'AWS::AccountId'
+                aws:PrincipalAccount: !Ref 'AWS::AccountId'
           - Sid: BlakPathDescribe
             Effect: Allow
             Principal:
@@ -54,7 +54,22 @@ Resources:
             Resource: '*'
             Condition:
               StringEquals:
-                aws:SourceAccount: !Ref 'AWS::AccountId'
+                aws:PrincipalAccount: !Ref 'AWS::AccountId'
+          - Sid: BlakPathObjectSse
+            Effect: Allow
+            Principal:
+              AWS: !Ref WorkloadRoleArns
+            Action:
+              - kms:Decrypt
+              - kms:Encrypt
+              - kms:GenerateDataKey
+            Resource: '*'
+            Condition:
+              StringEquals:
+                aws:PrincipalAccount: !Ref 'AWS::AccountId'
+                kms:ViaService: !Sub 's3.${AWS::Region}.amazonaws.com'
+              StringLike:
+                kms:EncryptionContext:aws:s3:arn: !Sub 'arn:aws:s3:::*/${OrganisationId}/*'
 
   TenantKeyAlias:
     Type: AWS::KMS::Alias

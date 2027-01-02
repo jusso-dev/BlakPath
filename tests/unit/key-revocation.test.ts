@@ -255,4 +255,35 @@ describe('tenant key revocation', () => {
     expect(results.map((result) => result.action)).toEqual(['probe_failed', 'none']);
     expect(pause).not.toHaveBeenCalled();
   });
+
+  it('does not resume paused jobs when atomic restore is declined by a concurrent custody change', async () => {
+    const pause = vi.fn(async () => undefined);
+    const resume = vi.fn(async () => undefined);
+    const evict = vi.fn();
+    const results = await runKeyHealth({
+      subjects: [{ organisationId: ORG_A, kmsKeyArn: ARN_A, status: 'unavailable' }],
+      probe: async () => 'ok',
+      setStatus: async () => false,
+      evict,
+      pause,
+      resume,
+    });
+    expect(results).toEqual([
+      { organisationId: ORG_A, status: 'unavailable', action: 'paused' },
+    ]);
+    expect(resume).not.toHaveBeenCalled();
+    expect(pause).toHaveBeenCalledWith(ORG_A);
+    expect(evict).toHaveBeenCalledWith(ORG_A);
+  });
+
+  it('exempts QueueName.KeyHealth from the worker tenant key gate so health checks never deadlock', async () => {
+    const { QueueName } = await import('@/lib/queues');
+    const { shouldApplyTenantKeyGate } = await import('@worker/tenant-key-gate');
+    expect(shouldApplyTenantKeyGate(QueueName.KeyHealth)).toBe(false);
+    for (const queue of Object.values(QueueName)) {
+      if (queue !== QueueName.KeyHealth) {
+        expect(shouldApplyTenantKeyGate(queue), queue).toBe(true);
+      }
+    }
+  });
 });

@@ -17,7 +17,7 @@ import {
 } from './presentation';
 import {
   getOrganisationKey,
-  setOrganisationKeyStatus,
+  restoreUnavailableOrganisationKey,
   type KeyCustodyMode,
   type OrganisationKeyStatus,
 } from './service';
@@ -162,6 +162,6 @@ export async function runKeyHealthCheck(
   if (!options.restore || !result.ok) return { ...result, restored: false };
   const row = await getOrganisationKey(ctx.organisationId);
   if (row?.status !== 'unavailable') return { ...result, restored: false };
-  await setOrganisationKeyStatus(ctx.organisationId, 'active');
-  return { ...result, restored: true };
+  const restored = await restoreUnavailableOrganisationKey(ctx.organisationId);
+  return { ...result, restored };
 }

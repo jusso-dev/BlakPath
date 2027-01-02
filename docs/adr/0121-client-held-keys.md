@@ -17,10 +17,13 @@ health, not a second envelope format.
 
 - The client deploys `infra/client-kms` in their account, ap-southeast-2.
   The policy grants the workload role only `GenerateDataKey`, `Decrypt`,
-  `Encrypt` and `DescribeKey`. Crypto calls require
-  `kms:EncryptionContext:org_id` and `aws:SourceAccount`. DescribeKey does
-  not, because it has no encryption context. `kms:ViaService` is omitted
-  because the app calls KMS directly.
+  `Encrypt` and `DescribeKey`. Direct crypto calls require
+  `kms:EncryptionContext:org_id` and `aws:PrincipalAccount`. DescribeKey does
+  not, because it has no encryption context. `BlakPathEnvelope` omits
+  `kms:ViaService` because the app calls KMS directly; S3 SSE-KMS uses a
+  separate `BlakPathObjectSse` statement scoped to `aws:PrincipalAccount`,
+  `kms:ViaService` (`s3.ap-southeast-2.amazonaws.com`), and the tenant's S3
+  object prefix (`kms:EncryptionContext:aws:s3:arn`).
 - Registration is `POST /api/organisation-keys` after step-up. The
   handshake is GenerateDataKey + Decrypt with the tenant context, then a
   negative decrypt and a negative GenerateDataKey under

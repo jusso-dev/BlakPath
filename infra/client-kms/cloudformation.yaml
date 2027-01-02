@@ -1,12 +1,10 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
-  Client-owned symmetric CMK for BlakPath envelope encryption.
-  Deploy in the client account, in ap-southeast-2 only. The workload role
-  receives GenerateDataKey, Decrypt, Encrypt and DescribeKey. Crypto calls
-  must present kms:EncryptionContext:org_id for this organisation and must
-  come from the BlakPath account. DescribeKey has no encryption context.
-  kms:ViaService is intentionally absent: BlakPath calls KMS directly, and a
-  ViaService condition would reject the handshake.
+  Client-owned symmetric CMK for BlakPath envelope encryption and S3 SSE-KMS.
+  Deploy in the client account, in ap-southeast-2 only. Direct workload calls
+  require kms:EncryptionContext:org_id and aws:PrincipalAccount. DescribeKey
+  has no encryption context. S3 SSE-KMS uses a separate kms:ViaService statement
+  scoped to this organisation's S3 object prefix (kms:EncryptionContext:aws:s3:arn).
 
 Rules:
   SydneyOnly:
@@ -25,7 +23,7 @@ Parameters:
   BlakPathAccountId:
     Type: String
     AllowedPattern: '^[0-9]{12}$'
-    Description: AWS account that runs BlakPath. Checked as aws:SourceAccount.
+    Description: AWS account that runs BlakPath. Checked as aws:PrincipalAccount.
   AlertEmail:
     Type: String
     Default: ''
@@ -64,7 +62,7 @@ Resources:
             Condition:
               StringEquals:
                 kms:EncryptionContext:org_id: !Ref OrganisationId
-                aws:SourceAccount: !Ref BlakPathAccountId
+                aws:PrincipalAccount: !Ref BlakPathAccountId
           - Sid: BlakPathDescribe
             Effect: Allow
             Principal:
@@ -73,7 +71,22 @@ Resources:
             Resource: '*'
             Condition:
               StringEquals:
-                aws:SourceAccount: !Ref BlakPathAccountId
+                aws:PrincipalAccount: !Ref BlakPathAccountId
+          - Sid: BlakPathObjectSse
+            Effect: Allow
+            Principal:
+              AWS: !Ref BlakPathWorkloadRoleArns
+            Action:
+              - kms:Decrypt
+              - kms:Encrypt
+              - kms:GenerateDataKey
+            Resource: '*'
+            Condition:
+              StringEquals:
+                aws:PrincipalAccount: !Ref BlakPathAccountId
+                kms:ViaService: !Sub 's3.${AWS::Region}.amazonaws.com'
+              StringLike:
+                kms:EncryptionContext:aws:s3:arn: !Sub 'arn:aws:s3:::*/${OrganisationId}/*'
 
   ClientKeyAlias:
     Type: AWS::KMS::Alias

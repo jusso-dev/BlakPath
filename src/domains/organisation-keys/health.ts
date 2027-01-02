@@ -24,10 +24,13 @@ import {
 import {
   getOrganisationKey,
   markOrganisationKeyUnavailable,
+  preserveCustodyStatus,
+  restoreUnavailableOrganisationKey,
   saveKeyHealthObservation,
-  setOrganisationKeyStatus,
   type OrganisationKeyStatus,
 } from './service';
+
+export { preserveCustodyStatus };
 
 const ADMIN_SLUG = 'organisation-admin';
 
@@ -147,6 +150,7 @@ export async function runKeyHealthCheck(
     decryptFailure = await canaryFailure(deps.probe, subject);
   }
   const decision = decideKeyHealth({ described, decryptFailure });
+  const nextStatus = preserveCustodyStatus(subject.status, decision.status);
   const alerted = shouldAlertKeyHealth(subject.lastHealthState, decision.healthState);
   if (alerted) {
     const alert: KeyHealthAlert = {
@@ -154,14 +158,14 @@ export async function runKeyHealthCheck(
       correlationId: input.correlationId,
       previousState: subject.lastHealthState,
       healthState: decision.healthState,
-      status: decision.status,
+      status: nextStatus,
     };
     await deps.notifyAdmins(alert);
     await deps.notifyOnCall(alert);
   }
   await deps.save({
     organisationId: subject.organisationId,
-    status: decision.status,
+    status: nextStatus,
     healthState: decision.healthState,
     previousStatus: subject.status,
   });
@@ -324,9 +328,9 @@ export async function sweepOrganisationKeyHealth(
           'KMS key access refused',
           database,
         );
-        return;
+        return true;
       }
-      await setOrganisationKeyStatus(organisationId, 'active', database);
+      return restoreUnavailableOrganisationKey(organisationId, database);
     },
     evict: (organisationId) => cache.evictOrganisation(organisationId),
     pause: options.pause ?? (async () => {}),

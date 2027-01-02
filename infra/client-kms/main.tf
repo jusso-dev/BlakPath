@@ -24,7 +24,7 @@ variable "workload_role_arns" {
 
 variable "blakpath_account_id" {
   type        = string
-  description = "Account that runs BlakPath. Checked as aws:SourceAccount."
+  description = "Account that runs BlakPath. Checked as aws:PrincipalAccount."
 }
 
 variable "alert_email" {
@@ -60,7 +60,7 @@ resource "aws_kms_key" "client" {
         Condition = {
           StringEquals = {
             "kms:EncryptionContext:org_id" = var.organisation_id
-            "aws:SourceAccount"            = var.blakpath_account_id
+            "aws:PrincipalAccount"         = var.blakpath_account_id
           }
         }
       },
@@ -72,7 +72,23 @@ resource "aws_kms_key" "client" {
         Resource  = "*"
         Condition = {
           StringEquals = {
-            "aws:SourceAccount" = var.blakpath_account_id
+            "aws:PrincipalAccount" = var.blakpath_account_id
+          }
+        }
+      },
+      {
+        Sid       = "BlakPathObjectSse"
+        Effect    = "Allow"
+        Principal = { AWS = var.workload_role_arns }
+        Action    = ["kms:Decrypt", "kms:Encrypt", "kms:GenerateDataKey"]
+        Resource  = "*"
+        Condition = {
+          StringEquals = {
+            "aws:PrincipalAccount" = var.blakpath_account_id
+            "kms:ViaService"       = "s3.ap-southeast-2.amazonaws.com"
+          }
+          StringLike = {
+            "kms:EncryptionContext:aws:s3:arn" = "arn:aws:s3:::*/${var.organisation_id}/*"
           }
         }
       }

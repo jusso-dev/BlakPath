@@ -40,7 +40,10 @@ export interface KeyHealthResult {
 export async function runKeyHealth(input: {
   subjects: readonly KeyHealthSubject[];
   probe: (subject: KeyHealthSubject) => Promise<'ok' | 'revoked'>;
-  setStatus: (organisationId: string, status: 'active' | 'unavailable') => Promise<void>;
+  setStatus: (
+    organisationId: string,
+    status: 'active' | 'unavailable',
+  ) => Promise<boolean | void>;
   evict: (organisationId: string) => void;
   pause: (organisationId: string) => Promise<void>;
   resume: (organisationId: string) => Promise<void>;
@@ -89,7 +92,17 @@ export async function runKeyHealth(input: {
     }
 
     if (subject.status === 'unavailable') {
-      await input.setStatus(subject.organisationId, 'active');
+      const restored = await input.setStatus(subject.organisationId, 'active');
+      if (restored === false) {
+        input.evict(subject.organisationId);
+        await input.pause(subject.organisationId);
+        results.push({
+          organisationId: subject.organisationId,
+          status: 'unavailable',
+          action: 'paused',
+        });
+        continue;
+      }
       await input.resume(subject.organisationId);
       results.push({
         organisationId: subject.organisationId,

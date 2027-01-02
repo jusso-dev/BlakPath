@@ -165,7 +165,7 @@ does now and what is still open.
 ```mermaid
 flowchart TB
   subgraph clientAcc["Client AWS account (client_owned / client_owned_escrow)"]
-    cmk["Tenant CMK<br/>policy requires org_id and aws:SourceAccount"]
+    cmk["Tenant CMK<br/>policy requires org_id and aws:PrincipalAccount"]
     xks["XKS proxy and client HSM<br/>(external key store keys only)"]
   end
 
@@ -198,7 +198,7 @@ workload role can still use.
 
 - Every KMS call carries `{org_id, purpose}`. The client key policy
   (`infra/client-kms`) requires `kms:EncryptionContext:org_id` and
-  `aws:SourceAccount`. Registration runs a handshake that must also see a
+  `aws:PrincipalAccount`. Registration runs a handshake that must also see a
   negative `Decrypt` and `GenerateDataKey` refused under
   `org_id=blakpath-handshake-negative`; until it passes, the key stays
   `pending_validation` and the organisation cannot be activated.
