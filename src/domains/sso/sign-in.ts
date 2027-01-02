@@ -1,22 +1,34 @@
 import { and, eq, type SQL } from 'drizzle-orm';
 import { db } from '@/db/client';
-import { memberships, organisationDomains, organisationSsoProviders } from '@/db/schema';
+import {
+  memberships,
+  organisationDomains,
+  organisations,
+  organisationSsoProviders,
+} from '@/db/schema';
 import { recordAudit } from '@/domains/audit/service';
 import { auditReason } from '@/domains/audit/hash';
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isUuid(value: string): boolean {
+  return UUID_RE.test(value);
+}
 
 /**
  * Tenant-bound federated sign-in decisions.
  *
  * These run BEFORE a session exists, so they read the binding tables directly
  * (there is no tenant context yet) and never trust browser input beyond the
- * email domain used for routing. A binding is usable only when it is enabled,
- * its domain is verified for the SAME organisation, and its provider is
- * registered. Anything else is a denial: the caller returns one generic error
- * and the password/MFA path stays available.
+ * email domain used for routing. A binding is usable only when its organisation
+ * is active, the binding is enabled, its domain is verified for the SAME
+ * organisation, and its provider is registered. Anything else is a denial: the
+ * caller returns one generic error and the password/MFA path stays available.
  */
 
 /** Stable, non-sensitive denial codes recorded in the audit trail. */
 export type SsoDenialReason =
+  | 'ORGANISATION_INACTIVE'
   | 'BINDING_DISABLED'
   | 'DOMAIN_UNVERIFIED'
   | 'PROVIDER_UNAVAILABLE'
@@ -39,6 +51,8 @@ export interface SsoBinding {
 export interface SsoBindingCandidate extends SsoBinding {
   enabled: boolean;
   domainVerified: boolean;
+  /** False when the binding's organisation is suspended or archived. Defaults to true if omitted. */
+  organisationActive?: boolean;
 }
 
 export type SsoBindingResolution =
@@ -71,19 +85,31 @@ export function selectSsoBinding(
   isRegistered: (providerKey: string) => boolean,
 ): SsoBindingResolution {
   const usable = rows.find(
-    (row) => row.enabled && row.domainVerified && isRegistered(row.providerKey),
+    (row) =>
+      row.organisationActive !== false &&
+      row.enabled &&
+      row.domainVerified &&
+      isRegistered(row.providerKey),
   );
   if (usable) {
-    const { enabled: _enabled, domainVerified: _verified, ...binding } = usable;
+    const {
+      enabled: _enabled,
+      domainVerified: _verified,
+      organisationActive: _orgActive,
+      ...binding
+    } = usable;
     return { kind: 'ok', binding };
   }
   const first = rows[0];
   if (!first) return { kind: 'none' };
-  const reason: SsoDenialReason = !first.domainVerified
-    ? 'DOMAIN_UNVERIFIED'
-    : !first.enabled
-      ? 'BINDING_DISABLED'
-      : 'PROVIDER_UNAVAILABLE';
+  const reason: SsoDenialReason =
+    first.organisationActive === false
+      ? 'ORGANISATION_INACTIVE'
+      : !first.domainVerified
+        ? 'DOMAIN_UNVERIFIED'
+        : !first.enabled
+          ? 'BINDING_DISABLED'
+          : 'PROVIDER_UNAVAILABLE';
   return {
     kind: 'denied',
     organisationId: first.organisationId,
@@ -103,9 +129,14 @@ async function loadCandidates(where: SQL): Promise<SsoBindingCandidate[]> {
       clientId: organisationSsoProviders.clientId,
       domain: organisationSsoProviders.domain,
       enabled: organisationSsoProviders.enabled,
+      organisationStatus: organisations.status,
       verifiedDomainId: organisationDomains.id,
     })
     .from(organisationSsoProviders)
+    .innerJoin(
+      organisations,
+      eq(organisations.id, organisationSsoProviders.organisationId),
+    )
     // The verified domain must belong to the binding's own organisation.
     .leftJoin(
       organisationDomains,
@@ -117,9 +148,10 @@ async function loadCandidates(where: SQL): Promise<SsoBindingCandidate[]> {
     )
     .where(where)
     .orderBy(organisationSsoProviders.createdAt);
-  return rows.map(({ verifiedDomainId, ...row }) => ({
+  return rows.map(({ verifiedDomainId, organisationStatus, ...row }) => ({
     ...row,
     domainVerified: verifiedDomainId !== null,
+    organisationActive: organisationStatus === 'active',
   }));
 }
 
@@ -141,25 +173,29 @@ export async function resolveSsoBindingById(
   bindingId: string,
   isRegistered: (providerKey: string) => boolean,
 ): Promise<SsoBindingResolution> {
+  if (!isUuid(bindingId)) return { kind: 'none' };
   return selectSsoBinding(
     await loadCandidates(eq(organisationSsoProviders.id, bindingId)),
     isRegistered,
   );
 }
 
-/** True when the user holds an ACTIVE membership of exactly this organisation. */
+/** True when the user holds an ACTIVE membership of an ACTIVE organisation. */
 export async function hasActiveMembership(
   userId: string,
   organisationId: string,
 ): Promise<boolean> {
+  if (!isUuid(userId) || !isUuid(organisationId)) return false;
   const rows = await db
     .select({ id: memberships.id })
     .from(memberships)
+    .innerJoin(organisations, eq(organisations.id, memberships.organisationId))
     .where(
       and(
         eq(memberships.userId, userId),
         eq(memberships.organisationId, organisationId),
         eq(memberships.status, 'active'),
+        eq(organisations.status, 'active'),
       ),
     )
     .limit(1);

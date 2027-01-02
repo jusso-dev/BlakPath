@@ -35,9 +35,13 @@ import {
  * document and the id_token `iss`.
  */
 
+import { assertSafeSsoUrl } from './sso-url';
+
 const TRANSACTION_TTL_MS = 10 * 60_000;
 const DISCOVERY_TTL_MS = 10 * 60_000;
 const JWKS_TTL_MS = 10 * 60_000;
+/** Outbound OIDC fetch timeout so a slow IdP cannot pin request workers. */
+const SSO_FETCH_TIMEOUT_MS = 10_000;
 /** Tolerated clock skew between us and the IdP, in seconds. */
 const CLOCK_SKEW_S = 60;
 
@@ -58,41 +62,41 @@ const discoveryCache = new Map<string, { at: number; doc: Discovery }>();
 const jwksCache = new Map<string, { at: number; keys: Jwk[] }>();
 
 async function fetchJson(url: string, init?: RequestInit): Promise<unknown> {
-  const res = await fetch(url, init);
+  const res = await fetch(url, {
+    redirect: 'error',
+    signal: AbortSignal.timeout(SSO_FETCH_TIMEOUT_MS),
+    ...init,
+  });
   if (!res.ok) throw new Error(`SSO endpoint error: ${res.status}`);
   return res.json() as Promise<unknown>;
-}
-
-/** HTTPS only; plain HTTP is tolerated for loopback mock IdPs in tests. */
-function assertSecureIssuer(issuer: string): void {
-  const url = new URL(issuer);
-  const loopback = url.hostname === 'localhost' || url.hostname === '127.0.0.1';
-  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) {
-    throw new Error('SSO issuer must use HTTPS.');
-  }
 }
 
 /**
  * OIDC discovery for a tenant issuer. The document's `issuer` MUST be
  * identical to the issuer it was fetched for (OIDC Discovery §4.3), which also
  * rejects Entra's multi-tenant endpoints (their issuer is a `{tenantid}`
- * template that matches no real token).
+ * template that matches no real token). All returned endpoints are checked
+ * against the same HTTPS / non-private-network policy before use or caching.
  */
 export async function discover(issuer: string): Promise<Discovery> {
   const cached = discoveryCache.get(issuer);
   if (cached && Date.now() - cached.at < DISCOVERY_TTL_MS) return cached.doc;
-  assertSecureIssuer(issuer);
+  assertSafeSsoUrl(issuer);
   const base = issuer.replace(/\/$/, '');
   const doc = (await fetchJson(`${base}/.well-known/openid-configuration`)) as Discovery;
   if (!doc.authorization_endpoint || !doc.token_endpoint || !doc.jwks_uri) {
     throw new Error('SSO discovery document incomplete.');
   }
   if (doc.issuer !== issuer) throw new Error('SSO discovery issuer mismatch.');
+  assertSafeSsoUrl(doc.authorization_endpoint);
+  assertSafeSsoUrl(doc.token_endpoint);
+  assertSafeSsoUrl(doc.jwks_uri);
   discoveryCache.set(issuer, { at: Date.now(), doc });
   return doc;
 }
 
 async function jwks(uri: string, refresh = false): Promise<Jwk[]> {
+  assertSafeSsoUrl(uri);
   const cached = jwksCache.get(uri);
   if (!refresh && cached && Date.now() - cached.at < JWKS_TTL_MS) return cached.keys;
   const doc = (await fetchJson(uri)) as { keys?: Jwk[] };
@@ -347,8 +351,11 @@ export class EntraSsoProvider implements SsoProvider {
     }
     if (tx.iss !== context.issuer) throw new Error('SSO issuer mismatch.');
     const discovery = await discover(tx.iss);
+    assertSafeSsoUrl(discovery.token_endpoint);
     const tokenRes = await fetch(discovery.token_endpoint, {
       method: 'POST',
+      redirect: 'error',
+      signal: AbortSignal.timeout(SSO_FETCH_TIMEOUT_MS),
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
         grant_type: 'authorization_code',

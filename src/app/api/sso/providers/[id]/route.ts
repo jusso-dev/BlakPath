@@ -1,6 +1,8 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { setSsoBindingEnabled } from '@/domains/sso';
+import { requireRecentAuth } from '@/lib/auth/session';
+import { STEP_UP_ROUTES } from '@/lib/auth/step-up-policy';
 import { withRequestTenant } from '@/lib/http/tenant-route';
 import { tenantHandler } from '@/lib/http/error-response';
 
@@ -14,6 +16,7 @@ export const PATCH = tenantHandler(async function PATCH(
   request: Request,
   { params }: { params: Promise<{ id: string }> },
 ): Promise<Response> {
+  await requireRecentAuth(STEP_UP_ROUTES['PATCH /api/sso/providers/[id]']);
   const { id } = await params;
   const input = enabledSchema.parse(await request.json().catch(() => null));
   const row = await withRequestTenant(() => setSsoBindingEnabled(id, input.enabled));

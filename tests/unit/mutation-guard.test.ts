@@ -24,7 +24,7 @@ describe('mutation origin exempt prefixes', () => {
       '/api/auth',
       '/api/mcp',
       '/api/v1',
-      '/api/scim',
+      '/api/scim/v2',
       '/api/email/events',
       '/api/admin/pilot-bootstrap',
       '/api/public',
@@ -37,12 +37,17 @@ describe('mutation origin exempt prefixes', () => {
     expect(isMutationOriginExempt('/api/auth/sign-in/email')).toBe(true);
     expect(isMutationOriginExempt('/api/v1')).toBe(true);
     expect(isMutationOriginExempt('/api/v1/applications')).toBe(true);
+    expect(isMutationOriginExempt('/api/scim/v2')).toBe(true);
+    expect(isMutationOriginExempt('/api/scim/v2/org-1/Users')).toBe(true);
     expect(isMutationOriginExempt('/api/public/forms/token')).toBe(true);
     expect(isMutationOriginExempt('/api/email/events')).toBe(true);
     expect(isMutationOriginExempt('/api/csp-report')).toBe(true);
 
     expect(isMutationOriginExempt('/api/authors')).toBe(false);
     expect(isMutationOriginExempt('/api/v10')).toBe(false);
+    expect(isMutationOriginExempt('/api/scim')).toBe(false);
+    expect(isMutationOriginExempt('/api/scim/credentials')).toBe(false);
+    expect(isMutationOriginExempt('/api/scim/credentials/id/rotate')).toBe(false);
     expect(isMutationOriginExempt('/api/publications')).toBe(false);
     expect(isMutationOriginExempt('/api/email/send')).toBe(false);
     expect(isMutationOriginExempt('/api/keys')).toBe(false);

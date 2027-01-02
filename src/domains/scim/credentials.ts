@@ -19,6 +19,11 @@ import { generateScimToken, hashScimToken, scimDisplayPrefix } from './tokens';
 export type ScimCredentialRow = typeof scimCredentials.$inferSelect;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isUuid(value: string): boolean {
+  return UUID_RE.test(value);
+}
 
 /** Create a credential. Returns the raw token once; only the hash is stored. */
 export async function createScimCredential(
@@ -108,6 +113,7 @@ export async function listScimCredentials(): Promise<
 export async function revokeScimCredential(id: string): Promise<ScimCredentialRow> {
   const ctx = requireTenantContext();
   requirePermission(subjectFromContext(ctx), 'tenant:configure');
+  if (!isUuid(id)) throw new AuthorizationError('POLICY_DENIED');
   const scope = currentScope();
   return scope.db.transaction(async (tx) => {
     const updated = await tx
@@ -147,6 +153,7 @@ export async function rotateScimCredential(
 ): Promise<{ credential: ScimCredentialRow; token: string }> {
   const ctx = requireTenantContext();
   requirePermission(subjectFromContext(ctx), 'tenant:configure');
+  if (!isUuid(id)) throw new AuthorizationError('POLICY_DENIED');
   const scope = currentScope();
   const token = generateScimToken();
   const now = new Date();

@@ -110,8 +110,10 @@ Platform operators must use MFA unconditionally.
 - `lastAuthenticatedAt` records the most recent successful authentication and
   gates step-up (below). A null value falls back to `createdAt`.
 - Cookie-authenticated `/api` mutations must come from the `APP_URL` origin
-  with `Content-Type: application/json`. Bearer, Better Auth, SCIM, provider
-  webhooks, token-addressed public forms and the CSP report sink are exempt.
+  with `Content-Type: application/json`. Bearer, Better Auth, SCIM 2.0
+  (`/api/scim/v2`), provider webhooks, token-addressed public forms and the CSP
+  report sink are exempt. Admin credential routes under `/api/scim/credentials`
+  remain protected by the cookie-mutation guard.
 - Production session cookies use the `__Host-` prefix (`Secure`, `Path=/`, no
   `Domain`), so they cannot be issued for a parent domain. Development keeps
   the `blakpath` prefix without `Secure` so plain HTTP on a non-loopback host
@@ -155,15 +157,20 @@ retention changes).
 Before the handler reads params or a body, it checks `lastAuthenticatedAt`
 (or `createdAt` when that is null). A stale session gets HTTP 401 with
 `code: "STEP_UP_REQUIRED"`. The staff UI then asks for the password and, when
-an authenticator is enrolled, a TOTP or backup code — or a passkey. That check
-mints a new session and retries the action. It does not sign the person out.
+an authenticator is enrolled, a TOTP or backup code — or a passkey. Accounts
+with an enrolled passkey and no verified TOTP must use their passkey and cannot
+step up with a password alone, and TOTP step-up shares the persisted factor
+lockout counter with sign-in. That check mints a new session, removes the
+superseded session, and retries the action. It does not sign the person out.
 
 The mapped routes are evidence download, report export create and download,
 certificate revoke and re-issue, meeting pack read, API key create, webhook
-create, SSO provider create, SCIM credential create and rotate, organisation
-domain claim, DNS check and removal, retention hold release, retention policy
-delete, and break-glass request, activate, approve, deny, revoke and review.
-Certificate signing and membership changes are gated the same way.
+create, secret rotate and redelivery, SSO provider create and toggle, SCIM
+credential create, revoke and rotate, organisation domain claim, DNS check and
+removal, retention hold release, retention policy delete and activate, disposal
+authority creation, break-glass request, activate, approve, deny, revoke and
+review, and email suppression release. Certificate signing and membership
+changes are gated the same way.
 
 Break-glass reads during a live grant use the operator session (with staff MFA)
 plus the grant's own expiry. The step-up window is 5 minutes and a grant may

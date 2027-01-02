@@ -361,13 +361,120 @@ describe('entra provider', () => {
     ).rejects.toThrow(/discovery issuer mismatch/);
   });
 
-  it('refuses a non-HTTPS issuer', async () => {
-    await expect(
-      provider().start({
-        ...baseContext,
-        issuer: 'http://idp.example/tenant/v2.0',
-        callbackUrl: CALLBACK,
+  it('refuses a non-HTTPS issuer and private/metadata URLs', async () => {
+    for (const badIssuer of [
+      'http://idp.example/tenant/v2.0',
+      'https://169.254.169.254/latest/meta-data',
+      'https://10.0.0.1/tenant/v2.0',
+      'https://metadata.google.internal/tenant/v2.0',
+      'https://user:pass@idp.example/tenant/v2.0',
+    ]) {
+      await expect(
+        provider().start({
+          ...baseContext,
+          issuer: badIssuer,
+          callbackUrl: CALLBACK,
+        }),
+      ).rejects.toThrow(/HTTPS/);
+    }
+  });
+
+  it('refuses discovery documents whose endpoints target internal or non-HTTPS URLs', async () => {
+    const cases = [
+      {
+        issuer: 'https://ssrf-auth.example/tenant/v2.0',
+        doc: {
+          authorization_endpoint: 'http://169.254.169.254/authorize',
+          token_endpoint: 'https://ssrf-auth.example/token',
+          jwks_uri: 'https://ssrf-auth.example/keys',
+        },
+      },
+      {
+        issuer: 'https://ssrf-token.example/tenant/v2.0',
+        doc: {
+          authorization_endpoint: 'https://ssrf-token.example/authorize',
+          token_endpoint: 'https://10.0.0.2/token',
+          jwks_uri: 'https://ssrf-token.example/keys',
+        },
+      },
+      {
+        issuer: 'https://ssrf-jwks.example/tenant/v2.0',
+        doc: {
+          authorization_endpoint: 'https://ssrf-jwks.example/authorize',
+          token_endpoint: 'https://ssrf-jwks.example/token',
+          jwks_uri: 'https://metadata.google.internal/keys',
+        },
+      },
+    ];
+    for (const entry of cases) {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(
+          async () =>
+            ({
+              ok: true,
+              status: 200,
+              json: async () => ({ ...entry.doc, issuer: entry.issuer }),
+            }) as Response,
+        ),
+      );
+      await expect(
+        provider().start({
+          ...baseContext,
+          issuer: entry.issuer,
+          callbackUrl: CALLBACK,
+        }),
+      ).rejects.toThrow(/HTTPS/);
+    }
+  });
+
+  it('passes redirect: error and an abort signal on outbound OIDC fetches', async () => {
+    const fetchSpy = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      const href = String(url);
+      expect(init?.redirect).toBe('error');
+      expect(init?.signal).toBeInstanceOf(AbortSignal);
+      const reply = (body: unknown) =>
+        ({ ok: true, status: 200, json: async () => body }) as Response;
+      if (href.endsWith('/.well-known/openid-configuration')) {
+        return reply({
+          authorization_endpoint: 'https://signal-check.example/authorize',
+          token_endpoint: 'https://signal-check.example/token',
+          jwks_uri: 'https://signal-check.example/keys',
+          issuer: 'https://signal-check.example/tenant/v2.0',
+        });
+      }
+      throw new Error(`unexpected fetch: ${href}`);
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+    await provider().start({
+      ...baseContext,
+      issuer: 'https://signal-check.example/tenant/v2.0',
+      callbackUrl: CALLBACK,
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses loopback HTTP when production mode is enforced', async () => {
+    const { ssoEndpointUrlIssue } = await import('@/lib/auth/sso-url');
+    expect(
+      ssoEndpointUrlIssue('http://127.0.0.1:4000/tenant/v2.0', {
+        allowLoopbackHttp: true,
       }),
-    ).rejects.toThrow(/HTTPS/);
+    ).toBeNull();
+    expect(
+      ssoEndpointUrlIssue('http://127.0.0.1:4000/tenant/v2.0', {
+        allowLoopbackHttp: false,
+      }),
+    ).toMatch(/HTTPS/);
+    expect(
+      ssoEndpointUrlIssue('http://localhost:4000/tenant/v2.0', {
+        allowLoopbackHttp: false,
+      }),
+    ).toMatch(/HTTPS/);
+    expect(
+      ssoEndpointUrlIssue('https://localhost/tenant/v2.0', {
+        allowLoopbackHttp: false,
+      }),
+    ).toMatch(/public HTTPS/);
   });
 });
