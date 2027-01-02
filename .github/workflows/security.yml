@@ -169,7 +169,7 @@ jobs:
 
       - name: Upload web Trivy results to code scanning
         uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
-        if: always()
+        if: always() && hashFiles('trivy-web-results.sarif') != ''
         with:
           sarif_file: trivy-web-results.sarif
           category: trivy-web
@@ -200,7 +200,7 @@ jobs:
 
       - name: Upload worker Trivy results to code scanning
         uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
-        if: always()
+        if: always() && hashFiles('trivy-worker-results.sarif') != ''
         with:
           sarif_file: trivy-worker-results.sarif
           category: trivy-worker

@@ -618,3 +618,194 @@ func TestPageDataStaffCoreAndAdminEndpoints(t *testing.T) {
 		t.Fatalf("stale encryption-keys = %d %v, want state=step_up_required", rr.Code, body)
 	}
 }
+
+func TestApplicationDetailSingleAuditEventAndFullShape(t *testing.T) {
+	s := setupTestSuite(t)
+	ctx := context.Background()
+
+	appID := db.NewUUIDv7()
+	sealedName, err := s.cryptoSvc.SealField(ctx, s.orgID, "applications", "applicant_name", appID, "Tarni Kaurna")
+	if err != nil {
+		t.Fatalf("seal applicant_name: %v", err)
+	}
+	if _, err := s.pool.Exec(ctx, `
+		INSERT INTO applications (id, organisation_id, reference, applicant_user_id, applicant_name, status, priority)
+		VALUES ($1, $2, 'APP-2026-AUDIT1', $3, $4, 'ready_for_committee', 'normal')
+	`, appID, s.orgID, s.applicant.userID, sealedName); err != nil {
+		t.Fatalf("insert application: %v", err)
+	}
+
+	// Seed evidence (with received_on date) and evidence requests.
+	evID := db.NewUUIDv7()
+	if _, err := s.pool.Exec(ctx, `
+		INSERT INTO evidence (
+			id, organisation_id, application_id, file_name, declared_content_type,
+			size_bytes, status, receipt_channel, received_on, contains_deceased_person
+		) VALUES ($1, $2, $3, 'family-tree.pdf', 'application/pdf', 1024, 'clean', 'email', '2026-04-10', true)
+	`, evID, s.orgID, appID); err != nil {
+		t.Fatalf("insert evidence: %v", err)
+	}
+	if _, err := s.pool.Exec(ctx, `
+		INSERT INTO evidence_requests (id, organisation_id, application_id, description, status)
+		VALUES ($1, $2, $3, 'Confirm elder endorsement letter', 'open')
+	`, db.NewUUIDv7(), s.orgID, appID); err != nil {
+		t.Fatalf("insert evidence_request: %v", err)
+	}
+
+	// Seed 2 reviews with 2 comments each (previously caused 1 + 2 = 3 extra GetApplication calls!).
+	for i := 0; i < 2; i++ {
+		revID := db.NewUUIDv7()
+		if _, err := s.pool.Exec(ctx, `
+			INSERT INTO reviews (id, organisation_id, application_id, reviewer_user_id, status, content)
+			VALUES ($1, $2, $3, $4, 'draft', $5)
+		`, revID, s.orgID, appID, s.staffAll.userID, "Review observation"); err != nil {
+			t.Fatalf("insert review %d: %v", i, err)
+		}
+		for j := 0; j < 2; j++ {
+			if _, err := s.pool.Exec(ctx, `
+				INSERT INTO review_comments (id, organisation_id, review_id, author_user_id, body)
+				VALUES ($1, $2, $3, $4, 'Comment body')
+			`, db.NewUUIDv7(), s.orgID, revID, s.staffAll.userID); err != nil {
+				t.Fatalf("insert review_comment: %v", err)
+			}
+		}
+	}
+
+	// Seed 2 decisions with sealed rationale, votes, and an active conflict for staffNoMFA (previously 1 + 2 extra GetApplication calls!).
+	decIDs := []string{db.NewUUIDv7(), db.NewUUIDv7()}
+	for i, decID := range decIDs {
+		sealedRat, err := s.cryptoSvc.SealField(ctx, s.orgID, "decisions", "rationale", decID, "Committee rationale text")
+		if err != nil {
+			t.Fatalf("seal decision rationale: %v", err)
+		}
+		if _, err := s.pool.Exec(ctx, `
+			INSERT INTO decisions (id, organisation_id, application_id, proposed_by_user_id, proposed_outcome, rationale, status)
+			VALUES ($1, $2, $3, $4, 'confirmed', $5, 'proposed')
+		`, decID, s.orgID, appID, s.staffAll.userID, sealedRat); err != nil {
+			t.Fatalf("insert decision %d: %v", i, err)
+		}
+		if _, err := s.pool.Exec(ctx, `
+			INSERT INTO decision_votes (id, organisation_id, decision_id, voter_user_id, choice)
+			VALUES ($1, $2, $3, $4, 'for'),
+			       ($5, $2, $3, $6, 'against')
+		`, db.NewUUIDv7(), s.orgID, decID, s.staffAll.userID, db.NewUUIDv7(), s.staffNoMFA.userID); err != nil {
+			t.Fatalf("insert decision_votes: %v", err)
+		}
+	}
+	if _, err := s.pool.Exec(ctx, `
+		INSERT INTO conflict_declarations (id, organisation_id, application_id, declared_by_user_id, reason, status)
+		VALUES ($1, $2, $3, $4, 'Family member', 'declared')
+	`, db.NewUUIDv7(), s.orgID, appID, s.staffNoMFA.userID); err != nil {
+		t.Fatalf("insert conflict_declaration: %v", err)
+	}
+
+	// Seed sealed family link (previously another extra GetApplication call!).
+	linkID := db.NewUUIDv7()
+	sealedRelName, _ := s.cryptoSvc.SealField(ctx, s.orgID, "family_links", "relative_name", linkID, "Aunty Evelyn")
+	sealedComm, _ := s.cryptoSvc.SealField(ctx, s.orgID, "family_links", "community", linkID, "Adelaide Plains")
+	sealedNote, _ := s.cryptoSvc.SealField(ctx, s.orgID, "family_links", "notes", linkID, "Confirmed by elder")
+	if _, err := s.pool.Exec(ctx, `
+		INSERT INTO family_links (
+			id, organisation_id, application_id, requested_by_user_id,
+			relationship, relative_name, community, notes, relative_deceased, status
+		) VALUES ($1, $2, $3, $4, 'aunty', $5, $6, $7, false, 'requested')
+	`, linkID, s.orgID, appID, s.staffAll.userID, sealedRelName, sealedComm, sealedNote); err != nil {
+		t.Fatalf("insert family_link: %v", err)
+	}
+
+	// Seed a meeting with this application on the agenda so we can verify meeting detail too.
+	meetingID := db.NewUUIDv7()
+	if _, err := s.pool.Exec(ctx, `
+		INSERT INTO meetings (id, organisation_id, title, scheduled_start, status, created_by_user_id)
+		VALUES ($1, $2, 'Dedup Committee Sitting', $3, 'scheduled', $4)
+	`, meetingID, s.orgID, time.Now().UTC().Add(24*time.Hour), s.staffAll.userID); err != nil {
+		t.Fatalf("insert meeting: %v", err)
+	}
+	if _, err := s.pool.Exec(ctx, `
+		INSERT INTO meeting_agenda_items (id, organisation_id, meeting_id, application_id, position)
+		VALUES ($1, $2, $3, $4, 1)
+	`, db.NewUUIDv7(), s.orgID, meetingID, appID); err != nil {
+		t.Fatalf("insert agenda item: %v", err)
+	}
+
+	// 1. Load /api/page-data/applications/{id} ONCE and assert EXACTLY ONE application.viewed audit row!
+	rr, body := s.get("/api/page-data/applications/"+appID, &s.staffAll)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /api/page-data/applications/%s = %d body=%s", appID, rr.Code, rr.Body.String())
+	}
+
+	var viewedCount int
+	if err := s.pool.QueryRow(ctx, `
+		SELECT COUNT(*)
+		FROM audit_events
+		WHERE organisation_id = $1
+		  AND resource_id = $2
+		  AND action = 'application.viewed'
+		  AND result = 'success'
+	`, s.orgID, appID).Scan(&viewedCount); err != nil {
+		t.Fatalf("count application.viewed audit rows: %v", err)
+	}
+	if viewedCount != 1 {
+		t.Fatalf("application.viewed audit rows after 1 case-detail request = %d, want 1", viewedCount)
+	}
+
+	// Verify decrypted response shape and mechanical tally (staffNoMFA vote excluded as conflicted).
+	ws := body["workspace"].(map[string]any)
+	if ws["applicantName"] != "Tarni Kaurna" {
+		t.Fatalf("workspace.applicantName = %v, want Tarni Kaurna", ws["applicantName"])
+	}
+	evList := ws["evidence"].([]any)
+	if len(evList) != 1 || evList[0].(map[string]any)["receivedOn"] != "2026-04-10" {
+		t.Fatalf("unexpected workspace.evidence: %v", evList)
+	}
+	gov := body["governance"].(map[string]any)
+	if gov["actorConflicted"] != false {
+		t.Fatalf("expected actorConflicted=false for staffAll, got %v", gov["actorConflicted"])
+	}
+	revs := gov["reviews"].([]any)
+	if len(revs) != 2 || len(revs[0].(map[string]any)["comments"].([]any)) != 2 {
+		t.Fatalf("expected 2 reviews with 2 comments each, got %v", revs)
+	}
+	decs := gov["decisions"].([]any)
+	if len(decs) != 2 {
+		t.Fatalf("expected 2 decisions, got %d", len(decs))
+	}
+	d0 := decs[0].(map[string]any)
+	if d0["rationale"] != "Committee rationale text" || d0["currentUserVote"] != "for" {
+		t.Fatalf("unexpected decision projection: %v", d0)
+	}
+	tally := d0["tally"].(map[string]any)
+	if tally["for"] != float64(1) || tally["against"] != float64(0) || tally["notCounted"] != float64(1) {
+		t.Fatalf("unexpected tally (conflicted voter should be notCounted): %v", tally)
+	}
+	fl := body["familyLinks"].(map[string]any)
+	flItems := fl["links"].([]any)
+	if len(flItems) != 1 || flItems[0].(map[string]any)["relativeName"] != "Aunty Evelyn" || flItems[0].(map[string]any)["community"] != "Adelaide Plains" {
+		t.Fatalf("unexpected decrypted familyLinks: %v", flItems)
+	}
+
+	// 2. Load /api/page-data/meetings/{meetingID} ONCE — should add at most 1 application.viewed for the agenda case (not 1 + 2 decisions = 3!).
+	rrM, bodyM := s.get("/api/page-data/meetings/"+meetingID, &s.staffAll)
+	if rrM.Code != http.StatusOK {
+		t.Fatalf("GET /api/page-data/meetings/%s = %d body=%s", meetingID, rrM.Code, rrM.Body.String())
+	}
+	agenda := bodyM["agenda"].([]any)
+	if len(agenda) != 1 || len(agenda[0].(map[string]any)["decisions"].([]any)) != 2 {
+		t.Fatalf("unexpected meeting detail agenda decisions: %v", agenda)
+	}
+
+	var viewedAfterMeeting int
+	if err := s.pool.QueryRow(ctx, `
+		SELECT COUNT(*)
+		FROM audit_events
+		WHERE organisation_id = $1
+		  AND resource_id = $2
+		  AND action = 'application.viewed'
+		  AND result = 'success'
+	`, s.orgID, appID).Scan(&viewedAfterMeeting); err != nil {
+		t.Fatalf("count application.viewed after meeting: %v", err)
+	}
+	if viewedAfterMeeting != 2 {
+		t.Fatalf("application.viewed audit rows after case-detail + meeting-detail = %d, want 2", viewedAfterMeeting)
+	}
+}

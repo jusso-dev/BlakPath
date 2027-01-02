@@ -71,6 +71,13 @@ export const auditEvents = pgTable(
   (table) => [
     // Tenant-leading time index for scoped audit queries.
     index('audit_events_org_timestamp_idx').on(table.organisationId, table.timestamp),
+    // Tenant-leading resource index for fast case/resource audit log queries.
+    index('audit_events_org_resource_timestamp_idx').on(
+      table.organisationId,
+      table.resourceType,
+      table.resourceId,
+      table.timestamp,
+    ),
     // One successor per predecessor. NULLS NOT DISTINCT makes the genesis
     // prev_hash (null) unique per chain, including the platform chain.
     unique('audit_events_org_prev_hash_unique')

@@ -421,6 +421,13 @@
       "when": 1798890195869,
       "tag": "0059_outlook_calendar_sync",
       "breakpoints": true
+    },
+    {
+      "idx": 60,
+      "version": "7",
+      "when": 1798892984842,
+      "tag": "0060_schema_integrity_and_consent_guard",
+      "breakpoints": true
     }
   ]
 }

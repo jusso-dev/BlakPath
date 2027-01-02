@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -377,7 +378,73 @@ func (h *Handler) handleRotateWebhook(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// GET /api/webhooks/{id}/deliveries — list recent deliveries for an endpoint.
+const (
+	// DefaultWebhookDeliveriesLimit is the default page size for listing
+	// deliveries on a single webhook endpoint.
+	DefaultWebhookDeliveriesLimit = 50
+	// MaxWebhookDeliveriesLimit is the hard upper bound on per-endpoint
+	// webhook delivery history returned in a single request.
+	MaxWebhookDeliveriesLimit = 100
+)
+
+const listWebhookDeliveriesSQL = `SELECT id, organisation_id, endpoint_id, event, payload, status, attempts,
+		        last_response_code, last_error, delivered_at, created_at, updated_at
+		 FROM webhook_deliveries
+		 WHERE organisation_id = $1 AND endpoint_id = $2
+		 ORDER BY created_at DESC, id DESC
+		 LIMIT $3`
+
+type webhookRowsQuerier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+func parseWebhookDeliveriesLimit(raw string) int {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return DefaultWebhookDeliveriesLimit
+	}
+	n, err := strconv.Atoi(trimmed)
+	if err != nil || n <= 0 {
+		return DefaultWebhookDeliveriesLimit
+	}
+	if n > MaxWebhookDeliveriesLimit {
+		return MaxWebhookDeliveriesLimit
+	}
+	return n
+}
+
+func listWebhookDeliveries(ctx context.Context, q webhookRowsQuerier, orgID, endpointID string, limit int) ([]WebhookDeliveryView, error) {
+	if limit <= 0 {
+		limit = DefaultWebhookDeliveriesLimit
+	}
+	if limit > MaxWebhookDeliveriesLimit {
+		limit = MaxWebhookDeliveriesLimit
+	}
+	rows, err := q.Query(ctx, listWebhookDeliveriesSQL, orgID, endpointID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	items := make([]WebhookDeliveryView, 0)
+	for rows.Next() {
+		var d WebhookDeliveryView
+		if err := rows.Scan(
+			&d.ID, &d.OrganisationID, &d.EndpointID, &d.Event, &d.Payload,
+			&d.Status, &d.Attempts, &d.LastResponseCode, &d.LastError,
+			&d.DeliveredAt, &d.CreatedAt, &d.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, d)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+// GET /api/webhooks/{id}/deliveries — list recent deliveries for an endpoint (bounded).
 func (h *Handler) handleListWebhookDeliveries(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	tc, err := requirePerm(ctx, string(permissions.PermTenantConfigure))
@@ -391,34 +458,9 @@ func (h *Handler) handleListWebhookDeliveries(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	rows, err := h.pool.Query(ctx,
-		`SELECT id, organisation_id, endpoint_id, event, payload, status, attempts,
-		        last_response_code, last_error, delivered_at, created_at, updated_at
-		 FROM webhook_deliveries
-		 WHERE organisation_id = $1 AND endpoint_id = $2
-		 ORDER BY created_at DESC`,
-		tc.OrganisationID, endpointID,
-	)
+	limit := parseWebhookDeliveriesLimit(r.URL.Query().Get("limit"))
+	items, err := listWebhookDeliveries(ctx, h.pool, tc.OrganisationID, endpointID, limit)
 	if err != nil {
-		middleware.WriteError(w, r, err)
-		return
-	}
-	defer rows.Close()
-
-	items := make([]WebhookDeliveryView, 0)
-	for rows.Next() {
-		var d WebhookDeliveryView
-		if err := rows.Scan(
-			&d.ID, &d.OrganisationID, &d.EndpointID, &d.Event, &d.Payload,
-			&d.Status, &d.Attempts, &d.LastResponseCode, &d.LastError,
-			&d.DeliveredAt, &d.CreatedAt, &d.UpdatedAt,
-		); err != nil {
-			middleware.WriteError(w, r, err)
-			return
-		}
-		items = append(items, d)
-	}
-	if err := rows.Err(); err != nil {
 		middleware.WriteError(w, r, err)
 		return
 	}

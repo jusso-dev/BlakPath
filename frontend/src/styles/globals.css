@@ -247,38 +247,98 @@
     --color-background: #ffffff;
     --color-surface: #ffffff;
     --color-surface-muted: #f5f5f5;
-    --color-foreground: #111111;
-    --color-foreground-muted: #444444;
-    --color-muted-foreground: #444444;
+    --color-foreground: #000000;
+    --color-foreground-muted: #333333;
+    --color-muted-foreground: #333333;
     --color-border: #cccccc;
     --color-border-strong: #999999;
+    --color-status-success-surface: #ffffff;
+    --color-status-warning-surface: #ffffff;
+    --color-status-destructive-surface: #ffffff;
+    --color-status-info-surface: #ffffff;
+    --color-status-neutral-surface: #f5f5f5;
   }
 
+  html,
   body {
     background: #ffffff !important;
-    color: #111111 !important;
+    color: #000000 !important;
     font-size: 11pt;
     line-height: 1.45;
+    overflow: visible !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
   }
 
-  .skip-link {
+  /* Hide top-level navigation chrome, footers, skip links, and marked action
+     controls while preserving semantic <header> blocks inside <main> (such as
+     case references and committee meeting headings). */
+  .skip-link,
+  .print\:hidden,
+  [data-print-hide],
+  header:not(main header),
+  nav,
+  footer {
     display: none !important;
+  }
+
+  main {
+    max-width: none !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: visible !important;
+  }
+
+  section,
+  article,
+  table,
+  pre,
+  .overflow-auto,
+  .overflow-x-auto,
+  .overflow-y-auto {
+    overflow: visible !important;
+  }
+
+  *,
+  *::before,
+  *::after {
+    box-shadow: none !important;
+    text-shadow: none !important;
   }
 
   h1,
   h2,
   h3,
   h4 {
+    color: #000000 !important;
     break-after: avoid;
     page-break-after: avoid;
   }
 
+  table {
+    border-collapse: collapse;
+    width: 100%;
+  }
+
+  thead {
+    display: table-header-group;
+  }
+
+  tr,
+  img,
   li,
   blockquote,
   article,
   .print-avoid-break {
     break-inside: avoid;
     page-break-inside: avoid;
+  }
+
+  pre,
+  code {
+    white-space: pre-wrap !important;
+    overflow-wrap: anywhere;
   }
 
   a {

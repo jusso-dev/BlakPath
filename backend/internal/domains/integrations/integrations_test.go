@@ -1011,3 +1011,134 @@ func TestWebhookEventCatalogueContract(t *testing.T) {
 		}
 	}
 }
+
+type fakeWebhookDeliveryRows struct {
+	pgx.Rows
+	items []WebhookDeliveryView
+	idx   int
+	err   error
+}
+
+func (r *fakeWebhookDeliveryRows) Close()     {}
+func (r *fakeWebhookDeliveryRows) Err() error { return r.err }
+func (r *fakeWebhookDeliveryRows) CommandTag() pgconn.CommandTag {
+	return pgconn.NewCommandTag("SELECT")
+}
+func (r *fakeWebhookDeliveryRows) FieldDescriptions() []pgconn.FieldDescription { return nil }
+func (r *fakeWebhookDeliveryRows) RawValues() [][]byte                          { return nil }
+func (r *fakeWebhookDeliveryRows) Conn() *pgx.Conn                              { return nil }
+func (r *fakeWebhookDeliveryRows) Values() ([]any, error)                       { return nil, nil }
+func (r *fakeWebhookDeliveryRows) Next() bool {
+	if r.idx >= len(r.items) {
+		return false
+	}
+	r.idx++
+	return true
+}
+func (r *fakeWebhookDeliveryRows) Scan(dest ...any) error {
+	if len(dest) != 12 {
+		return errors.New("unexpected scan count")
+	}
+	item := r.items[r.idx-1]
+	*(dest[0].(*string)) = item.ID
+	*(dest[1].(*string)) = item.OrganisationID
+	*(dest[2].(*string)) = item.EndpointID
+	*(dest[3].(*string)) = item.Event
+	*(dest[4].(*json.RawMessage)) = item.Payload
+	*(dest[5].(*string)) = item.Status
+	*(dest[6].(*int)) = item.Attempts
+	*(dest[7].(**int)) = item.LastResponseCode
+	*(dest[8].(**string)) = item.LastError
+	*(dest[9].(**time.Time)) = item.DeliveredAt
+	*(dest[10].(*time.Time)) = item.CreatedAt
+	*(dest[11].(*time.Time)) = item.UpdatedAt
+	return nil
+}
+
+type fakeWebhookQuerier struct {
+	gotSQL  string
+	gotArgs []any
+	rows    pgx.Rows
+	err     error
+}
+
+func (f *fakeWebhookQuerier) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
+	f.gotSQL = sql
+	f.gotArgs = append([]any(nil), args...)
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.rows, nil
+}
+
+func TestListWebhookDeliveriesPaginationLimit(t *testing.T) {
+	// 1. Query parameter parsing & clamping
+	cases := []struct {
+		raw  string
+		want int
+	}{
+		{"", DefaultWebhookDeliveriesLimit},
+		{"abc", DefaultWebhookDeliveriesLimit},
+		{"0", DefaultWebhookDeliveriesLimit},
+		{"-10", DefaultWebhookDeliveriesLimit},
+		{"1", 1},
+		{"25", 25},
+		{"50", 50},
+		{"100", MaxWebhookDeliveriesLimit},
+		{"9999", MaxWebhookDeliveriesLimit},
+	}
+	for _, tc := range cases {
+		if got := parseWebhookDeliveriesLimit(tc.raw); got != tc.want {
+			t.Errorf("parseWebhookDeliveriesLimit(%q) = %d, want %d", tc.raw, got, tc.want)
+		}
+	}
+
+	// 2. Bounded SQL query verification
+	orgID := db.NewUUIDv7()
+	endpointID := db.NewUUIDv7()
+	now := time.Now().UTC()
+	code := 200
+	sample := WebhookDeliveryView{
+		ID:               db.NewUUIDv7(),
+		OrganisationID:   orgID,
+		EndpointID:       endpointID,
+		Event:            "application.submitted",
+		Payload:          json.RawMessage(`{"applicationId":"a1"}`),
+		Status:           "delivered",
+		Attempts:         1,
+		LastResponseCode: &code,
+		DeliveredAt:      &now,
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	}
+
+	q := &fakeWebhookQuerier{
+		rows: &fakeWebhookDeliveryRows{items: []WebhookDeliveryView{sample}},
+	}
+	got, err := listWebhookDeliveries(context.Background(), q, orgID, endpointID, 0)
+	if err != nil {
+		t.Fatalf("listWebhookDeliveries error: %v", err)
+	}
+	if len(got) != 1 || got[0].ID != sample.ID {
+		t.Fatalf("got = %+v, want 1 delivery %s", got, sample.ID)
+	}
+	sqlLower := strings.ToLower(q.gotSQL)
+	if !strings.Contains(sqlLower, "order by created_at desc") {
+		t.Fatalf("expected ORDER BY created_at DESC in SQL:\n%s", q.gotSQL)
+	}
+	if !strings.Contains(sqlLower, "limit $3") {
+		t.Fatalf("expected bounded LIMIT $3 in SQL:\n%s", q.gotSQL)
+	}
+	if len(q.gotArgs) != 3 || q.gotArgs[0] != orgID || q.gotArgs[1] != endpointID || q.gotArgs[2] != DefaultWebhookDeliveriesLimit {
+		t.Fatalf("args = %v, want [%s %s %d]", q.gotArgs, orgID, endpointID, DefaultWebhookDeliveriesLimit)
+	}
+
+	// Oversized limit is clamped to MaxWebhookDeliveriesLimit.
+	q2 := &fakeWebhookQuerier{rows: &fakeWebhookDeliveryRows{}}
+	if _, err := listWebhookDeliveries(context.Background(), q2, orgID, endpointID, 5000); err != nil {
+		t.Fatalf("listWebhookDeliveries clamp error: %v", err)
+	}
+	if len(q2.gotArgs) != 3 || q2.gotArgs[2] != MaxWebhookDeliveriesLimit {
+		t.Fatalf("clamped limit arg = %v, want %d", q2.gotArgs, MaxWebhookDeliveriesLimit)
+	}
+}

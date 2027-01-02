@@ -20,6 +20,7 @@ import (
 	"github.com/jusso-dev/BlakPath/backend/internal/db"
 	"github.com/jusso-dev/BlakPath/backend/internal/domains/outlook"
 	"github.com/jusso-dev/BlakPath/backend/internal/email"
+	"github.com/jusso-dev/BlakPath/backend/internal/observability"
 	"github.com/jusso-dev/BlakPath/backend/internal/storage"
 	"github.com/jusso-dev/BlakPath/backend/internal/tenantcrypto"
 	"github.com/jusso-dev/BlakPath/backend/internal/worker"
@@ -129,6 +130,8 @@ func main() {
 		Logger: logger,
 	})
 
+	metricsReg := observability.NewRegistry()
+
 	srv, err := worker.NewServer(cfg.RedisURL, worker.Deps{
 		Pool:           pool,
 		Config:         cfg,
@@ -138,6 +141,7 @@ func main() {
 		Enqueuer:       enqueuer,
 		OutlookService: outlookSvc,
 		Logger:         logger,
+		Metrics:        metricsReg,
 	})
 	if err != nil {
 		logger.Error("failed to initialise worker server", slog.String("err", err.Error()))

@@ -26,7 +26,7 @@
 # Pinned toolchains. Keep NODE_VERSION in sync with .nvmrc, package.json,
 # Dockerfile.dev, and CI workflows. Keep GO_VERSION in sync with backend/go.mod.
 ARG NODE_VERSION=24.24.0
-ARG GO_VERSION=1.26.0
+ARG GO_VERSION=1.26.12
 
 ###############################  backend-build  ###############################
 FROM golang:${GO_VERSION}-alpine AS backend-build

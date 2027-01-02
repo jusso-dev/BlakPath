@@ -1,0 +1,410 @@
+package db
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+func assertPgSQLState(t *testing.T, err error, wantCode string, desc string) *pgconn.PgError {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("%s: expected Postgres error %s, got nil", desc, wantCode)
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		t.Fatalf("%s: expected *pgconn.PgError (%s), got %T: %v", desc, wantCode, err, err)
+	}
+	if pgErr.Code != wantCode {
+		t.Fatalf("%s: got SQLSTATE %s (%s), want %s", desc, pgErr.Code, pgErr.Message, wantCode)
+	}
+	return pgErr
+}
+
+func TestConsentRecordsImmutabilityTrigger(t *testing.T) {
+	pool := openIsolationTestPool(t)
+	ctx := context.Background()
+
+	orgID := NewUUIDv7()
+	subjectUserID := NewUUIDv7()
+	recorderUserID := NewUUIDv7()
+	consentID := NewUUIDv7()
+
+	orgSlug := "test-consent-guard-" + orgID[:8]
+	subjectEmail := fmt.Sprintf("consent-subject-%s@example.test", subjectUserID[:8])
+	recorderEmail := fmt.Sprintf("consent-recorder-%s@example.test", recorderUserID[:8])
+
+	// Ensure cleanup even on failure: org cascade removes consent_records first,
+	// then ephemeral users can be deleted without violating ON DELETE RESTRICT.
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = pool.Exec(cleanupCtx, `DELETE FROM organisations WHERE id = $1`, orgID)
+		_, _ = pool.Exec(cleanupCtx, `DELETE FROM users WHERE id = ANY($1)`, []string{subjectUserID, recorderUserID})
+	})
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO organisations (id, legal_name, slug, status)
+		VALUES ($1, 'Consent Guard Test Org', $2, 'active')
+	`, orgID, orgSlug); err != nil {
+		t.Fatalf("insert ephemeral organisation: %v", err)
+	}
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO users (id, name, email, email_verified)
+		VALUES
+			($1, 'Consent Subject', $2, true),
+			($3, 'Consent Recorder', $4, true)
+	`, subjectUserID, subjectEmail, recorderUserID, recorderEmail); err != nil {
+		t.Fatalf("insert ephemeral users: %v", err)
+	}
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO consent_records (
+			id, organisation_id, subject_user_id, recorded_by_user_id,
+			purpose, method, witness_name, guardian_name, guardian_relationship,
+			status, notes, wording_version, wording_sha256, wording_snapshot
+		) VALUES (
+			$1, $2, $3, $4,
+			'evidence-handling', 'verbal_witnessed', 'Witness One', 'Guardian One', 'parent',
+			'granted', 'initial plaintext note', 'v1', 'abc123sha256', 'Initial consent wording snapshot'
+		)
+	`, consentID, orgID, subjectUserID, recorderUserID); err != nil {
+		t.Fatalf("insert consent_records row: %v", err)
+	}
+
+	// 1. Direct DELETE FROM consent_records MUST be rejected by the DB trigger.
+	_, err := pool.Exec(ctx, `DELETE FROM consent_records WHERE id = $1`, consentID)
+	assertPgSQLState(t, err, "42501", "direct DELETE FROM consent_records")
+
+	// 2. TRUNCATE consent_records CASCADE MUST be rejected by the DB trigger
+	// (CASCADE bypasses the FK check from representative_authorisations so the
+	// BEFORE TRUNCATE trigger itself is exercised).
+	func() {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin tx for truncate test: %v", err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		_, err = tx.Exec(ctx, `TRUNCATE TABLE consent_records CASCADE`)
+		assertPgSQLState(t, err, "42501", "TRUNCATE consent_records CASCADE")
+	}()
+
+	// 3. Immutable grant fields MUST NOT be modifiable via UPDATE.
+	immutableCases := []struct {
+		name string
+		sql  string
+		args []any
+	}{
+		{
+			name: "purpose",
+			sql:  `UPDATE consent_records SET purpose = 'communications' WHERE id = $1`,
+			args: []any{consentID},
+		},
+		{
+			name: "wording_sha256",
+			sql:  `UPDATE consent_records SET wording_sha256 = 'tampered-hash' WHERE id = $1`,
+			args: []any{consentID},
+		},
+		{
+			name: "wording_snapshot",
+			sql:  `UPDATE consent_records SET wording_snapshot = 'tampered snapshot' WHERE id = $1`,
+			args: []any{consentID},
+		},
+		{
+			name: "wording_version",
+			sql:  `UPDATE consent_records SET wording_version = 'v99' WHERE id = $1`,
+			args: []any{consentID},
+		},
+		{
+			name: "method",
+			sql:  `UPDATE consent_records SET method = 'signed_form' WHERE id = $1`,
+			args: []any{consentID},
+		},
+		{
+			name: "witness_name",
+			sql:  `UPDATE consent_records SET witness_name = 'Altered Witness' WHERE id = $1`,
+			args: []any{consentID},
+		},
+		{
+			name: "guardian_name",
+			sql:  `UPDATE consent_records SET guardian_name = 'Altered Guardian' WHERE id = $1`,
+			args: []any{consentID},
+		},
+		{
+			name: "guardian_relationship",
+			sql:  `UPDATE consent_records SET guardian_relationship = 'advocate' WHERE id = $1`,
+			args: []any{consentID},
+		},
+		{
+			name: "granted_at",
+			sql:  `UPDATE consent_records SET granted_at = now() - interval '1 day' WHERE id = $1`,
+			args: []any{consentID},
+		},
+		{
+			name: "created_at",
+			sql:  `UPDATE consent_records SET created_at = now() - interval '1 day' WHERE id = $1`,
+			args: []any{consentID},
+		},
+		{
+			name: "recorded_by_user_id_while_user_exists",
+			sql:  `UPDATE consent_records SET recorded_by_user_id = NULL WHERE id = $1`,
+			args: []any{consentID},
+		},
+		{
+			name: "notes_to_plaintext",
+			sql:  `UPDATE consent_records SET notes = 'tampered plaintext note' WHERE id = $1`,
+			args: []any{consentID},
+		},
+		{
+			name: "notes_to_null",
+			sql:  `UPDATE consent_records SET notes = NULL WHERE id = $1`,
+			args: []any{consentID},
+		},
+	}
+
+	for _, tc := range immutableCases {
+		t.Run("reject_update_"+tc.name, func(t *testing.T) {
+			_, err := pool.Exec(ctx, tc.sql, tc.args...)
+			assertPgSQLState(t, err, "42501", "UPDATE "+tc.name)
+		})
+	}
+
+	// 4. Allowed updates: notes encryption rewrap (plaintext -> enc: and JSON v2 envelope),
+	// plus withdrawal/expiry status updates MUST succeed.
+	if _, err := pool.Exec(ctx, `
+		UPDATE consent_records
+		SET notes = 'enc:v1:sealed-consent-note', updated_at = now()
+		WHERE id = $1
+	`, consentID); err != nil {
+		t.Fatalf("rewrap notes plaintext -> enc: failed: %v", err)
+	}
+
+	if _, err := pool.Exec(ctx, `
+		UPDATE consent_records
+		SET notes = '{"v":2,"kid":"local#1","iv":"iv","tag":"tag","wrappedDek":"dek","ciphertext":"ct"}', updated_at = now()
+		WHERE id = $1
+	`, consentID); err != nil {
+		t.Fatalf("rewrap notes enc: -> v2 json envelope failed: %v", err)
+	}
+
+	if _, err := pool.Exec(ctx, `
+		UPDATE consent_records
+		SET status = 'revoked', revoked_at = now(), updated_at = now()
+		WHERE id = $1
+	`, consentID); err != nil {
+		t.Fatalf("status='revoked' update failed: %v", err)
+	}
+
+	if _, err := pool.Exec(ctx, `
+		UPDATE consent_records
+		SET status = 'withdrawn', expires_at = now() + interval '7 days', updated_at = now()
+		WHERE id = $1
+	`, consentID); err != nil {
+		t.Fatalf("status='withdrawn' + expires_at update failed: %v", err)
+	}
+
+	// 5. Deleting the parent organisation MUST still cascade-delete consent_records cleanly.
+	if _, err := pool.Exec(ctx, `DELETE FROM organisations WHERE id = $1`, orgID); err != nil {
+		t.Fatalf("DELETE FROM organisations cascade failed: %v", err)
+	}
+
+	var remaining int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM consent_records WHERE id = $1`, consentID).Scan(&remaining); err != nil {
+		t.Fatalf("verify consent_records cascade: %v", err)
+	}
+	if remaining != 0 {
+		t.Fatalf("expected 0 consent_records after org cascade delete, got %d", remaining)
+	}
+}
+
+func TestNullableOrgUniqueNullsNotDistinct(t *testing.T) {
+	pool := openIsolationTestPool(t)
+	ctx := context.Background()
+
+	// Verify Postgres constraint definitions explicitly use NULLS NOT DISTINCT.
+	for _, want := range []struct {
+		table      string
+		constraint string
+	}{
+		{"roles", "roles_org_slug_unique"},
+		{"feature_flags", "feature_flags_org_key_unique"},
+	} {
+		var def string
+		err := pool.QueryRow(ctx, `
+			SELECT pg_get_constraintdef(c.oid)
+			FROM pg_constraint c
+			JOIN pg_class t ON t.oid = c.conrelid
+			JOIN pg_namespace n ON n.oid = t.relnamespace
+			WHERE n.nspname = 'public'
+			  AND t.relname = $1
+			  AND c.conname = $2
+		`, want.table, want.constraint).Scan(&def)
+		if err != nil {
+			t.Fatalf("lookup constraint %s.%s: %v", want.table, want.constraint, err)
+		}
+		if !strings.Contains(strings.ToUpper(def), "NULLS NOT DISTINCT") {
+			t.Fatalf("constraint %s.%s definition %q missing NULLS NOT DISTINCT", want.table, want.constraint, def)
+		}
+	}
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin tx: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	orgID := NewUUIDv7()
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO organisations (id, legal_name, slug, status)
+		VALUES ($1, 'NND Test Org', $2, 'active')
+	`, orgID, "nnd-org-"+orgID[:8]); err != nil {
+		t.Fatalf("insert ephemeral org: %v", err)
+	}
+
+	// Duplicate platform roles (organisation_id IS NULL) MUST fail with 23505.
+	roleSlug := "nnd-platform-role-" + NewUUIDv7()[:8]
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO roles (id, organisation_id, slug, name, is_system)
+		VALUES ($1, NULL, $2, 'Platform Test Role 1', true)
+	`, NewUUIDv7(), roleSlug); err != nil {
+		t.Fatalf("insert first platform role: %v", err)
+	}
+
+	if _, err := tx.Exec(ctx, `SAVEPOINT dup_platform_role`); err != nil {
+		t.Fatalf("savepoint dup_platform_role: %v", err)
+	}
+	_, err = tx.Exec(ctx, `
+		INSERT INTO roles (id, organisation_id, slug, name, is_system)
+		VALUES ($1, NULL, $2, 'Platform Test Role 2', true)
+	`, NewUUIDv7(), roleSlug)
+	pgErr := assertPgSQLState(t, err, "23505", "duplicate platform role (organisation_id IS NULL)")
+	if pgErr.ConstraintName != "roles_org_slug_unique" {
+		t.Fatalf("duplicate platform role constraint = %q, want roles_org_slug_unique", pgErr.ConstraintName)
+	}
+	if _, err := tx.Exec(ctx, `ROLLBACK TO SAVEPOINT dup_platform_role`); err != nil {
+		t.Fatalf("rollback savepoint dup_platform_role: %v", err)
+	}
+
+	// Tenant-scoped role with the same slug MAY coexist with the platform role,
+	// while a second role for the same tenant MUST fail with 23505.
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO roles (id, organisation_id, slug, name, is_system)
+		VALUES ($1, $2, $3, 'Tenant Test Role 1', false)
+	`, NewUUIDv7(), orgID, roleSlug); err != nil {
+		t.Fatalf("insert tenant role with same slug as platform role: %v", err)
+	}
+
+	if _, err := tx.Exec(ctx, `SAVEPOINT dup_tenant_role`); err != nil {
+		t.Fatalf("savepoint dup_tenant_role: %v", err)
+	}
+	_, err = tx.Exec(ctx, `
+		INSERT INTO roles (id, organisation_id, slug, name, is_system)
+		VALUES ($1, $2, $3, 'Tenant Test Role 2', false)
+	`, NewUUIDv7(), orgID, roleSlug)
+	assertPgSQLState(t, err, "23505", "duplicate tenant role")
+	if _, err := tx.Exec(ctx, `ROLLBACK TO SAVEPOINT dup_tenant_role`); err != nil {
+		t.Fatalf("rollback savepoint dup_tenant_role: %v", err)
+	}
+
+	// Duplicate platform feature_flags (organisation_id IS NULL) MUST fail with 23505.
+	flagKey := "nnd.platform.flag." + NewUUIDv7()[:8]
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO feature_flags (id, organisation_id, key, enabled)
+		VALUES ($1, NULL, $2, false)
+	`, NewUUIDv7(), flagKey); err != nil {
+		t.Fatalf("insert first platform feature flag: %v", err)
+	}
+
+	if _, err := tx.Exec(ctx, `SAVEPOINT dup_platform_flag`); err != nil {
+		t.Fatalf("savepoint dup_platform_flag: %v", err)
+	}
+	_, err = tx.Exec(ctx, `
+		INSERT INTO feature_flags (id, organisation_id, key, enabled)
+		VALUES ($1, NULL, $2, true)
+	`, NewUUIDv7(), flagKey)
+	pgErr = assertPgSQLState(t, err, "23505", "duplicate platform feature_flag (organisation_id IS NULL)")
+	if pgErr.ConstraintName != "feature_flags_org_key_unique" {
+		t.Fatalf("duplicate platform feature_flag constraint = %q, want feature_flags_org_key_unique", pgErr.ConstraintName)
+	}
+	if _, err := tx.Exec(ctx, `ROLLBACK TO SAVEPOINT dup_platform_flag`); err != nil {
+		t.Fatalf("rollback savepoint dup_platform_flag: %v", err)
+	}
+
+	// Tenant override with the same key MAY coexist with the platform default.
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO feature_flags (id, organisation_id, key, enabled)
+		VALUES ($1, $2, $3, true)
+	`, NewUUIDv7(), orgID, flagKey); err != nil {
+		t.Fatalf("insert tenant feature flag override: %v", err)
+	}
+}
+
+func TestHotFKAndAuditIndexesExist(t *testing.T) {
+	pool := openIsolationTestPool(t)
+	ctx := context.Background()
+
+	expected := []struct {
+		table     string
+		indexName string
+		wantCols  string
+	}{
+		{
+			table:     "evidence",
+			indexName: "evidence_org_application_idx",
+			wantCols:  "(organisation_id, application_id)",
+		},
+		{
+			table:     "decisions",
+			indexName: "decisions_org_application_idx",
+			wantCols:  "(organisation_id, application_id)",
+		},
+		{
+			table:     "certificates",
+			indexName: "certificates_org_decision_idx",
+			wantCols:  "(organisation_id, decision_id)",
+		},
+		{
+			table:     "organisation_domains",
+			indexName: "organisation_domains_org_idx",
+			wantCols:  "(organisation_id)",
+		},
+		{
+			table:     "webhook_deliveries",
+			indexName: "webhook_deliveries_org_endpoint_created_idx",
+			wantCols:  "(organisation_id, endpoint_id, created_at)",
+		},
+		{
+			table:     "audit_events",
+			indexName: "audit_events_org_resource_timestamp_idx",
+			wantCols:  "(organisation_id, resource_type, resource_id, \"timestamp\")",
+		},
+	}
+
+	for _, tc := range expected {
+		t.Run(tc.indexName, func(t *testing.T) {
+			var indexDef string
+			err := pool.QueryRow(ctx, `
+				SELECT indexdef
+				FROM pg_indexes
+				WHERE schemaname = 'public'
+				  AND tablename = $1
+				  AND indexname = $2
+			`, tc.table, tc.indexName).Scan(&indexDef)
+			if err != nil {
+				t.Fatalf("expected index %s on %s in pg_indexes: %v", tc.indexName, tc.table, err)
+			}
+			// Normalize quoted/unquoted column names for assertion stability.
+			normDef := strings.ReplaceAll(indexDef, `"`, "")
+			normCols := strings.ReplaceAll(tc.wantCols, `"`, "")
+			if !strings.Contains(normDef, normCols) {
+				t.Fatalf("index %s definition %q does not contain expected columns %q", tc.indexName, indexDef, tc.wantCols)
+			}
+		})
+	}
+}

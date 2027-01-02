@@ -1,4 +1,4 @@
-import { relations, sql } from 'drizzle-orm';
+import { relations } from 'drizzle-orm';
 import {
   boolean,
   index,
@@ -6,6 +6,7 @@ import {
   pgTable,
   text,
   timestamp,
+  unique,
   uniqueIndex,
 } from 'drizzle-orm/pg-core';
 import { primaryId, refId, timestamps } from './_helpers';
@@ -48,10 +49,9 @@ export const roles = pgTable(
     ...timestamps,
   },
   (table) => [
-    uniqueIndex('roles_org_slug_unique').on(table.organisationId, table.slug),
-    uniqueIndex('roles_platform_slug_unique')
-      .on(table.slug)
-      .where(sql`${table.organisationId} is null`),
+    unique('roles_org_slug_unique')
+      .on(table.organisationId, table.slug)
+      .nullsNotDistinct(),
   ],
 );
 

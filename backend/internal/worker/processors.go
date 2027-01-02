@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -26,8 +27,10 @@ import (
 	"github.com/jusso-dev/BlakPath/backend/internal/db"
 	"github.com/jusso-dev/BlakPath/backend/internal/domains/applications"
 	"github.com/jusso-dev/BlakPath/backend/internal/domains/integrations"
+	"github.com/jusso-dev/BlakPath/backend/internal/domains/meetings"
 	"github.com/jusso-dev/BlakPath/backend/internal/domains/outlook"
 	"github.com/jusso-dev/BlakPath/backend/internal/email"
+	"github.com/jusso-dev/BlakPath/backend/internal/observability"
 	"github.com/jusso-dev/BlakPath/backend/internal/storage"
 	"github.com/jusso-dev/BlakPath/backend/internal/tenantcrypto"
 )
@@ -54,6 +57,7 @@ type Deps struct {
 	Email    *email.Sender
 	Enqueuer *Enqueuer
 	Logger   *slog.Logger
+	Metrics  *observability.Registry
 
 	// Optional overrides for unit tests.
 	Now               func() time.Time
@@ -75,6 +79,7 @@ type Processor struct {
 	enqueuer    *Enqueuer
 	outlook     *outlook.Service
 	logger      *slog.Logger
+	metrics     *observability.Registry
 	nowFn       func() time.Time
 	orgLoader   OrgStatusLoader
 	keyLoader   KeyStatusLoader
@@ -88,6 +93,10 @@ func NewProcessor(deps Deps) *Processor {
 	logger := deps.Logger
 	if logger == nil {
 		logger = slog.Default()
+	}
+	metrics := deps.Metrics
+	if metrics == nil {
+		metrics = observability.NewRegistry()
 	}
 	nowFn := deps.Now
 	if nowFn == nil {
@@ -145,6 +154,7 @@ func NewProcessor(deps Deps) *Processor {
 		enqueuer:    deps.Enqueuer,
 		outlook:     outlookSvc,
 		logger:      logger,
+		metrics:     metrics,
 		nowFn:       nowFn,
 		orgLoader:   orgLoader,
 		keyLoader:   keyLoader,
@@ -185,10 +195,19 @@ func (p *Processor) denyCIDRs() string {
 	return ""
 }
 
-// ServeMux builds an *asynq.ServeMux wiring all 13 queues through the mandatory
-// pre-processor gates.
+// Metrics returns the observability Registry collecting worker queue metrics.
+func (p *Processor) Metrics() *observability.Registry {
+	if p == nil {
+		return nil
+	}
+	return p.metrics
+}
+
+// ServeMux builds an *asynq.ServeMux wiring all 15 queues through observability
+// instrumentation and the mandatory pre-processor gates.
 func (p *Processor) ServeMux() *asynq.ServeMux {
 	mux := asynq.NewServeMux()
+	mux.Use(p.observabilityMiddleware)
 	mux.Use(p.gateMiddleware)
 
 	mux.HandleFunc(TaskMalwareScan, p.handleMalwareScan)
@@ -215,6 +234,62 @@ func (p *Processor) ServeMux() *asynq.ServeMux {
 	mux.HandleFunc(TaskAuthEmailReset, p.handleAuthEmailReset)
 
 	return mux
+}
+
+func (p *Processor) observabilityMiddleware(next asynq.Handler) asynq.Handler {
+	return asynq.HandlerFunc(func(ctx context.Context, task *asynq.Task) error {
+		start := time.Now()
+		err := next.ProcessTask(ctx, task)
+		duration := time.Since(start)
+
+		queue := TaskQueue[task.Type()]
+		if queue == "" {
+			queue = "unknown"
+		}
+
+		outcome := observability.WorkerJobProcessed
+		countMetric := "WorkerJobsProcessed"
+		if err != nil {
+			retried, hasRetry := asynq.GetRetryCount(ctx)
+			maxRetry, hasMax := asynq.GetMaxRetry(ctx)
+			if errors.Is(err, ErrTenantKeyPaused) || (hasRetry && hasMax && maxRetry > 0 && retried < maxRetry) {
+				outcome = observability.WorkerJobRetried
+				countMetric = "WorkerJobsRetried"
+			} else {
+				outcome = observability.WorkerJobFailed
+				countMetric = "WorkerJobsFailed"
+			}
+		}
+
+		if p.metrics != nil {
+			p.metrics.RecordWorkerJob(queue, outcome, duration)
+		}
+
+		durationMs := math.Round(float64(duration)/float64(time.Millisecond)*100) / 100
+		dims := map[string]string{
+			"queue":   queue,
+			"task":    task.Type(),
+			"outcome": string(outcome),
+		}
+		observability.EmitMetricLog(p.logger, observability.MetricEvent{
+			Signal:     "worker_job_completed",
+			Metric:     "WorkerJobDurationMs",
+			Value:      durationMs,
+			Unit:       observability.UnitMilliseconds,
+			Component:  "worker",
+			Dimensions: dims,
+		})
+		observability.EmitMetricLog(p.logger, observability.MetricEvent{
+			Signal:     "worker_job_completed",
+			Metric:     countMetric,
+			Value:      1,
+			Unit:       observability.UnitCount,
+			Component:  "worker",
+			Dimensions: dims,
+		})
+
+		return err
+	})
 }
 
 func (p *Processor) gateMiddleware(next asynq.Handler) asynq.Handler {
@@ -380,6 +455,14 @@ func RetryDelayForTask(attempt int, taskType string) time.Duration {
 		}
 		return d
 	}
+}
+
+// Metrics returns the observability Registry attached to the server's processor.
+func (s *Server) Metrics() *observability.Registry {
+	if s == nil || s.processor == nil {
+		return nil
+	}
+	return s.processor.Metrics()
 }
 
 // Start launches the Asynq worker server without blocking.
@@ -1670,41 +1753,52 @@ func (p *Processor) handleReminderSweep(ctx context.Context, task *asynq.Task) e
 	return firstErr
 }
 
+const sweepDueCalendarRemindersSQL = `
+SELECT r.id, r.organisation_id, r.event_id, e.created_by_user_id,
+       e.start_at, e.end_at, e.all_day, e.rrule, e.exdate, e.timezone,
+       e.status, e.deleted_at, r.minutes_before, r.channel, r.sent_at
+FROM calendar_event_reminders r
+INNER JOIN calendar_events e ON e.id = r.event_id
+WHERE r.organisation_id = $1
+  AND r.sent_at IS NULL
+  AND e.status = 'scheduled'
+  AND e.deleted_at IS NULL
+  AND (
+    (e.rrule IS NULL AND e.start_at <= ($2::timestamptz + interval '7 days') AND e.start_at - (r.minutes_before * interval '1 minute') <= $2::timestamptz)
+    OR (e.rrule IS NOT NULL AND e.start_at <= ($2::timestamptz + interval '7 days'))
+  )
+ORDER BY (e.start_at - (r.minutes_before * interval '1 minute')) ASC, r.id ASC
+LIMIT $3`
+
 func (p *Processor) sweepCalendarReminders(ctx context.Context, orgID, correlationID string, now time.Time) error {
-	rows, err := p.pool.Query(ctx,
-		`SELECT r.id, r.event_id, e.start_at, e.created_by_user_id
-		 FROM calendar_event_reminders r
-		 INNER JOIN calendar_events e ON e.id = r.event_id
-		 WHERE r.organisation_id = $1
-		   AND r.sent_at IS NULL
-		   AND e.status = 'scheduled'
-		   AND e.deleted_at IS NULL
-		   AND e.start_at - (r.minutes_before * interval '1 minute') <= $2
-		 LIMIT 100`,
-		orgID, now,
-	)
+	const limit = 100
+	rows, err := p.pool.Query(ctx, sweepDueCalendarRemindersSQL, orgID, now.UTC(), limit)
 	if err != nil {
 		return err
 	}
-	type dueRem struct {
-		id      string
-		eventID string
-		startAt time.Time
-		userID  *string
-	}
-	var list []dueRem
+	var candidates []meetings.DueReminderCandidate
 	for rows.Next() {
-		var d dueRem
-		if err := rows.Scan(&d.id, &d.eventID, &d.startAt, &d.userID); err == nil {
-			list = append(list, d)
+		var c meetings.DueReminderCandidate
+		if err := rows.Scan(
+			&c.ReminderID, &c.OrganisationID, &c.EventID, &c.CreatedByUserID,
+			&c.EventStartAt, &c.EventEndAt, &c.EventAllDay, &c.EventRRule, &c.EventExDate, &c.EventTimezone,
+			&c.EventStatus, &c.EventDeletedAt, &c.MinutesBefore, &c.Channel, &c.SentAt,
+		); err != nil {
+			rows.Close()
+			return err
 		}
+		candidates = append(candidates, c)
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
 
-	for _, rem := range list {
-		if rem.userID != nil && *rem.userID != "" {
+	due := meetings.SelectDueReminders(candidates, now, limit)
+	for _, rem := range due {
+		if rem.CreatedByUserID != nil && *rem.CreatedByUserID != "" {
 			notifID := db.NewUUIDv7()
-			dedupe := fmt.Sprintf("calendar-reminder:%s:%s:%s", rem.eventID, *rem.userID, rem.startAt.UTC().Format(time.RFC3339))
+			dedupe := fmt.Sprintf("calendar-reminder:%s:%s:%s", rem.EventID, *rem.CreatedByUserID, rem.OccurrenceStart.UTC().Format(time.RFC3339))
 			var insertedID string
 			err := p.pool.QueryRow(ctx,
 				`INSERT INTO notifications (
@@ -1712,7 +1806,7 @@ func (p *Processor) sweepCalendarReminders(ctx context.Context, orgID, correlati
 				) VALUES ($1, $2, $3, 'calendar-reminder', 'Upcoming calendar event', 'calendar_event', $4, $5)
 				ON CONFLICT (organisation_id, dedupe_key) DO NOTHING
 				RETURNING id`,
-				notifID, orgID, *rem.userID, rem.eventID, dedupe,
+				notifID, orgID, *rem.CreatedByUserID, rem.EventID, dedupe,
 			).Scan(&insertedID)
 			if err == nil && insertedID != "" && p.enqueuer != nil {
 				_ = p.enqueuer.EnqueueNotificationEmail(ctx, orgID, insertedID, correlationID)
@@ -1721,7 +1815,7 @@ func (p *Processor) sweepCalendarReminders(ctx context.Context, orgID, correlati
 		_, _ = p.pool.Exec(ctx,
 			`UPDATE calendar_event_reminders SET sent_at = $1, updated_at = $1
 			 WHERE organisation_id = $2 AND id = $3`,
-			now, orgID, rem.id,
+			now, orgID, rem.ReminderID,
 		)
 	}
 	return nil
@@ -2006,6 +2100,281 @@ func (p *Processor) handleKeyHealthCheck(ctx context.Context, task *asynq.Task) 
 // 11. Key re-wrap (CMK replacement)
 // ---------------------------------------------------------------------------
 
+// KeyRewrapColumn describes one sealed text column within a KeyRewrapTarget.
+type KeyRewrapColumn struct {
+	Name     string
+	Nullable bool
+}
+
+// KeyRewrapTarget describes one tenant-scoped table whose encrypted columns
+// are re-wrapped during an organisation CMK rotation.
+type KeyRewrapTarget struct {
+	Table   string
+	Columns []KeyRewrapColumn
+}
+
+// KeyRewrapTargets defines the deterministic order of tables and sealed
+// columns re-wrapped by handleKeyRewrap during CMK rotation.
+var KeyRewrapTargets = []KeyRewrapTarget{
+	{
+		Table: "applications",
+		Columns: []KeyRewrapColumn{
+			{Name: "applicant_name", Nullable: false},
+		},
+	},
+	{
+		Table: "outlook_calendar_connections",
+		Columns: []KeyRewrapColumn{
+			{Name: "access_token_enc", Nullable: false},
+			{Name: "refresh_token_enc", Nullable: false},
+			{Name: "delta_link_enc", Nullable: true},
+		},
+	},
+	{
+		Table: "outlook_calendar_oauth_states",
+		Columns: []KeyRewrapColumn{
+			{Name: "code_verifier_enc", Nullable: false},
+		},
+	},
+}
+
+func parseKeyRewrapCursor(cursor string) (targetIdx int, rowID string) {
+	c := strings.TrimSpace(cursor)
+	if c == "" {
+		return 0, ""
+	}
+	// Legacy bare UUID cursor resumes on applications.
+	if db.IsUUID(c) {
+		return 0, c
+	}
+	table, id, ok := strings.Cut(c, ":")
+	if !ok {
+		return 0, ""
+	}
+	for i, target := range KeyRewrapTargets {
+		if target.Table == table {
+			if db.IsUUID(id) {
+				return i, id
+			}
+			return i, ""
+		}
+	}
+	return 0, ""
+}
+
+func formatKeyRewrapCursor(table, rowID string) string {
+	return table + ":" + rowID
+}
+
+func (p *Processor) rewrapApplicationsBatch(ctx context.Context, orgID, rowCursor string) (rewrapped int, lastID string, batchLen int, err error) {
+	var rows pgx.Rows
+	if rowCursor != "" && db.IsUUID(rowCursor) {
+		rows, err = p.pool.Query(ctx,
+			`SELECT id, applicant_name FROM applications
+			 WHERE organisation_id = $1 AND id > $2
+			 ORDER BY id ASC LIMIT $3`,
+			orgID, rowCursor, backfillBatchSize,
+		)
+	} else {
+		rows, err = p.pool.Query(ctx,
+			`SELECT id, applicant_name FROM applications
+			 WHERE organisation_id = $1
+			 ORDER BY id ASC LIMIT $2`,
+			orgID, backfillBatchSize,
+		)
+	}
+	if err != nil {
+		return 0, "", 0, err
+	}
+	type item struct{ id, val string }
+	var batch []item
+	for rows.Next() {
+		var it item
+		if err := rows.Scan(&it.id, &it.val); err != nil {
+			rows.Close()
+			return 0, "", 0, err
+		}
+		batch = append(batch, it)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, "", 0, err
+	}
+
+	for _, it := range batch {
+		pt, err := p.crypto.OpenField(ctx, orgID, "applications", "applicant_name", it.id, it.val)
+		if err != nil {
+			return rewrapped, lastID, len(batch), err
+		}
+		sealed, err := p.crypto.SealField(ctx, orgID, "applications", "applicant_name", it.id, pt)
+		if err != nil {
+			return rewrapped, lastID, len(batch), err
+		}
+		if _, err := p.pool.Exec(ctx,
+			`UPDATE applications SET applicant_name = $1, updated_at = $2
+			 WHERE organisation_id = $3 AND id = $4`,
+			sealed, p.now(), orgID, it.id,
+		); err != nil {
+			return rewrapped, lastID, len(batch), err
+		}
+		rewrapped++
+		lastID = it.id
+	}
+	return rewrapped, lastID, len(batch), nil
+}
+
+func (p *Processor) rewrapOutlookConnectionsBatch(ctx context.Context, orgID, rowCursor string) (rewrapped int, lastID string, batchLen int, err error) {
+	var rows pgx.Rows
+	if rowCursor != "" && db.IsUUID(rowCursor) {
+		rows, err = p.pool.Query(ctx,
+			`SELECT id, access_token_enc, refresh_token_enc, delta_link_enc
+			 FROM outlook_calendar_connections
+			 WHERE organisation_id = $1 AND id > $2
+			 ORDER BY id ASC LIMIT $3`,
+			orgID, rowCursor, backfillBatchSize,
+		)
+	} else {
+		rows, err = p.pool.Query(ctx,
+			`SELECT id, access_token_enc, refresh_token_enc, delta_link_enc
+			 FROM outlook_calendar_connections
+			 WHERE organisation_id = $1
+			 ORDER BY id ASC LIMIT $2`,
+			orgID, backfillBatchSize,
+		)
+	}
+	if err != nil {
+		return 0, "", 0, err
+	}
+	type connItem struct {
+		id         string
+		accessEnc  string
+		refreshEnc string
+		deltaEnc   *string
+	}
+	var batch []connItem
+	for rows.Next() {
+		var it connItem
+		if err := rows.Scan(&it.id, &it.accessEnc, &it.refreshEnc, &it.deltaEnc); err != nil {
+			rows.Close()
+			return 0, "", 0, err
+		}
+		batch = append(batch, it)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, "", 0, err
+	}
+
+	for _, it := range batch {
+		accessPT, err := p.crypto.OpenField(ctx, orgID, "outlook_calendar_connections", "access_token_enc", it.id, it.accessEnc)
+		if err != nil {
+			return rewrapped, lastID, len(batch), err
+		}
+		newAccess, err := p.crypto.SealField(ctx, orgID, "outlook_calendar_connections", "access_token_enc", it.id, accessPT)
+		if err != nil {
+			return rewrapped, lastID, len(batch), err
+		}
+
+		refreshPT, err := p.crypto.OpenField(ctx, orgID, "outlook_calendar_connections", "refresh_token_enc", it.id, it.refreshEnc)
+		if err != nil {
+			return rewrapped, lastID, len(batch), err
+		}
+		newRefresh, err := p.crypto.SealField(ctx, orgID, "outlook_calendar_connections", "refresh_token_enc", it.id, refreshPT)
+		if err != nil {
+			return rewrapped, lastID, len(batch), err
+		}
+
+		fieldsInRow := 2
+		var newDelta *string
+		if it.deltaEnc != nil && *it.deltaEnc != "" {
+			deltaPT, err := p.crypto.OpenField(ctx, orgID, "outlook_calendar_connections", "delta_link_enc", it.id, *it.deltaEnc)
+			if err != nil {
+				return rewrapped, lastID, len(batch), err
+			}
+			sealedDelta, err := p.crypto.SealField(ctx, orgID, "outlook_calendar_connections", "delta_link_enc", it.id, deltaPT)
+			if err != nil {
+				return rewrapped, lastID, len(batch), err
+			}
+			newDelta = &sealedDelta
+			fieldsInRow++
+		} else {
+			newDelta = it.deltaEnc
+		}
+
+		if _, err := p.pool.Exec(ctx,
+			`UPDATE outlook_calendar_connections
+			 SET access_token_enc = $1, refresh_token_enc = $2, delta_link_enc = $3, updated_at = $4
+			 WHERE organisation_id = $5 AND id = $6`,
+			newAccess, newRefresh, newDelta, p.now(), orgID, it.id,
+		); err != nil {
+			return rewrapped, lastID, len(batch), err
+		}
+		rewrapped += fieldsInRow
+		lastID = it.id
+	}
+	return rewrapped, lastID, len(batch), nil
+}
+
+func (p *Processor) rewrapOutlookOAuthStatesBatch(ctx context.Context, orgID, rowCursor string) (rewrapped int, lastID string, batchLen int, err error) {
+	var rows pgx.Rows
+	if rowCursor != "" && db.IsUUID(rowCursor) {
+		rows, err = p.pool.Query(ctx,
+			`SELECT id, code_verifier_enc
+			 FROM outlook_calendar_oauth_states
+			 WHERE organisation_id = $1 AND id > $2
+			 ORDER BY id ASC LIMIT $3`,
+			orgID, rowCursor, backfillBatchSize,
+		)
+	} else {
+		rows, err = p.pool.Query(ctx,
+			`SELECT id, code_verifier_enc
+			 FROM outlook_calendar_oauth_states
+			 WHERE organisation_id = $1
+			 ORDER BY id ASC LIMIT $2`,
+			orgID, backfillBatchSize,
+		)
+	}
+	if err != nil {
+		return 0, "", 0, err
+	}
+	type stateItem struct{ id, verifierEnc string }
+	var batch []stateItem
+	for rows.Next() {
+		var it stateItem
+		if err := rows.Scan(&it.id, &it.verifierEnc); err != nil {
+			rows.Close()
+			return 0, "", 0, err
+		}
+		batch = append(batch, it)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, "", 0, err
+	}
+
+	for _, it := range batch {
+		verifierPT, err := p.crypto.OpenField(ctx, orgID, "outlook_calendar_oauth_states", "code_verifier_enc", it.id, it.verifierEnc)
+		if err != nil {
+			return rewrapped, lastID, len(batch), err
+		}
+		newVerifier, err := p.crypto.SealField(ctx, orgID, "outlook_calendar_oauth_states", "code_verifier_enc", it.id, verifierPT)
+		if err != nil {
+			return rewrapped, lastID, len(batch), err
+		}
+		if _, err := p.pool.Exec(ctx,
+			`UPDATE outlook_calendar_oauth_states
+			 SET code_verifier_enc = $1
+			 WHERE organisation_id = $2 AND id = $3`,
+			newVerifier, orgID, it.id,
+		); err != nil {
+			return rewrapped, lastID, len(batch), err
+		}
+		rewrapped++
+		lastID = it.id
+	}
+	return rewrapped, lastID, len(batch), nil
+}
+
 func (p *Processor) handleKeyRewrap(ctx context.Context, task *asynq.Task) error {
 	var payload KeyRewrapPayload
 	if err := json.Unmarshal(task.Payload(), &payload); err != nil || payload.RewrapID == "" {
@@ -2034,84 +2403,63 @@ func (p *Processor) handleKeyRewrap(ctx context.Context, task *asynq.Task) error
 		return err
 	}
 
-	// Re-seal one batch of applications.applicant_name envelopes under the active key.
 	cursor := ""
 	if fieldCursor != nil {
 		cursor = *fieldCursor
 	}
-	var rows pgx.Rows
-	if cursor != "" && db.IsUUID(cursor) {
-		rows, err = p.pool.Query(ctx,
-			`SELECT id, applicant_name FROM applications
-			 WHERE organisation_id = $1 AND id > $2
-			 ORDER BY id ASC LIMIT $3`,
-			payload.OrganisationID, cursor, backfillBatchSize,
-		)
-	} else {
-		rows, err = p.pool.Query(ctx,
-			`SELECT id, applicant_name FROM applications
-			 WHERE organisation_id = $1
-			 ORDER BY id ASC LIMIT $2`,
-			payload.OrganisationID, backfillBatchSize,
-		)
-	}
-	if err != nil {
-		return err
-	}
-	type item struct{ id, val string }
-	var batch []item
-	for rows.Next() {
-		var it item
-		if rows.Scan(&it.id, &it.val) == nil {
-			batch = append(batch, it)
-		}
-	}
-	rows.Close()
+	targetIdx, rowCursor := parseKeyRewrapCursor(cursor)
 
-	rewrapped := 0
-	for _, it := range batch {
-		pt, err := p.crypto.OpenField(ctx, payload.OrganisationID, "applications", "applicant_name", it.id, it.val)
+	totalRewrapped := 0
+	for i := targetIdx; i < len(KeyRewrapTargets); i++ {
+		target := KeyRewrapTargets[i]
+		cur := ""
+		if i == targetIdx {
+			cur = rowCursor
+		}
+
+		var (
+			rewrapped int
+			lastID    string
+			batchLen  int
+		)
+		switch target.Table {
+		case "applications":
+			rewrapped, lastID, batchLen, err = p.rewrapApplicationsBatch(ctx, payload.OrganisationID, cur)
+		case "outlook_calendar_connections":
+			rewrapped, lastID, batchLen, err = p.rewrapOutlookConnectionsBatch(ctx, payload.OrganisationID, cur)
+		case "outlook_calendar_oauth_states":
+			rewrapped, lastID, batchLen, err = p.rewrapOutlookOAuthStatesBatch(ctx, payload.OrganisationID, cur)
+		}
 		if err != nil {
 			return err
 		}
-		sealed, err := p.crypto.SealField(ctx, payload.OrganisationID, "applications", "applicant_name", it.id, pt)
-		if err != nil {
-			return err
+		totalRewrapped += rewrapped
+
+		if batchLen == backfillBatchSize && lastID != "" {
+			nextCursor := formatKeyRewrapCursor(target.Table, lastID)
+			_, err = p.pool.Exec(ctx,
+				`UPDATE organisation_key_rewraps
+				 SET fields_done = fields_done + $1, field_cursor = $2, updated_at = $3
+				 WHERE organisation_id = $4 AND id = $5`,
+				totalRewrapped, nextCursor, p.now(), payload.OrganisationID, payload.RewrapID,
+			)
+			if err != nil {
+				return err
+			}
+			if p.enqueuer != nil {
+				_ = p.enqueuer.EnqueueKeyRewrap(ctx, payload.OrganisationID, payload.RewrapID, payload.CorrelationID)
+			}
+			return nil
 		}
-		if _, err := p.pool.Exec(ctx,
-			`UPDATE applications SET applicant_name = $1, updated_at = $2
-			 WHERE organisation_id = $3 AND id = $4`,
-			sealed, p.now(), payload.OrganisationID, it.id,
-		); err != nil {
-			return err
-		}
-		rewrapped++
 	}
 
 	now := p.now()
-	if len(batch) == backfillBatchSize {
-		nextCursor := batch[len(batch)-1].id
-		_, err = p.pool.Exec(ctx,
-			`UPDATE organisation_key_rewraps
-			 SET fields_done = fields_done + $1, field_cursor = $2, updated_at = $3
-			 WHERE organisation_id = $4 AND id = $5`,
-			rewrapped, nextCursor, now, payload.OrganisationID, payload.RewrapID,
-		)
-		if err != nil {
-			return err
-		}
-		if p.enqueuer != nil {
-			_ = p.enqueuer.EnqueueKeyRewrap(ctx, payload.OrganisationID, payload.RewrapID, payload.CorrelationID)
-		}
-		return nil
-	}
-
 	_, err = p.pool.Exec(ctx,
 		`UPDATE organisation_key_rewraps
-		 SET fields_done = fields_done + $1, phase = 'done', status = 'completed',
+		 SET fields_done = fields_done + $1, field_cursor = NULL, phase = 'done', status = 'completed',
 		     finished_at = $2, updated_at = $2
 		 WHERE organisation_id = $3 AND id = $4`,
-		rewrapped, now, payload.OrganisationID, payload.RewrapID,
+		totalRewrapped, now, payload.OrganisationID, payload.RewrapID,
 	)
 	return err
 }

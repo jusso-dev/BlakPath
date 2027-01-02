@@ -1,19 +1,27 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/hibiken/asynq"
+	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/jusso-dev/BlakPath/backend/internal/config"
+	"github.com/jusso-dev/BlakPath/backend/internal/crypto"
 	"github.com/jusso-dev/BlakPath/backend/internal/db"
 	"github.com/jusso-dev/BlakPath/backend/internal/email"
+	"github.com/jusso-dev/BlakPath/backend/internal/observability"
+	"github.com/jusso-dev/BlakPath/backend/internal/tenantcrypto"
 )
 
 func strPtr(s string) *string { return &s }
@@ -411,5 +419,531 @@ func TestSafeCSVCellAndRetryBackoff(t *testing.T) {
 	}
 	if d := RetryDelayForTask(0, TaskMalwareScan); d != 15*time.Second {
 		t.Fatalf("scan attempt 0 delay = %v, want 15s", d)
+	}
+}
+
+func openWorkerTestPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	dsn := os.Getenv("DATABASE_URL")
+	if dsn == "" {
+		dsn = "postgres://blakpath:blakpath@127.0.0.1:5432/blakpath"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	pool, err := db.NewPool(ctx, &config.Config{DatabaseURL: dsn, DatabasePoolMax: 5}, db.RoleWorker)
+	if err != nil {
+		t.Skipf("Postgres not available: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	return pool
+}
+
+func TestWorkerObservabilityMetricsAndEMFLogs(t *testing.T) {
+	reg := observability.NewRegistry()
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	orgID := db.NewUUIDv7()
+	activeOrg := func(context.Context, string) (string, bool, error) { return "active", true, nil }
+	activeKey := func(context.Context, string) (*string, error) { return strPtr("active"), nil }
+	disabledKey := func(context.Context, string) (*string, error) { return strPtr("disabled"), nil }
+
+	// 1. Processed task (reminder sweep with nil pool completes cleanly -> processed)
+	procOK := NewProcessor(Deps{
+		Logger:    logger,
+		Metrics:   reg,
+		OrgLoader: activeOrg,
+		KeyLoader: activeKey,
+	})
+	remPayload, _ := json.Marshal(TenantPayload{OrganisationID: orgID, CorrelationID: "corr-obs-1"})
+	if err := procOK.ServeMux().ProcessTask(context.Background(), asynq.NewTask(TaskReminderSweep, remPayload)); err != nil {
+		t.Fatalf("reminder task failed: %v", err)
+	}
+
+	// 2. Paused task (disabled tenant key -> ErrTenantKeyPaused -> retried)
+	procPaused := NewProcessor(Deps{
+		Logger:    logger,
+		Metrics:   reg,
+		OrgLoader: activeOrg,
+		KeyLoader: disabledKey,
+	})
+	retPayload, _ := json.Marshal(TenantPayload{OrganisationID: orgID, CorrelationID: "corr-obs-2"})
+	if err := procPaused.ServeMux().ProcessTask(context.Background(), asynq.NewTask(TaskRetentionSweep, retPayload)); !errors.Is(err, ErrTenantKeyPaused) {
+		t.Fatalf("expected ErrTenantKeyPaused, got %v", err)
+	}
+
+	// 3. Failed task (auth-email with nil email sender -> failed; must NEVER log recipient PII!)
+	procFail := NewProcessor(Deps{
+		Logger:  logger,
+		Metrics: reg,
+	})
+	secretEmail := "sensitive-person@example.test"
+	secretResetURL := "https://app.example/reset?token=super-secret-reset-token-999"
+	authPayload, _ := json.Marshal(AuthEmailPayload{
+		Kind: "password-reset",
+		To:   secretEmail,
+		Name: "Sensitive Applicant Name",
+		URL:  secretResetURL,
+	})
+	if err := procFail.ServeMux().ProcessTask(context.Background(), asynq.NewTask(TaskAuthEmailReset, authPayload)); err == nil {
+		t.Fatalf("expected auth-email failure when Email sender is nil")
+	}
+
+	var promBuf bytes.Buffer
+	if err := reg.WritePrometheus(&promBuf); err != nil {
+		t.Fatalf("WritePrometheus: %v", err)
+	}
+	prom := promBuf.String()
+	for _, want := range []string{
+		`blakpath_worker_jobs_processed_total{queue="reminder"} 1`,
+		`blakpath_worker_job_duration_ms_count{queue="reminder"} 1`,
+		`blakpath_worker_jobs_retried_total{queue="retention"} 1`,
+		`blakpath_worker_job_duration_ms_count{queue="retention"} 1`,
+		`blakpath_worker_jobs_failed_total{queue="auth-email"} 1`,
+		`blakpath_worker_job_duration_ms_count{queue="auth-email"} 1`,
+	} {
+		if !strings.Contains(prom, want) {
+			t.Errorf("Prometheus output missing %q\nfull output:\n%s", want, prom)
+		}
+	}
+
+	logs := logBuf.String()
+	for _, pii := range []string{secretEmail, "super-secret-reset-token-999", "Sensitive Applicant Name"} {
+		if strings.Contains(logs, pii) {
+			t.Fatalf("worker observability logs leaked PII %q:\n%s", pii, logs)
+		}
+		if strings.Contains(prom, pii) {
+			t.Fatalf("worker Prometheus metrics leaked PII %q:\n%s", pii, prom)
+		}
+	}
+
+	// Verify CloudWatch EMF structured metric records exist for processed, retried, and failed outcomes.
+	foundMetrics := make(map[string]bool)
+	for _, line := range strings.Split(strings.TrimSpace(logs), "\n") {
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			continue
+		}
+		if rec["signal"] != "worker_job_completed" {
+			continue
+		}
+		if _, ok := rec["_aws"].(map[string]any); !ok {
+			t.Errorf("metric log missing _aws CloudWatch EMF block: %v", rec)
+		}
+		if rec["component"] != "worker" {
+			t.Errorf("metric log component = %v, want worker", rec["component"])
+		}
+		m, _ := rec["metric"].(string)
+		q, _ := rec["queue"].(string)
+		o, _ := rec["outcome"].(string)
+		foundMetrics[m+":"+q+":"+o] = true
+	}
+	for _, key := range []string{
+		"WorkerJobDurationMs:reminder:processed",
+		"WorkerJobsProcessed:reminder:processed",
+		"WorkerJobDurationMs:retention:retried",
+		"WorkerJobsRetried:retention:retried",
+		"WorkerJobDurationMs:auth-email:failed",
+		"WorkerJobsFailed:auth-email:failed",
+	} {
+		if !foundMetrics[key] {
+			t.Errorf("missing expected CloudWatch EMF metric event %q; saw %v", key, foundMetrics)
+		}
+	}
+}
+
+func TestKeyRewrapTargetsAndOutlookTokenRotation(t *testing.T) {
+	// 1. Declarative coverage assertions (always run, no DB required).
+	wantCols := map[string][]string{
+		"applications":                  {"applicant_name"},
+		"outlook_calendar_connections":  {"access_token_enc", "refresh_token_enc", "delta_link_enc"},
+		"outlook_calendar_oauth_states": {"code_verifier_enc"},
+	}
+	if len(KeyRewrapTargets) < len(wantCols) {
+		t.Fatalf("len(KeyRewrapTargets) = %d, want at least %d", len(KeyRewrapTargets), len(wantCols))
+	}
+	seen := make(map[string]map[string]bool)
+	for _, target := range KeyRewrapTargets {
+		cols := make(map[string]bool)
+		for _, c := range target.Columns {
+			cols[c.Name] = true
+		}
+		seen[target.Table] = cols
+	}
+	for table, cols := range wantCols {
+		got, ok := seen[table]
+		if !ok {
+			t.Fatalf("KeyRewrapTargets missing table %q", table)
+		}
+		for _, col := range cols {
+			if !got[col] {
+				t.Errorf("KeyRewrapTargets[%q] missing column %q", table, col)
+			}
+		}
+	}
+
+	// Cursor parser backward compatibility & table-prefixed resume.
+	uid := db.NewUUIDv7()
+	if idx, id := parseKeyRewrapCursor(""); idx != 0 || id != "" {
+		t.Fatalf("empty cursor = (%d, %q), want (0, \"\")", idx, id)
+	}
+	if idx, id := parseKeyRewrapCursor(uid); idx != 0 || id != uid {
+		t.Fatalf("legacy uuid cursor = (%d, %q), want (0, %q)", idx, id, uid)
+	}
+	if idx, id := parseKeyRewrapCursor(formatKeyRewrapCursor("outlook_calendar_connections", uid)); idx != 1 || id != uid {
+		t.Fatalf("outlook_calendar_connections cursor = (%d, %q), want (1, %q)", idx, id, uid)
+	}
+	if idx, id := parseKeyRewrapCursor(formatKeyRewrapCursor("outlook_calendar_oauth_states", uid)); idx != 2 || id != uid {
+		t.Fatalf("outlook_calendar_oauth_states cursor = (%d, %q), want (2, %q)", idx, id, uid)
+	}
+
+	// 2. End-to-end Postgres CMK rotation test verifying Outlook tokens & PKCE verifier re-wrap cleanly.
+	pool := openWorkerTestPool(t)
+	ctx := context.Background()
+
+	orgID := db.NewUUIDv7()
+	userID1 := db.NewUUIDv7()
+	userID2 := db.NewUUIDv7()
+	appID := db.NewUUIDv7()
+	connID1 := db.NewUUIDv7()
+	connID2 := db.NewUUIDv7()
+	stateID := db.NewUUIDv7()
+	rewrapID := db.NewUUIDv7()
+
+	keyARNv1 := "arn:aws:kms:ap-southeast-2:123456789012:key/11111111-1111-4111-8111-111111111111"
+	keyARNv2 := "arn:aws:kms:ap-southeast-2:123456789012:key/22222222-2222-4222-8222-222222222222"
+
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM organisations WHERE id = $1`, orgID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE id = ANY($1::uuid[])`, []string{userID1, userID2})
+	})
+
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO organisations (id, legal_name, slug, status)
+		 VALUES ($1, 'Rewrap Test Org', $2, 'active')`,
+		orgID, "rewrap-org-"+orgID[len(orgID)-8:],
+	); err != nil {
+		t.Fatalf("insert org: %v", err)
+	}
+	for i, uid := range []string{userID1, userID2} {
+		if _, err := pool.Exec(ctx,
+			`INSERT INTO users (id, name, email, email_verified)
+			 VALUES ($1, $2, $3, true)`,
+			uid, "Rewrap User", "rewrap-"+string(rune('a'+i))+"-"+uid[len(uid)-6:]+"@example.test",
+		); err != nil {
+			t.Fatalf("insert user: %v", err)
+		}
+	}
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO organisation_keys (id, organisation_id, custody_mode, kms_key_arn, key_version, status, validation_status)
+		 VALUES ($1, $2, 'client_owned', $3, 1, 'active', 'passed')`,
+		db.NewUUIDv7(), orgID, keyARNv1,
+	); err != nil {
+		t.Fatalf("insert org key v1: %v", err)
+	}
+
+	prov, err := crypto.NewLocalKeyProvider(crypto.DevLocalKey)
+	if err != nil {
+		t.Fatalf("NewLocalKeyProvider: %v", err)
+	}
+	tcSvc := tenantcrypto.NewService(pool, &config.Config{NodeEnv: "test"}, prov)
+
+	origName := "Narelle Yorta Yorta"
+	origAccess1 := "ms-access-token-1-secret"
+	origRefresh1 := "ms-refresh-token-1-secret"
+	origDelta1 := "https://graph.microsoft.com/v1.0/me/calendars/delta?$deltatoken=abc123"
+	origAccess2 := "ms-access-token-2-secret"
+	origRefresh2 := "ms-refresh-token-2-secret"
+	origVerifier := "pkce-code-verifier-secret-xyz"
+
+	sealedNameV1, err := tcSvc.SealField(ctx, orgID, "applications", "applicant_name", appID, origName)
+	if err != nil {
+		t.Fatalf("seal applicant_name v1: %v", err)
+	}
+	sealedAccess1V1, err := tcSvc.SealField(ctx, orgID, "outlook_calendar_connections", "access_token_enc", connID1, origAccess1)
+	if err != nil {
+		t.Fatalf("seal access_token_enc 1 v1: %v", err)
+	}
+	sealedRefresh1V1, err := tcSvc.SealField(ctx, orgID, "outlook_calendar_connections", "refresh_token_enc", connID1, origRefresh1)
+	if err != nil {
+		t.Fatalf("seal refresh_token_enc 1 v1: %v", err)
+	}
+	sealedDelta1V1, err := tcSvc.SealField(ctx, orgID, "outlook_calendar_connections", "delta_link_enc", connID1, origDelta1)
+	if err != nil {
+		t.Fatalf("seal delta_link_enc 1 v1: %v", err)
+	}
+	sealedAccess2V1, err := tcSvc.SealField(ctx, orgID, "outlook_calendar_connections", "access_token_enc", connID2, origAccess2)
+	if err != nil {
+		t.Fatalf("seal access_token_enc 2 v1: %v", err)
+	}
+	sealedRefresh2V1, err := tcSvc.SealField(ctx, orgID, "outlook_calendar_connections", "refresh_token_enc", connID2, origRefresh2)
+	if err != nil {
+		t.Fatalf("seal refresh_token_enc 2 v1: %v", err)
+	}
+	sealedVerifierV1, err := tcSvc.SealField(ctx, orgID, "outlook_calendar_oauth_states", "code_verifier_enc", stateID, origVerifier)
+	if err != nil {
+		t.Fatalf("seal code_verifier_enc v1: %v", err)
+	}
+
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO applications (id, organisation_id, reference, applicant_name, status, priority)
+		 VALUES ($1, $2, 'APP-REWRAP-1', $3, 'draft', 'normal')`,
+		appID, orgID, sealedNameV1,
+	); err != nil {
+		t.Fatalf("insert application: %v", err)
+	}
+
+	now := time.Now().UTC()
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO outlook_calendar_connections (
+			id, organisation_id, user_id, microsoft_user_id,
+			access_token_enc, refresh_token_enc, token_expires_at, scopes,
+			outlook_calendar_id, outlook_calendar_name, delta_link_enc
+		) VALUES
+			($1, $2, $3, 'ms-user-1', $4, $5, $6, 'Calendars.ReadWrite', 'cal-1', 'Calendar', $7),
+			($8, $2, $9, 'ms-user-2', $10, $11, $6, 'Calendars.ReadWrite', 'cal-2', 'Calendar', NULL)`,
+		connID1, orgID, userID1, sealedAccess1V1, sealedRefresh1V1, now.Add(time.Hour), sealedDelta1V1,
+		connID2, userID2, sealedAccess2V1, sealedRefresh2V1,
+	); err != nil {
+		t.Fatalf("insert outlook_calendar_connections: %v", err)
+	}
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO outlook_calendar_oauth_states (
+			id, organisation_id, user_id, state_hash, code_verifier_enc, return_path, expires_at
+		) VALUES ($1, $2, $3, $4, $5, '/meetings', $6)`,
+		stateID, orgID, userID1, crypto.SHA256Hex("state-"+stateID), sealedVerifierV1, now.Add(15*time.Minute),
+	); err != nil {
+		t.Fatalf("insert outlook_calendar_oauth_states: %v", err)
+	}
+
+	// Rotate org CMK from keyARNv1 -> keyARNv2 (retaining previous_kms_key_arn during rewrap).
+	if _, err := pool.Exec(ctx,
+		`UPDATE organisation_keys
+		 SET kms_key_arn = $1, key_version = 2,
+		     previous_kms_key_arn = $2, previous_key_version = 1,
+		     updated_at = $3
+		 WHERE organisation_id = $4`,
+		keyARNv2, keyARNv1, now, orgID,
+	); err != nil {
+		t.Fatalf("rotate org key to v2: %v", err)
+	}
+	tcSvc.EvictOrganisation(orgID)
+
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO organisation_key_rewraps (
+			id, organisation_id, from_kms_key_arn, from_key_version, to_kms_key_arn, to_key_version, status, phase
+		) VALUES ($1, $2, $3, 1, $4, 2, 'running', 'fields')`,
+		rewrapID, orgID, keyARNv1, keyARNv2,
+	); err != nil {
+		t.Fatalf("insert organisation_key_rewraps: %v", err)
+	}
+
+	proc := NewProcessor(Deps{
+		Pool:   pool,
+		Crypto: tcSvc,
+	})
+	rewrapPayload, _ := json.Marshal(KeyRewrapPayload{
+		OrganisationID: orgID,
+		CorrelationID:  "corr-rewrap-1",
+		RewrapID:       rewrapID,
+	})
+	if err := proc.ServeMux().ProcessTask(ctx, asynq.NewTask(TaskKeyRewrap, rewrapPayload)); err != nil {
+		t.Fatalf("handleKeyRewrap failed: %v", err)
+	}
+
+	var (
+		rwStatus string
+		rwPhase  string
+		rwDone   int
+		rwCursor *string
+	)
+	if err := pool.QueryRow(ctx,
+		`SELECT status::text, phase, fields_done, field_cursor
+		 FROM organisation_key_rewraps
+		 WHERE organisation_id = $1 AND id = $2`,
+		orgID, rewrapID,
+	).Scan(&rwStatus, &rwPhase, &rwDone, &rwCursor); err != nil {
+		t.Fatalf("read rewrap row: %v", err)
+	}
+	// 1 application + 3 fields on conn1 + 2 fields on conn2 + 1 oauth state = 7 fields
+	if rwStatus != "completed" || rwPhase != "done" || rwDone != 7 || rwCursor != nil {
+		t.Fatalf("rewrap state = (status=%q phase=%q done=%d cursor=%v), want (completed, done, 7, nil)", rwStatus, rwPhase, rwDone, rwCursor)
+	}
+
+	// Revoke old CMK (keyARNv1) and clear DEK cache — every re-wrapped column MUST still decrypt via keyARNv2!
+	if err := prov.DisableKey(keyARNv1, "disabled"); err != nil {
+		t.Fatalf("DisableKey v1: %v", err)
+	}
+	tcSvc.EvictOrganisation(orgID)
+
+	var gotNameEnc string
+	if err := pool.QueryRow(ctx, `SELECT applicant_name FROM applications WHERE id = $1`, appID).Scan(&gotNameEnc); err != nil {
+		t.Fatalf("read app: %v", err)
+	}
+	if gotNameEnc == sealedNameV1 {
+		t.Fatalf("applications.applicant_name was not re-wrapped")
+	}
+	if pt, err := tcSvc.OpenField(ctx, orgID, "applications", "applicant_name", appID, gotNameEnc); err != nil || pt != origName {
+		t.Fatalf("open re-wrapped applicant_name = (%q, %v), want (%q, nil)", pt, err, origName)
+	}
+
+	var gotAccess1, gotRefresh1 string
+	var gotDelta1 *string
+	if err := pool.QueryRow(ctx,
+		`SELECT access_token_enc, refresh_token_enc, delta_link_enc
+		 FROM outlook_calendar_connections WHERE id = $1`, connID1,
+	).Scan(&gotAccess1, &gotRefresh1, &gotDelta1); err != nil {
+		t.Fatalf("read conn1: %v", err)
+	}
+	if gotAccess1 == sealedAccess1V1 || gotRefresh1 == sealedRefresh1V1 || gotDelta1 == nil || *gotDelta1 == sealedDelta1V1 {
+		t.Fatalf("conn1 Outlook tokens were not re-wrapped")
+	}
+	if pt, err := tcSvc.OpenField(ctx, orgID, "outlook_calendar_connections", "access_token_enc", connID1, gotAccess1); err != nil || pt != origAccess1 {
+		t.Fatalf("open re-wrapped access_token_enc 1 = (%q, %v)", pt, err)
+	}
+	if pt, err := tcSvc.OpenField(ctx, orgID, "outlook_calendar_connections", "refresh_token_enc", connID1, gotRefresh1); err != nil || pt != origRefresh1 {
+		t.Fatalf("open re-wrapped refresh_token_enc 1 = (%q, %v)", pt, err)
+	}
+	if pt, err := tcSvc.OpenField(ctx, orgID, "outlook_calendar_connections", "delta_link_enc", connID1, *gotDelta1); err != nil || pt != origDelta1 {
+		t.Fatalf("open re-wrapped delta_link_enc 1 = (%q, %v)", pt, err)
+	}
+
+	var gotAccess2, gotRefresh2 string
+	var gotDelta2 *string
+	if err := pool.QueryRow(ctx,
+		`SELECT access_token_enc, refresh_token_enc, delta_link_enc
+		 FROM outlook_calendar_connections WHERE id = $1`, connID2,
+	).Scan(&gotAccess2, &gotRefresh2, &gotDelta2); err != nil {
+		t.Fatalf("read conn2: %v", err)
+	}
+	if gotDelta2 != nil {
+		t.Fatalf("expected NULL delta_link_enc on conn2 to stay NULL, got %q", *gotDelta2)
+	}
+	if pt, err := tcSvc.OpenField(ctx, orgID, "outlook_calendar_connections", "access_token_enc", connID2, gotAccess2); err != nil || pt != origAccess2 {
+		t.Fatalf("open re-wrapped access_token_enc 2 = (%q, %v)", pt, err)
+	}
+	if pt, err := tcSvc.OpenField(ctx, orgID, "outlook_calendar_connections", "refresh_token_enc", connID2, gotRefresh2); err != nil || pt != origRefresh2 {
+		t.Fatalf("open re-wrapped refresh_token_enc 2 = (%q, %v)", pt, err)
+	}
+
+	var gotVerifierEnc string
+	if err := pool.QueryRow(ctx,
+		`SELECT code_verifier_enc FROM outlook_calendar_oauth_states WHERE id = $1`, stateID,
+	).Scan(&gotVerifierEnc); err != nil {
+		t.Fatalf("read oauth state: %v", err)
+	}
+	if gotVerifierEnc == sealedVerifierV1 {
+		t.Fatalf("outlook_calendar_oauth_states.code_verifier_enc was not re-wrapped")
+	}
+	if pt, err := tcSvc.OpenField(ctx, orgID, "outlook_calendar_oauth_states", "code_verifier_enc", stateID, gotVerifierEnc); err != nil || pt != origVerifier {
+		t.Fatalf("open re-wrapped code_verifier_enc = (%q, %v), want (%q, nil)", pt, err, origVerifier)
+	}
+}
+
+func TestSweepCalendarRemindersDeterministicOrderingAnd7DayWindow(t *testing.T) {
+	pool := openWorkerTestPool(t)
+	ctx := context.Background()
+
+	orgID := db.NewUUIDv7()
+	userID := db.NewUUIDv7()
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM organisations WHERE id = $1`, orgID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE id = $1`, userID)
+	})
+
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO organisations (id, legal_name, slug, status)
+		 VALUES ($1, 'Reminder Sweep Org', $2, 'active')`,
+		orgID, "rem-sweep-"+orgID[len(orgID)-8:],
+	); err != nil {
+		t.Fatalf("insert org: %v", err)
+	}
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO users (id, name, email, email_verified)
+		 VALUES ($1, 'Reminder Staff', $2, true)`,
+		userID, "rem-staff-"+userID[len(userID)-6:]+"@example.test",
+	); err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// Event B (trigger = now - 1h) inserted FIRST so table scan order differs from trigger order.
+	eventB := db.NewUUIDv7()
+	remB := db.NewUUIDv7()
+	// Event A (6 days out, 7-day lead -> trigger = now - 24h, earliest!) inserted SECOND.
+	eventA := db.NewUUIDv7()
+	remA := db.NewUUIDv7()
+	// Event C (10 days out, 7-day lead -> trigger = now + 3d, NOT due yet!)
+	eventC := db.NewUUIDv7()
+	remC := db.NewUUIDv7()
+
+	for _, ev := range []struct {
+		id      string
+		remID   string
+		title   string
+		startAt time.Time
+		leadMin int
+	}{
+		{eventB, remB, "Soon Event", now.Add(2 * time.Hour), 180},
+		{eventA, remA, "Six Day Event", now.Add(6 * 24 * time.Hour), 10080},
+		{eventC, remC, "Ten Day Event", now.Add(10 * 24 * time.Hour), 10080},
+	} {
+		if _, err := pool.Exec(ctx,
+			`INSERT INTO calendar_events (id, organisation_id, title, start_at, status, created_by_user_id)
+			 VALUES ($1, $2, $3, $4, 'scheduled', $5)`,
+			ev.id, orgID, ev.title, ev.startAt, userID,
+		); err != nil {
+			t.Fatalf("insert event %s: %v", ev.title, err)
+		}
+		if _, err := pool.Exec(ctx,
+			`INSERT INTO calendar_event_reminders (id, organisation_id, event_id, minutes_before, channel)
+			 VALUES ($1, $2, $3, $4, 'in_app')`,
+			ev.remID, orgID, ev.id, ev.leadMin,
+		); err != nil {
+			t.Fatalf("insert reminder %s: %v", ev.title, err)
+		}
+	}
+
+	mc := &mockTaskClient{}
+	proc := NewProcessor(Deps{
+		Pool:     pool,
+		Enqueuer: NewEnqueuerWithClient(mc),
+	})
+
+	if err := proc.sweepCalendarReminders(ctx, orgID, "corr-rem-order", now); err != nil {
+		t.Fatalf("sweepCalendarReminders: %v", err)
+	}
+
+	if len(mc.tasks) != 2 {
+		t.Fatalf("enqueued notifications = %d, want 2 (Event A 7-day lead + Event B)", len(mc.tasks))
+	}
+
+	// Map enqueued notification IDs back to resource_id to verify deterministic trigger order (A before B).
+	enqueuedEvents := make([]string, 0, len(mc.tasks))
+	for _, task := range mc.tasks {
+		var p NotificationPayload
+		if err := json.Unmarshal(task.Payload(), &p); err != nil {
+			t.Fatalf("decode notification payload: %v", err)
+		}
+		var resID string
+		if err := pool.QueryRow(ctx, `SELECT resource_id FROM notifications WHERE id = $1`, p.NotificationID).Scan(&resID); err != nil {
+			t.Fatalf("lookup notification %s: %v", p.NotificationID, err)
+		}
+		enqueuedEvents = append(enqueuedEvents, resID)
+	}
+	if enqueuedEvents[0] != eventA || enqueuedEvents[1] != eventB {
+		t.Fatalf("reminder dispatch order = %v, want [%s (6d/7d-lead) %s (2h/3h-lead)]", enqueuedEvents, eventA, eventB)
+	}
+
+	var sentA, sentB, sentC *time.Time
+	_ = pool.QueryRow(ctx, `SELECT sent_at FROM calendar_event_reminders WHERE id = $1`, remA).Scan(&sentA)
+	_ = pool.QueryRow(ctx, `SELECT sent_at FROM calendar_event_reminders WHERE id = $1`, remB).Scan(&sentB)
+	_ = pool.QueryRow(ctx, `SELECT sent_at FROM calendar_event_reminders WHERE id = $1`, remC).Scan(&sentC)
+	if sentA == nil || sentB == nil {
+		t.Fatalf("expected remA and remB marked sent, got sentA=%v sentB=%v", sentA, sentB)
+	}
+	if sentC != nil {
+		t.Fatalf("expected future remC to remain unsent, got sentC=%v", sentC)
 	}
 }

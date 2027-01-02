@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
@@ -425,6 +426,316 @@ func (h *Handler) listMeetingsForApplication(ctx context.Context, tc *db.TenantC
 	return out, rows.Err()
 }
 
+// --- Scoped application sub-resource loaders (called ONLY after GetApplicationCaseRecord / ListDecisions verifies access once) ---
+
+func (h *Handler) loadApplicationEvidence(ctx context.Context, scope *db.TenantScope, appID string) ([]applications.Evidence, error) {
+	rows, err := scope.Query(ctx, `
+		SELECT id, file_name, status, classification, contains_deceased_person,
+		       size_bytes, created_at, receipt_channel, to_char(received_on, 'YYYY-MM-DD')
+		FROM evidence
+		WHERE organisation_id = $1 AND application_id = $2 AND deleted_at IS NULL
+		ORDER BY created_at DESC
+	`, scope.OrgID, appID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]applications.Evidence, 0)
+	for rows.Next() {
+		var ev applications.Evidence
+		if err := rows.Scan(
+			&ev.ID, &ev.FileName, &ev.Status, &ev.Classification, &ev.ContainsDeceasedPerson,
+			&ev.SizeBytes, &ev.CreatedAt, &ev.ReceiptChannel, &ev.ReceivedOn,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
+func (h *Handler) loadApplicationEvidenceRequests(ctx context.Context, scope *db.TenantScope, appID string) ([]applications.EvidenceRequest, error) {
+	rows, err := scope.Query(ctx, `
+		SELECT id, description, status, due_at, created_at
+		FROM evidence_requests
+		WHERE organisation_id = $1 AND application_id = $2
+		ORDER BY created_at DESC
+	`, scope.OrgID, appID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]applications.EvidenceRequest, 0)
+	for rows.Next() {
+		var er applications.EvidenceRequest
+		if err := rows.Scan(&er.ID, &er.Description, &er.Status, &er.DueAt, &er.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, er)
+	}
+	return out, rows.Err()
+}
+
+func (h *Handler) loadApplicationReviewsWithComments(ctx context.Context, scope *db.TenantScope, appID string) ([]map[string]any, error) {
+	rRows, err := scope.Query(ctx, `
+		SELECT id, status, content, created_at
+		FROM reviews
+		WHERE organisation_id = $1 AND application_id = $2 AND deleted_at IS NULL
+		ORDER BY created_at DESC
+	`, scope.OrgID, appID)
+	if err != nil {
+		return nil, err
+	}
+	type revItem struct {
+		id        string
+		status    string
+		content   string
+		createdAt time.Time
+	}
+	reviews := make([]revItem, 0)
+	reviewIDs := make([]string, 0)
+	for rRows.Next() {
+		var rev revItem
+		if err := rRows.Scan(&rev.id, &rev.status, &rev.content, &rev.createdAt); err != nil {
+			rRows.Close()
+			return nil, err
+		}
+		reviews = append(reviews, rev)
+		reviewIDs = append(reviewIDs, rev.id)
+	}
+	rRows.Close()
+	if err := rRows.Err(); err != nil {
+		return nil, err
+	}
+
+	commentsByReview := make(map[string][]map[string]any, len(reviewIDs))
+	if len(reviewIDs) > 0 {
+		cRows, err := scope.Query(ctx, `
+			SELECT id, review_id, body, created_at
+			FROM review_comments
+			WHERE organisation_id = $1 AND review_id = ANY($2::uuid[]) AND deleted_at IS NULL
+			ORDER BY created_at DESC
+		`, scope.OrgID, reviewIDs)
+		if err != nil {
+			return nil, err
+		}
+		for cRows.Next() {
+			var cid, revID, body string
+			var createdAt time.Time
+			if err := cRows.Scan(&cid, &revID, &body, &createdAt); err != nil {
+				cRows.Close()
+				return nil, err
+			}
+			commentsByReview[revID] = append(commentsByReview[revID], map[string]any{
+				"id":        cid,
+				"body":      body,
+				"createdAt": formatTimeISO(createdAt),
+			})
+		}
+		cRows.Close()
+		if err := cRows.Err(); err != nil {
+			return nil, err
+		}
+	}
+
+	out := make([]map[string]any, 0, len(reviews))
+	for _, rev := range reviews {
+		comments := commentsByReview[rev.id]
+		if comments == nil {
+			comments = make([]map[string]any, 0)
+		}
+		out = append(out, map[string]any{
+			"id":        rev.id,
+			"status":    rev.status,
+			"content":   rev.content,
+			"createdAt": formatTimeISO(rev.createdAt),
+			"comments":  comments,
+		})
+	}
+	return out, nil
+}
+
+func (h *Handler) loadApplicationDecisions(ctx context.Context, scope *db.TenantScope, appID string) ([]applications.Decision, error) {
+	rows, err := scope.Query(ctx, `
+		SELECT id, organisation_id, application_id, meeting_id, proposed_by_user_id,
+		       proposed_outcome, rationale, status, final_outcome, finalised_by_user_id,
+		       finalised_at, reversed_at, created_at, updated_at, version, deleted_at
+		FROM decisions
+		WHERE organisation_id = $1 AND application_id = $2 AND deleted_at IS NULL
+		ORDER BY created_at DESC
+	`, scope.OrgID, appID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]applications.Decision, 0)
+	for rows.Next() {
+		var d applications.Decision
+		if err := rows.Scan(
+			&d.ID, &d.OrganisationID, &d.ApplicationID, &d.MeetingID, &d.ProposedByUserID,
+			&d.ProposedOutcome, &d.Rationale, &d.Status, &d.FinalOutcome, &d.FinalisedByUserID,
+			&d.FinalisedAt, &d.ReversedAt, &d.CreatedAt, &d.UpdatedAt, &d.Version, &d.DeletedAt,
+		); err != nil {
+			return nil, err
+		}
+		if h.deps.Crypto != nil {
+			opened, err := h.deps.Crypto.OpenOptionalField(ctx, scope.OrgID, "decisions", "rationale", d.ID, d.Rationale)
+			if err != nil {
+				return nil, err
+			}
+			d.Rationale = opened
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+func (h *Handler) buildDecisionsWithVotes(
+	ctx context.Context,
+	scope *db.TenantScope,
+	tc *db.TenantContext,
+	appID string,
+	decisionRows []applications.Decision,
+) ([]map[string]any, bool, error) {
+	cRows, err := scope.Query(ctx, `
+		SELECT declared_by_user_id, status, created_at, cleared_at
+		FROM conflict_declarations
+		WHERE organisation_id = $1 AND application_id = $2
+	`, scope.OrgID, appID)
+	if err != nil {
+		return nil, false, err
+	}
+	conflicts := make([]applications.ConflictRecord, 0)
+	actorConflicted := false
+	for cRows.Next() {
+		var rec applications.ConflictRecord
+		if err := cRows.Scan(&rec.UserID, &rec.Status, &rec.CreatedAt, &rec.ClearedAt); err != nil {
+			cRows.Close()
+			return nil, false, err
+		}
+		if rec.UserID == tc.UserID && (rec.Status == "declared" || rec.Status == "recused") {
+			actorConflicted = true
+		}
+		conflicts = append(conflicts, rec)
+	}
+	cRows.Close()
+	if err := cRows.Err(); err != nil {
+		return nil, false, err
+	}
+
+	votesByDecision := make(map[string][]applications.DecisionVote, len(decisionRows))
+	if len(decisionRows) > 0 {
+		decisionIDs := make([]string, len(decisionRows))
+		for i, d := range decisionRows {
+			decisionIDs[i] = d.ID
+		}
+		vRows, err := scope.Query(ctx, `
+			SELECT id, organisation_id, decision_id, voter_user_id, choice, note, created_at, updated_at
+			FROM decision_votes
+			WHERE organisation_id = $1 AND decision_id = ANY($2::uuid[])
+			ORDER BY created_at DESC
+		`, scope.OrgID, decisionIDs)
+		if err != nil {
+			return nil, false, err
+		}
+		for vRows.Next() {
+			var v applications.DecisionVote
+			if err := vRows.Scan(
+				&v.ID, &v.OrganisationID, &v.DecisionID, &v.VoterUserID,
+				&v.Choice, &v.Note, &v.CreatedAt, &v.UpdatedAt,
+			); err != nil {
+				vRows.Close()
+				return nil, false, err
+			}
+			votesByDecision[v.DecisionID] = append(votesByDecision[v.DecisionID], v)
+		}
+		vRows.Close()
+		if err := vRows.Err(); err != nil {
+			return nil, false, err
+		}
+	}
+
+	govDecisions := make([]map[string]any, 0, len(decisionRows))
+	for _, d := range decisionRows {
+		votes := votesByDecision[d.ID]
+		excluded := make(map[string]bool)
+		for _, rec := range conflicts {
+			if applications.ConflictApplies(rec, d.FinalisedAt) {
+				excluded[rec.UserID] = true
+			}
+		}
+		var currentUserVote *string
+		for _, v := range votes {
+			if v.VoterUserID == tc.UserID {
+				ch := v.Choice
+				currentUserVote = &ch
+				break
+			}
+		}
+		govDecisions = append(govDecisions, map[string]any{
+			"id":              d.ID,
+			"status":          d.Status,
+			"proposedOutcome": d.ProposedOutcome,
+			"finalOutcome":    d.FinalOutcome,
+			"rationale":       d.Rationale,
+			"meetingId":       d.MeetingID,
+			"currentUserVote": currentUserVote,
+			"tally":           applications.TallyVotes(votes, excluded),
+		})
+	}
+	return govDecisions, actorConflicted, nil
+}
+
+func (h *Handler) loadApplicationFamilyLinks(ctx context.Context, scope *db.TenantScope, appID string) ([]applications.FamilyLink, error) {
+	rows, err := scope.Query(ctx, `
+		SELECT id, application_id, requested_by_user_id, relationship, relative_name,
+		       community, notes, relative_deceased, status, decided_by_user_id,
+		       decided_at, decision_note, created_at
+		FROM family_links
+		WHERE organisation_id = $1 AND application_id = $2 AND deleted_at IS NULL
+		ORDER BY created_at DESC
+	`, scope.OrgID, appID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]applications.FamilyLink, 0)
+	for rows.Next() {
+		var l applications.FamilyLink
+		if err := rows.Scan(
+			&l.ID, &l.ApplicationID, &l.RequestedByUserID, &l.Relationship, &l.RelativeName,
+			&l.Community, &l.Notes, &l.RelativeDeceased, &l.Status, &l.DecidedByUserID,
+			&l.DecidedAt, &l.DecisionNote, &l.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		if h.deps.Crypto != nil {
+			l.RelativeName, err = h.deps.Crypto.OpenField(ctx, scope.OrgID, "family_links", "relative_name", l.ID, l.RelativeName)
+			if err != nil {
+				return nil, err
+			}
+			l.Community, err = h.deps.Crypto.OpenOptionalField(ctx, scope.OrgID, "family_links", "community", l.ID, l.Community)
+			if err != nil {
+				return nil, err
+			}
+			l.Notes, err = h.deps.Crypto.OpenOptionalField(ctx, scope.OrgID, "family_links", "notes", l.ID, l.Notes)
+			if err != nil {
+				return nil, err
+			}
+			l.DecisionNote, err = h.deps.Crypto.OpenOptionalField(ctx, scope.OrgID, "family_links", "decision_note", l.ID, l.DecisionNote)
+			if err != nil {
+				return nil, err
+			}
+		}
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
 func (h *Handler) handleApplicationDetail(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	tc, err := db.RequireTenantContext(ctx)
@@ -444,6 +755,7 @@ func (h *Handler) handleApplicationDetail(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	// Authorise and record a single application.viewed audit event for this request.
 	record, err := h.deps.Applications.GetApplicationCaseRecord(ctx, id)
 	if err != nil {
 		writeDomainError(w, r, err)
@@ -451,22 +763,27 @@ func (h *Handler) handleApplicationDetail(w http.ResponseWriter, r *http.Request
 	}
 	app := record.Application
 
-	evidenceRows, err := h.deps.Applications.ListEvidenceForApplication(ctx, id)
+	evidenceRows, err := h.loadApplicationEvidence(ctx, scope, id)
 	if err != nil {
 		writeDomainError(w, r, err)
 		return
 	}
-	evidenceReqRows, err := h.deps.Applications.ListEvidenceRequestsForApplication(ctx, id)
+	evidenceReqRows, err := h.loadApplicationEvidenceRequests(ctx, scope, id)
 	if err != nil {
 		writeDomainError(w, r, err)
 		return
 	}
-	reviewRows, err := h.deps.Applications.ListReviewsForApplication(ctx, id)
+	govReviews, err := h.loadApplicationReviewsWithComments(ctx, scope, id)
 	if err != nil {
 		writeDomainError(w, r, err)
 		return
 	}
-	decisionRows, err := h.deps.Applications.ListDecisions(ctx, id)
+	decisionRows, err := h.loadApplicationDecisions(ctx, scope, id)
+	if err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
+	govDecisions, actorConflicted, err := h.buildDecisionsWithVotes(ctx, scope, tc, id, decisionRows)
 	if err != nil {
 		writeDomainError(w, r, err)
 		return
@@ -493,7 +810,7 @@ func (h *Handler) handleApplicationDetail(w http.ResponseWriter, r *http.Request
 	readFamilyLinks := applications.CanReadFamilyLinks(tc)
 	var familyLinkRows []applications.FamilyLink
 	if readFamilyLinks {
-		familyLinkRows, err = h.deps.Applications.ListFamilyLinks(ctx, id)
+		familyLinkRows, err = h.loadApplicationFamilyLinks(ctx, scope, id)
 		if err != nil {
 			writeDomainError(w, r, err)
 			return
@@ -556,64 +873,6 @@ func (h *Handler) handleApplicationDetail(w http.ResponseWriter, r *http.Request
 		}
 	}
 
-	// Governance reviews + comments
-	govReviews := make([]map[string]any, 0, len(reviewRows))
-	for _, rev := range reviewRows {
-		commentRows, cErr := h.deps.Applications.ListReviewComments(ctx, rev.ID)
-		if cErr != nil {
-			writeDomainError(w, r, cErr)
-			return
-		}
-		comments := make([]map[string]any, 0, len(commentRows))
-		for _, c := range commentRows {
-			comments = append(comments, map[string]any{
-				"id":        c.ID,
-				"body":      c.Body,
-				"createdAt": formatTimeISO(c.CreatedAt),
-			})
-		}
-		govReviews = append(govReviews, map[string]any{
-			"id":        rev.ID,
-			"status":    rev.Status,
-			"content":   rev.Content,
-			"createdAt": formatTimeISO(rev.CreatedAt),
-			"comments":  comments,
-		})
-	}
-
-	// Decisions with votes & mechanical tallies
-	govDecisions := make([]map[string]any, 0, len(decisionRows))
-	for _, d := range decisionRows {
-		dwv, dErr := h.deps.Applications.GetDecisionWithVotes(ctx, d.ID)
-		if dErr != nil {
-			writeDomainError(w, r, dErr)
-			return
-		}
-		var currentUserVote *string
-		for _, v := range dwv.Votes {
-			if v.VoterUserID == tc.UserID {
-				ch := v.Choice
-				currentUserVote = &ch
-				break
-			}
-		}
-		govDecisions = append(govDecisions, map[string]any{
-			"id":              dwv.Decision.ID,
-			"status":          dwv.Decision.Status,
-			"proposedOutcome": dwv.Decision.ProposedOutcome,
-			"finalOutcome":    dwv.Decision.FinalOutcome,
-			"rationale":       dwv.Decision.Rationale,
-			"meetingId":       dwv.Decision.MeetingID,
-			"currentUserVote": currentUserVote,
-			"tally":           dwv.Tally,
-		})
-	}
-
-	actorConflicted, err := h.deps.Applications.ActorConflictedOnApplication(ctx, id)
-	if err != nil {
-		writeDomainError(w, r, err)
-		return
-	}
 	agendaMeetings, err := h.listMeetingsForApplication(ctx, tc, scope, id)
 	if err != nil {
 		writeDomainError(w, r, err)
@@ -1276,6 +1535,7 @@ func (h *Handler) handleMeetingDetail(w http.ResponseWriter, r *http.Request) {
 	agendaPayload := make([]map[string]any, 0, len(agendaRows))
 	for _, item := range agendaRows {
 		decisionsPayload := make([]map[string]any, 0)
+		actorConflicted := false
 		if h.deps.Applications != nil {
 			dRows, dErr := h.deps.Applications.ListDecisions(ctx, item.entry.ApplicationID)
 			if dErr != nil && !isForbiddenError(dErr) {
@@ -1283,43 +1543,18 @@ func (h *Handler) handleMeetingDetail(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if dErr == nil {
-				for _, d := range dRows {
-					dwv, wErr := h.deps.Applications.GetDecisionWithVotes(ctx, d.ID)
-					if wErr != nil {
-						if isForbiddenError(wErr) {
-							continue
-						}
-						writeDomainError(w, r, wErr)
-						return
-					}
-					var currentUserVote *string
-					for _, v := range dwv.Votes {
-						if v.VoterUserID == tc.UserID {
-							ch := v.Choice
-							currentUserVote = &ch
-							break
-						}
-					}
-					decisionsPayload = append(decisionsPayload, map[string]any{
-						"id":              dwv.Decision.ID,
-						"status":          dwv.Decision.Status,
-						"proposedOutcome": dwv.Decision.ProposedOutcome,
-						"finalOutcome":    dwv.Decision.FinalOutcome,
-						"rationale":       dwv.Decision.Rationale,
-						"meetingId":       dwv.Decision.MeetingID,
-						"currentUserVote": currentUserVote,
-						"tally":           dwv.Tally,
-					})
+				var bErr error
+				decisionsPayload, actorConflicted, bErr = h.buildDecisionsWithVotes(ctx, scope, tc, item.entry.ApplicationID, dRows)
+				if bErr != nil {
+					writeDomainError(w, r, bErr)
+					return
 				}
-			}
-		}
-
-		actorConflicted := false
-		if h.deps.Applications != nil {
-			actorConflicted, err = h.deps.Applications.ActorConflictedOnApplication(ctx, item.entry.ApplicationID)
-			if err != nil {
-				writeDomainError(w, r, err)
-				return
+			} else {
+				actorConflicted, err = h.deps.Applications.ActorConflictedOnApplication(ctx, item.entry.ApplicationID)
+				if err != nil {
+					writeDomainError(w, r, err)
+					return
+				}
 			}
 		}
 

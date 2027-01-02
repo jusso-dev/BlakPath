@@ -7,7 +7,7 @@ the same on your machine as in `ap-southeast-2`.
 
 ## Prerequisites
 
-- **Go** `1.26.0` (see `backend/go.mod`)
+- **Go** `1.26.12` (see `backend/go.mod`)
 - **Node.js** `24.24.0` (see `.nvmrc`; engines require `>= 24.24.0`)
 - **pnpm** `9` (`packageManager: pnpm@9.12.0`) — `corepack enable` will pin it
 - **Docker** + **Docker Compose** (for Postgres, Redis, MinIO, ClamAV, Mailpit)

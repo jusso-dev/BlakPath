@@ -91,6 +91,11 @@ export const webhookDeliveries = pgTable(
       table.organisationId,
       table.endpointId,
     ),
+    index('webhook_deliveries_org_endpoint_created_idx').on(
+      table.organisationId,
+      table.endpointId,
+      table.createdAt,
+    ),
     index('webhook_deliveries_org_status_idx').on(table.organisationId, table.status),
   ],
 );

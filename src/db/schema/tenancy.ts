@@ -8,6 +8,7 @@ import {
   pgTable,
   text,
   timestamp,
+  unique,
   uniqueIndex,
 } from 'drizzle-orm/pg-core';
 import { users } from './auth';
@@ -161,10 +162,9 @@ export const featureFlags = pgTable(
     ...timestamps,
   },
   (table) => [
-    uniqueIndex('feature_flags_org_key_unique').on(table.organisationId, table.key),
-    uniqueIndex('feature_flags_platform_key_unique')
-      .on(table.key)
-      .where(sql`${table.organisationId} is null`),
+    unique('feature_flags_org_key_unique')
+      .on(table.organisationId, table.key)
+      .nullsNotDistinct(),
   ],
 );
 

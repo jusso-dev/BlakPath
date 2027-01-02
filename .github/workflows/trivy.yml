@@ -68,22 +68,10 @@ jobs:
 
       - name: Build pinned Node images
         run: |
-          docker build --target base -t blakpath-node-base:scan .
           docker build --target runtime -t blakpath-node-runtime:scan .
           docker build -f Dockerfile.dev --target os -t blakpath-node-dev:scan .
 
-      - name: Trivy production base
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          scan-type: image
-          image-ref: blakpath-node-base:scan
-          scanners: vuln
-          severity: HIGH,CRITICAL
-          ignore-unfixed: false
-          exit-code: '1'
-          format: table
-
-      - name: Trivy production web runtime
+      - name: Trivy production runtime
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
