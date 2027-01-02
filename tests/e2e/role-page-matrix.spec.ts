@@ -1,5 +1,10 @@
 import type { Browser, Page } from '@playwright/test';
-import { expect, test } from './helpers/page';
+import {
+  expect,
+  expectNoCspViolations,
+  test,
+  watchForCspViolations,
+} from './helpers/page';
 import { expectNoWcagViolations } from './helpers/accessibility';
 import { expectNoPageErrors, watchForPageErrors } from './helpers/page-errors';
 import {
@@ -62,8 +67,9 @@ async function expectDeniedStaffRoute(page: Page, path: string): Promise<void> {
     const response = await page.goto(path);
     expect(response?.status() ?? 200, `${path} returned server error`).toBeLessThan(500);
     // Staff pages render a clean access-refusal notice or redirect without 500s.
+    // Match explicit refusal wording only (never a generic "permissions" heading).
     const deniedText = page.getByText(
-      /do not have access|does not include this task|not available|cannot edit|only organisation administrators|unavailable|permission/i,
+      /do not have access|do not have permission|does not include this task|is not available to your role|cannot edit|only organisation administrators|application unavailable|access denied|not authorised/i,
     );
     const redirectedAway = !new URL(page.url()).pathname.startsWith(path);
     if (!redirectedAway) {
@@ -96,10 +102,12 @@ test.describe('all 11 system roles — page access, UI controls, and WCAG 2.2 AA
     const context = await browser.newContext();
     const page = await context.newPage();
     const pageErrors = watchForPageErrors(page);
+    const cspViolations = await watchForCspViolations(page);
     try {
       await signInAsRole(page, account);
       await fn(page);
       expectNoPageErrors(pageErrors);
+      expectNoCspViolations(cspViolations);
     } finally {
       await context.close();
     }

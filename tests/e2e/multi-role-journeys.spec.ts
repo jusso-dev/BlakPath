@@ -1,6 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import type { Page } from '@playwright/test';
-import { expect, test } from './helpers/page';
+import {
+  expect,
+  expectNoCspViolations,
+  test,
+  watchForCspViolations,
+} from './helpers/page';
 import { expectNoWcagViolations } from './helpers/accessibility';
 import { expectNoPageErrors, watchForPageErrors } from './helpers/page-errors';
 import {
@@ -88,6 +93,7 @@ test.describe('multi-role end-to-end user journeys', () => {
       const ctx = await browser.newContext();
       const page = await ctx.newPage();
       const errors = watchForPageErrors(page);
+      const cspViolations = await watchForCspViolations(page);
       try {
         await signInAsRole(page, intake);
 
@@ -116,6 +122,7 @@ test.describe('multi-role end-to-end user journeys', () => {
         await expect(page.getByRole('status')).toContainText('Nothing was created');
         await assertClean(page);
         expectNoPageErrors(errors);
+        expectNoCspViolations(cspViolations);
       } finally {
         await ctx.close();
       }
@@ -133,6 +140,7 @@ test.describe('multi-role end-to-end user journeys', () => {
       const ctx = await browser.newContext();
       const page = await ctx.newPage();
       const errors = watchForPageErrors(page);
+      const cspViolations = await watchForCspViolations(page);
       try {
         await signInAsRole(page, genealogy);
         await page.goto(`/applications/${applicationId}`);
@@ -166,6 +174,7 @@ test.describe('multi-role end-to-end user journeys', () => {
 
         await assertClean(page);
         expectNoPageErrors(errors);
+        expectNoCspViolations(cspViolations);
       } finally {
         await ctx.close();
       }
@@ -176,6 +185,7 @@ test.describe('multi-role end-to-end user journeys', () => {
       const ctx = await browser.newContext();
       const page = await ctx.newPage();
       const errors = watchForPageErrors(page);
+      const cspViolations = await watchForCspViolations(page);
       try {
         await signInAsRole(page, elder);
         await page.goto(`/applications/${applicationId}`);
@@ -190,6 +200,7 @@ test.describe('multi-role end-to-end user journeys', () => {
 
         await assertClean(page);
         expectNoPageErrors(errors);
+        expectNoCspViolations(cspViolations);
       } finally {
         await ctx.close();
       }
@@ -200,6 +211,7 @@ test.describe('multi-role end-to-end user journeys', () => {
       const ctx = await browser.newContext();
       const page = await ctx.newPage();
       const errors = watchForPageErrors(page);
+      const cspViolations = await watchForCspViolations(page);
       try {
         await signInAsRole(page, caseOfficer);
         await page.goto(`/applications/${applicationId}`);
@@ -228,6 +240,7 @@ test.describe('multi-role end-to-end user journeys', () => {
 
         await assertClean(page);
         expectNoPageErrors(errors);
+        expectNoCspViolations(cspViolations);
       } finally {
         await ctx.close();
       }
@@ -238,6 +251,7 @@ test.describe('multi-role end-to-end user journeys', () => {
       const ctx = await browser.newContext();
       const page = await ctx.newPage();
       const errors = watchForPageErrors(page);
+      const cspViolations = await watchForCspViolations(page);
       try {
         await signInAsRole(page, committeeChair);
         await page.goto('/meetings');
@@ -278,6 +292,7 @@ test.describe('multi-role end-to-end user journeys', () => {
 
         await assertClean(page);
         expectNoPageErrors(errors);
+        expectNoCspViolations(cspViolations);
       } finally {
         await ctx.close();
       }
@@ -288,6 +303,7 @@ test.describe('multi-role end-to-end user journeys', () => {
       const ctx = await browser.newContext();
       const page = await ctx.newPage();
       const errors = watchForPageErrors(page);
+      const cspViolations = await watchForCspViolations(page);
       try {
         await signInAsRole(page, committeeMember);
         await page.goto(`/meetings/${meetingId}`);
@@ -326,6 +342,7 @@ test.describe('multi-role end-to-end user journeys', () => {
 
         await assertClean(page);
         expectNoPageErrors(errors);
+        expectNoCspViolations(cspViolations);
       } finally {
         await ctx.close();
       }
@@ -336,6 +353,7 @@ test.describe('multi-role end-to-end user journeys', () => {
       const ctx = await browser.newContext();
       const page = await ctx.newPage();
       const errors = watchForPageErrors(page);
+      const cspViolations = await watchForCspViolations(page);
       try {
         await signInAsRole(page, elder);
         await page.goto(`/meetings/${meetingId}`);
@@ -345,6 +363,7 @@ test.describe('multi-role end-to-end user journeys', () => {
         await expect(page.getByText('Your vote was recorded.')).toBeVisible();
         await assertClean(page);
         expectNoPageErrors(errors);
+        expectNoCspViolations(cspViolations);
       } finally {
         await ctx.close();
       }
@@ -355,6 +374,7 @@ test.describe('multi-role end-to-end user journeys', () => {
       const ctx = await browser.newContext();
       const page = await ctx.newPage();
       const errors = watchForPageErrors(page);
+      const cspViolations = await watchForCspViolations(page);
       try {
         await signInAsRole(page, committeeChair);
         await page.goto(`/meetings/${meetingId}`);
@@ -367,6 +387,7 @@ test.describe('multi-role end-to-end user journeys', () => {
         ).toBeVisible();
         await assertClean(page);
         expectNoPageErrors(errors);
+        expectNoCspViolations(cspViolations);
       } finally {
         await ctx.close();
       }
@@ -377,6 +398,7 @@ test.describe('multi-role end-to-end user journeys', () => {
       const ctx = await browser.newContext();
       const page = await ctx.newPage();
       const errors = watchForPageErrors(page);
+      const cspViolations = await watchForCspViolations(page);
       try {
         await signInAsRole(page, recordsOfficer);
 
@@ -412,6 +434,7 @@ test.describe('multi-role end-to-end user journeys', () => {
         await assertClean(page);
 
         expectNoPageErrors(errors);
+        expectNoCspViolations(cspViolations);
       } finally {
         await ctx.close();
       }
@@ -422,6 +445,7 @@ test.describe('multi-role end-to-end user journeys', () => {
       const ctx = await browser.newContext();
       const page = await ctx.newPage();
       const errors = watchForPageErrors(page);
+      const cspViolations = await watchForCspViolations(page);
       try {
         await signInAsRole(page, committeeChair);
         await page.goto(`/applications/${applicationId}`);
@@ -442,6 +466,7 @@ test.describe('multi-role end-to-end user journeys', () => {
         verificationCode = signed?.verificationCode ?? '';
 
         expectNoPageErrors(errors);
+        expectNoCspViolations(cspViolations);
       } finally {
         await ctx.close();
       }
@@ -452,6 +477,7 @@ test.describe('multi-role end-to-end user journeys', () => {
       const ctx = await browser.newContext();
       const page = await ctx.newPage();
       const errors = watchForPageErrors(page);
+      const cspViolations = await watchForCspViolations(page);
       try {
         await page.goto(`/verify/${verificationCode}`);
         await expect(
@@ -470,6 +496,7 @@ test.describe('multi-role end-to-end user journeys', () => {
         await assertClean(page);
 
         expectNoPageErrors(errors);
+        expectNoCspViolations(cspViolations);
       } finally {
         await ctx.close();
       }
@@ -498,6 +525,7 @@ test.describe('multi-role end-to-end user journeys', () => {
       const ctx = await browser.newContext();
       const page = await ctx.newPage();
       const errors = watchForPageErrors(page);
+      const cspViolations = await watchForCspViolations(page);
       try {
         await signInAsRole(page, operator);
 
@@ -522,6 +550,7 @@ test.describe('multi-role end-to-end user journeys', () => {
         await assertClean(page);
 
         expectNoPageErrors(errors);
+        expectNoCspViolations(cspViolations);
       } finally {
         await ctx.close();
       }
@@ -532,6 +561,7 @@ test.describe('multi-role end-to-end user journeys', () => {
       const ctx = await browser.newContext();
       const page = await ctx.newPage();
       const errors = watchForPageErrors(page);
+      const cspViolations = await watchForCspViolations(page);
       try {
         await signInAsRole(page, orgAdmin);
         await page.goto('/settings/break-glass');
@@ -553,6 +583,7 @@ test.describe('multi-role end-to-end user journeys', () => {
         await assertClean(page);
 
         expectNoPageErrors(errors);
+        expectNoCspViolations(cspViolations);
       } finally {
         await ctx.close();
       }
@@ -563,6 +594,7 @@ test.describe('multi-role end-to-end user journeys', () => {
       const ctx = await browser.newContext();
       const page = await ctx.newPage();
       const errors = watchForPageErrors(page);
+      const cspViolations = await watchForCspViolations(page);
       try {
         await signInAsRole(page, operator);
         await page.goto('/operator/break-glass');
@@ -585,6 +617,7 @@ test.describe('multi-role end-to-end user journeys', () => {
         await assertClean(page);
 
         expectNoPageErrors(errors);
+        expectNoCspViolations(cspViolations);
       } finally {
         await ctx.close();
       }
@@ -595,22 +628,32 @@ test.describe('multi-role end-to-end user journeys', () => {
       const ctx = await browser.newContext();
       const page = await ctx.newPage();
       const errors = watchForPageErrors(page);
+      const cspViolations = await watchForCspViolations(page);
       try {
         await signInAsRole(page, orgAdmin);
         await page.goto('/settings/break-glass');
-        const revokeBtn = page
+        const grantCard = page
           .locator('div')
-          .filter({ hasText: `Support case ${supportCase}` })
+          .filter({ hasText: `Support case ${supportCase}` });
+        const revokeBtn = grantCard
           .getByRole('button', { name: 'Revoke access', exact: true })
           .first();
         await expect(revokeBtn).toBeVisible();
-        await revokeBtn.click();
+        const [revokeRes] = await Promise.all([
+          page.waitForResponse(
+            (res) =>
+              res.url().includes('/api/break-glass/') &&
+              res.url().endsWith('/revoke') &&
+              res.request().method() === 'POST',
+          ),
+          revokeBtn.click(),
+        ]);
+        expect(revokeRes.status()).toBe(200);
+        await expect(
+          grantCard.getByText('revoked', { exact: true }).first(),
+        ).toBeVisible();
 
-        const reviewField = page
-          .locator('div')
-          .filter({ hasText: `Support case ${supportCase}` })
-          .getByLabel('Review notes')
-          .first();
+        const reviewField = grantCard.getByLabel('Review notes').first();
         await expect(reviewField).toBeVisible();
         await reviewField.fill(
           'Emergency read access matched the support case and was revoked promptly.',
@@ -633,6 +676,7 @@ test.describe('multi-role end-to-end user journeys', () => {
         await assertClean(page);
 
         expectNoPageErrors(errors);
+        expectNoCspViolations(cspViolations);
       } finally {
         await ctx.close();
       }
@@ -656,6 +700,7 @@ test.describe('multi-role end-to-end user journeys', () => {
       const ctx = await browser.newContext();
       const page = await ctx.newPage();
       const errors = watchForPageErrors(page);
+      const cspViolations = await watchForCspViolations(page);
       try {
         await signInAsRole(page, orgAdmin);
 
@@ -697,6 +742,7 @@ test.describe('multi-role end-to-end user journeys', () => {
         expect(invitationUrl).toMatch(/\/join\/.+$/);
 
         expectNoPageErrors(errors);
+        expectNoCspViolations(cspViolations);
       } finally {
         await ctx.close();
       }
@@ -706,6 +752,7 @@ test.describe('multi-role end-to-end user journeys', () => {
       const ctx = await browser.newContext();
       const page = await ctx.newPage();
       const errors = watchForPageErrors(page);
+      const cspViolations = await watchForCspViolations(page);
       try {
         // Valid /join/[token]
         await page.goto(invitationUrl);
@@ -747,6 +794,7 @@ test.describe('multi-role end-to-end user journeys', () => {
         await assertClean(page);
 
         expectNoPageErrors(errors);
+        expectNoCspViolations(cspViolations);
       } finally {
         await ctx.close();
       }
