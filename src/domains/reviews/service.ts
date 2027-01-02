@@ -40,9 +40,13 @@ async function loadReview(id: string): Promise<ReviewRow | null> {
   return loaded?.row ?? null;
 }
 
+const REVIEW_UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 async function loadReviewClaim(
   id: string,
 ): Promise<{ row: ReviewRow; versionText: string } | null> {
+  if (!REVIEW_UUID_PATTERN.test(id)) return null;
   const scope = currentScope();
   const rows = await scope.db
     .select(versionedSelection(reviews))
@@ -111,6 +115,7 @@ export async function addReviewComment(
   const input = addReviewCommentSchema.parse(rawInput);
   const review = await loadReview(reviewId);
   if (!review) throw new AuthorizationError('POLICY_DENIED');
+  await getApplication(review.applicationId);
   if (!canComment(review.status as ReviewStatus)) {
     throw new AuthorizationError('POLICY_DENIED', 'This review is finalised.');
   }
@@ -170,6 +175,7 @@ export async function finaliseReview(reviewId: string): Promise<ReviewRow> {
   const loaded = await loadReviewClaim(reviewId);
   if (!loaded) throw new AuthorizationError('POLICY_DENIED');
   const review = loaded.row;
+  await getApplication(review.applicationId);
   if (!canFinalise(review.status as ReviewStatus)) {
     throw new AuthorizationError('POLICY_DENIED', 'This review cannot be finalised.');
   }
@@ -225,6 +231,7 @@ export async function reopenReview(reviewId: string): Promise<ReviewRow> {
   const loaded = await loadReviewClaim(reviewId);
   if (!loaded) throw new AuthorizationError('POLICY_DENIED');
   const review = loaded.row;
+  await getApplication(review.applicationId);
   if (!canReopen(review.status as ReviewStatus)) {
     throw new AuthorizationError('POLICY_DENIED', 'This review is not finalised.');
   }

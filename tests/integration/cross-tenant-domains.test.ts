@@ -1070,6 +1070,11 @@ const upload = {
 const CASES: readonly TenantCase[] = [
   // Applications
   {
+    fn: 'applications/service.assertCanAccessApplication',
+    run: (t) => domain('applications/service').assertCanAccessApplication(t.intakeCase),
+    control: { value: (value) => expect(value).toBeUndefined() },
+  },
+  {
     fn: 'applications/service.getApplication',
     run: (t) => domain('applications/service').getApplication(t.intakeCase),
   },
@@ -2543,7 +2548,7 @@ const TENANT_WIDE_WRITES: ReadonlyArray<{
 ];
 
 /** Raise these with new cases. A lower number means coverage was lost. */
-const EXPECTED_COVERAGE = { withForeignIds: 150, reads: 42, writes: 9, total: 199 };
+const EXPECTED_COVERAGE = { withForeignIds: 151, reads: 42, writes: 9, total: 200 };
 
 /* ---------------------------------------------------------------------------
  * Harness

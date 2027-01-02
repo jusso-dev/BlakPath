@@ -40,18 +40,28 @@ const ADMIN_GOVERNANCE_PERMISSIONS: ReadonlySet<Permission> = new Set([
 ]);
 
 const CASE_SENSITIVE_PERMISSIONS: ReadonlySet<Permission> = new Set([
+  'application:read-any',
+  'application:read-assigned',
+  'application:update-intake',
   'evidence:upload-own',
   'evidence:upload-on-behalf',
   'evidence:read-assigned',
   'evidence:classify',
   'evidence:download',
   'evidence:request',
+  'family-link:request',
+  'family-link:approve',
+  'review:create',
+  'review:finalise',
+  'meeting:pack-access',
   'decision:propose',
   'decision:vote',
   'decision:finalise',
   'certificate:generate',
   'certificate:sign',
   'certificate:revoke',
+  'correspondence:send',
+  'report:export',
 ]);
 
 const CASE_PREPARATION_PERMISSIONS: ReadonlySet<Permission> = new Set([

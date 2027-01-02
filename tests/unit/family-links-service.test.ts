@@ -173,8 +173,12 @@ vi.mock('@/lib/tenancy/context', () => ({
   }),
 }));
 
+const getApplicationMock = vi.hoisted(() =>
+  vi.fn(async () => ({ application: { id: 'app-1' } })),
+);
+
 vi.mock('@/domains/applications', () => ({
-  getApplication: vi.fn(async () => ({ application: { id: 'app-1' } })),
+  getApplication: getApplicationMock,
 }));
 
 vi.mock('@/domains/audit/service', () => ({
@@ -210,6 +214,8 @@ beforeEach(() => {
   state.rows.length = 0;
   state.audits.length = 0;
   state.updates = 0;
+  getApplicationMock.mockReset();
+  getApplicationMock.mockResolvedValue({ application: { id: 'app-1' } });
 });
 
 describe('family-link service', () => {
@@ -321,6 +327,32 @@ describe('family-link service', () => {
     const link = await requestFamilyLink('app-1', input);
     state.userId = 'genealogy-b';
     await expect(approveFamilyLink('app-2', link.id)).rejects.toMatchObject({
+      code: 'POLICY_DENIED',
+    });
+    expect(state.updates).toBe(0);
+  });
+
+  it('refuses approving or disputing when the actor cannot read the application', async () => {
+    const link = await requestFamilyLink('app-1', input);
+    state.userId = 'genealogy-b';
+    getApplicationMock.mockRejectedValue(new AuthorizationError('POLICY_DENIED'));
+
+    await expect(approveFamilyLink('app-1', link.id)).rejects.toMatchObject({
+      code: 'POLICY_DENIED',
+    });
+    await expect(disputeFamilyLink('app-1', link.id)).rejects.toMatchObject({
+      code: 'POLICY_DENIED',
+    });
+    expect(state.updates).toBe(0);
+    expect(state.rows[0]?.status).toBe('requested');
+  });
+
+  it('refuses malformed non-UUID link identifiers cleanly', async () => {
+    state.userId = 'genealogy-b';
+    await expect(approveFamilyLink('app-1', 'not-a-uuid')).rejects.toMatchObject({
+      code: 'POLICY_DENIED',
+    });
+    await expect(withdrawFamilyLink('app-1', 'not-a-uuid')).rejects.toMatchObject({
       code: 'POLICY_DENIED',
     });
     expect(state.updates).toBe(0);

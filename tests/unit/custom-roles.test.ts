@@ -81,6 +81,32 @@ describe('separation of duties for custom roles', () => {
     expect(adminWithEvidence.map((v) => v.rule)).toContain('admin-vs-case-authority');
   });
 
+  it('rejects combining admin governance keys with case reading, reviews, family links, pack access, correspondence, or exports', () => {
+    const forbiddenPairs: Array<[string, string]> = [
+      ['membership:manage', 'application:read-any'],
+      ['tenant:configure', 'application:read-assigned'],
+      ['tenant:configure', 'application:update-intake'],
+      ['membership:manage', 'family-link:request'],
+      ['membership:manage', 'family-link:approve'],
+      ['break-glass:approve', 'review:create'],
+      ['break-glass:approve', 'review:finalise'],
+      ['membership:manage', 'meeting:pack-access'],
+      ['tenant:configure', 'correspondence:send'],
+      ['audit:view', 'report:export'],
+    ];
+
+    for (const [adminPerm, casePerm] of forbiddenPairs) {
+      const violations = evaluateRoleSeparationOfDuties([
+        adminPerm as never,
+        casePerm as never,
+      ]);
+      expect(
+        violations.map((v) => v.rule),
+        `${adminPerm} + ${casePerm}`,
+      ).toContain('admin-vs-case-authority');
+    }
+  });
+
   it('rejects combining intake/case preparation with decision finalisation or certificate signing', () => {
     const prepWithFinalise = evaluateRoleSeparationOfDuties([
       'application:update-intake',

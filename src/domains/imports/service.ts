@@ -8,8 +8,16 @@ import {
 import { createApplicationSchema } from '@/domains/applications/schemas';
 import { recordAudit } from '@/domains/audit/service';
 import { requireTenantContext } from '@/lib/tenancy/context';
-import { requirePermission, subjectFromContext } from '@/lib/permissions/check';
+import {
+  hasPermission,
+  requirePermission,
+  subjectFromContext,
+} from '@/lib/permissions/check';
 import { AuthorizationError } from '@/lib/permissions/errors';
+import {
+  APPLICANT_PORTAL_ROLE_SLUGS,
+  isApplicantOnlyRoleSet,
+} from '@/lib/permissions/roles';
 import { currentScope } from '@/db/tenant-db';
 
 /**
@@ -70,7 +78,17 @@ function isExternalRefUniqueViolation(error: unknown): boolean {
 
 export async function runApplicationImport(raw: unknown): Promise<ImportResult> {
   const ctx = requireTenantContext();
-  requirePermission(subjectFromContext(ctx), 'application:create');
+  const subject = subjectFromContext(ctx);
+  requirePermission(subject, 'application:create');
+  const hasApplicantRole = ctx.roles.some((slug) =>
+    (APPLICANT_PORTAL_ROLE_SLUGS as readonly string[]).includes(slug),
+  );
+  if (
+    isApplicantOnlyRoleSet(ctx.roles) ||
+    (hasApplicantRole && !hasPermission(subject, 'application:update-intake'))
+  ) {
+    throw new AuthorizationError('POLICY_DENIED');
+  }
   const input = importBatchSchema.parse(raw);
   const scope = currentScope();
 

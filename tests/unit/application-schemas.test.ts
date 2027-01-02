@@ -80,9 +80,12 @@ describe('listApplicationsSchema', () => {
     expect(listApplicationsSchema.parse({ limit: '10' }).limit).toBe(10);
   });
 
-  it('rejects an out-of-range limit and unknown status', () => {
+  it('rejects an out-of-range limit, offset, and unknown status', () => {
     expect(listApplicationsSchema.safeParse({ limit: 0 }).success).toBe(false);
     expect(listApplicationsSchema.safeParse({ limit: 1000 }).success).toBe(false);
+    expect(listApplicationsSchema.safeParse({ offset: -1 }).success).toBe(false);
+    expect(listApplicationsSchema.safeParse({ offset: 10_000 }).success).toBe(true);
+    expect(listApplicationsSchema.safeParse({ offset: 10_001 }).success).toBe(false);
     expect(listApplicationsSchema.safeParse({ status: 'approved' }).success).toBe(false);
   });
 
