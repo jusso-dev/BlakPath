@@ -22,3 +22,10 @@ LICENSE
 
 # Vendored SIL OFL font binaries.
 src/domains/certificates/fonts/
+
+# Standalone Vite frontend build/lockfile and Go backend (formatted with gofmt).
+frontend/node_modules/
+frontend/dist/
+frontend/pnpm-lock.yaml
+backend/
+
