@@ -1455,7 +1455,7 @@ func (h *Handler) RecordAttendance(ctx context.Context, meetingID string, input 
 	if err != nil {
 		return nil, err
 	}
-	if m == nil {
+	if m == nil || m.Status == "cancelled" {
 		return nil, db.ErrForbidden()
 	}
 
@@ -1995,32 +1995,62 @@ func (h *Handler) ClearConflict(ctx context.Context, conflictID string) (*Confli
 }
 
 // ExportMeetingsICS serialises the tenant's committee meetings to RFC 5545 .ics.
+// Confidential committee fields (`minutes`, `notes`, `quorum_note`, agenda items,
+// and packs) are NEVER queried or emitted in the exported calendar feed.
 func (h *Handler) ExportMeetingsICS(ctx context.Context, now time.Time) (string, error) {
-	rows, err := h.ListMeetings(ctx)
+	tc, err := db.RequireTenantContext(ctx)
 	if err != nil {
 		return "", err
 	}
-	events := make([]ics.ICSEvent, 0, len(rows))
-	for _, m := range rows {
+	if err := requireAnyPerm(tc, meetingReadPerms...); err != nil {
+		return "", err
+	}
+	scope, err := db.ScopeFromContext(ctx, h.Pool)
+	if err != nil {
+		return "", err
+	}
+	rows, err := scope.Query(ctx,
+		`SELECT id, title, scheduled_start, scheduled_end, location, status
+		 FROM meetings
+		 WHERE organisation_id = $1 AND deleted_at IS NULL
+		 ORDER BY scheduled_start ASC`,
+		scope.OrgID,
+	)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+
+	events := make([]ics.ICSEvent, 0)
+	for rows.Next() {
+		var (
+			id, title, meetingStatus string
+			start                    time.Time
+			end                      *time.Time
+			location                 *string
+		)
+		if err := rows.Scan(&id, &title, &start, &end, &location, &meetingStatus); err != nil {
+			return "", err
+		}
 		status := ics.StatusConfirmed
-		if m.Status == "cancelled" {
+		if meetingStatus == "cancelled" {
 			status = ics.StatusCancelled
 		}
 		ev := ics.ICSEvent{
-			UID:        m.ID + exportedUIDSuffix,
-			Start:      m.ScheduledStart,
-			End:        m.ScheduledEnd,
-			Summary:    m.Title,
+			UID:        id + exportedUIDSuffix,
+			Start:      start,
+			End:        end,
+			Summary:    title,
 			Status:     status,
 			Categories: []string{"Committee meeting"},
 		}
-		if m.Notes != nil {
-			ev.Description = *m.Notes
-		}
-		if m.Location != nil {
-			ev.Location = *m.Location
+		if location != nil {
+			ev.Location = *location
 		}
 		events = append(events, ev)
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
 	}
 	return ics.BuildICSAt("BlakPath Committee Meetings", events, now), nil
 }

@@ -747,8 +747,8 @@ func deleteOrgScopedSessions(ctx context.Context, q scimSessionQuerier, userID, 
 		     OR (
 		       active_organisation_id IS NULL
 		       AND NOT EXISTS (
-		         SELECT 1 FROM memberships m
-		         WHERE m.user_id = $1 AND m.organisation_id <> $2 AND m.status = 'active'
+		         SELECT 1 FROM public.blakpath_list_user_memberships($1) m
+		         WHERE m.organisation_id <> $2 AND m.membership_status = 'active'
 		       )
 		       AND NOT EXISTS (
 		         SELECT 1 FROM users u
@@ -848,22 +848,37 @@ func auditSCIMSessionRevokes(ctx context.Context, tx pgx.Tx, orgID string, sessi
 func replaceSCIMRoles(ctx context.Context, tx pgx.Tx, orgID, membershipID, membershipStatus string, desiredSlugs []string, allowOrgAdmin bool) (added, removed []string, err error) {
 	controllable := SCIMControllableRoles(allowOrgAdmin)
 	rows, err := tx.Query(ctx,
-		`SELECT id, slug FROM roles WHERE organisation_id = $1`,
+		`SELECT id, slug, organisation_id
+		 FROM roles
+		 WHERE organisation_id = $1 OR (organisation_id IS NULL AND is_system = true)`,
 		orgID,
 	)
 	if err != nil {
 		return nil, nil, err
 	}
 	bySlug := make(map[string]string)
+	bySlugOrgOwned := make(map[string]bool)
+	allIDsBySlug := make(map[string][]string)
 	slugByID := make(map[string]string)
 	for rows.Next() {
-		var rid, slug string
-		if err := rows.Scan(&rid, &slug); err != nil {
+		var (
+			rid      string
+			slug     string
+			rowOrgID *string
+		)
+		if err := rows.Scan(&rid, &slug, &rowOrgID); err != nil {
 			rows.Close()
 			return nil, nil, err
 		}
-		bySlug[slug] = rid
 		slugByID[rid] = slug
+		allIDsBySlug[slug] = append(allIDsBySlug[slug], rid)
+		isOrgOwned := rowOrgID != nil
+		if isOrgOwned || !bySlugOrgOwned[slug] {
+			bySlug[slug] = rid
+			if isOrgOwned {
+				bySlugOrgOwned[slug] = true
+			}
+		}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -872,9 +887,7 @@ func replaceSCIMRoles(ctx context.Context, tx pgx.Tx, orgID, membershipID, membe
 
 	var controllableIDs []string
 	for _, slug := range controllable {
-		if rid, ok := bySlug[slug]; ok {
-			controllableIDs = append(controllableIDs, rid)
-		}
+		controllableIDs = append(controllableIDs, allIDsBySlug[slug]...)
 	}
 	if len(controllableIDs) == 0 {
 		return nil, nil, nil
@@ -999,7 +1012,7 @@ func (h *Handler) handleSCIMPostUsers(w http.ResponseWriter, r *http.Request) {
 	desiredSlugs := MapSCIMGroupsToRoles(in, principal.AllowOrganisationAdmin)
 
 	var foundUserID string
-	err = h.pool.QueryRow(ctx, `SELECT id FROM users WHERE email = $1 LIMIT 1`, email).Scan(&foundUserID)
+	err = h.pool.QueryRow(ctx, `SELECT id FROM users WHERE LOWER(email) = $1 LIMIT 1`, email).Scan(&foundUserID)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		WriteSCIMError(w, r, err)
 		return
@@ -1261,7 +1274,7 @@ func (h *Handler) handleSCIMPatchUsers(w http.ResponseWriter, r *http.Request) {
 	active := *activeVal
 
 	var userID string
-	err = h.pool.QueryRow(ctx, `SELECT id FROM users WHERE email = $1 LIMIT 1`, email).Scan(&userID)
+	err = h.pool.QueryRow(ctx, `SELECT id FROM users WHERE LOWER(email) = $1 LIMIT 1`, email).Scan(&userID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		WriteSCIMError(w, r, db.ErrForbidden())
 		return
@@ -1411,7 +1424,7 @@ func (h *Handler) handleSCIMDeleteUsers(w http.ResponseWriter, r *http.Request) 
 	email := strings.ToLower(userName)
 
 	var userID string
-	err = h.pool.QueryRow(ctx, `SELECT id FROM users WHERE email = $1 LIMIT 1`, email).Scan(&userID)
+	err = h.pool.QueryRow(ctx, `SELECT id FROM users WHERE LOWER(email) = $1 LIMIT 1`, email).Scan(&userID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		WriteSCIMError(w, r, db.ErrForbidden())
 		return

@@ -420,7 +420,9 @@ func (h *Handler) handleUpdateRole(w http.ResponseWriter, r *http.Request) {
 				middleware.WriteError(w, r, db.ErrValidation())
 				return
 			}
-			newDesc = &d
+			if d != "" {
+				newDesc = &d
+			}
 		}
 	}
 	if raw, ok := rawMap["permissions"]; ok {

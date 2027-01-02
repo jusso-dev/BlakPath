@@ -5,7 +5,7 @@ import { migrationRoleIssue } from '@/db/migration-url';
  * boot when `NODE_ENV=production` (see `src/lib/env.ts`).
  *
  * `OTEL_EXPORTER_OTLP_ENDPOINT` is optional. Tracing stays off when it is unset
- * (`src/lib/observability/otel.ts`). A value, when present, must be HTTPS on a
+ * (`backend/internal/observability/otel.go`). A value, when present, must be HTTPS on a
  * non-local host.
  *
  * `PRODUCTION_READINESS_KEYS` is every key this function can reject. Tests
@@ -168,7 +168,7 @@ export function validateProductionReadiness(
   }
 
   const database = addRequiredUrl(issues, environment, 'DATABASE_URL', 'postgres:');
-  // `require` is not enough: postgres.js then skips certificate verification,
+  // `require` is not enough: pgx/v5 and postgres.js then skip certificate verification,
   // so a substitute certificate would be accepted. `verify-ca` skips the hostname.
   if (database && database.searchParams.get('sslmode')?.toLowerCase() !== 'verify-full') {
     issues.push({

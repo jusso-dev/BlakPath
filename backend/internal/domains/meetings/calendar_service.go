@@ -424,7 +424,7 @@ func (h *Handler) CreateCalendarEvent(ctx context.Context, input CreateCalendarE
 	if meetingID != nil {
 		var foundOrg string
 		err := scope.QueryRow(ctx,
-			`SELECT organisation_id FROM meetings WHERE organisation_id = $1 AND id = $2 LIMIT 1`,
+			`SELECT organisation_id FROM meetings WHERE organisation_id = $1 AND id = $2 AND deleted_at IS NULL LIMIT 1`,
 			scope.OrgID, *meetingID,
 		).Scan(&foundOrg)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -962,7 +962,7 @@ func (h *Handler) AddAttendee(ctx context.Context, eventID string, input AddAtte
 
 	var lockedID string
 	if err := tx.QueryRow(ctx,
-		`SELECT id FROM calendar_events WHERE organisation_id = $1 AND id = $2 FOR UPDATE`,
+		`SELECT id FROM calendar_events WHERE organisation_id = $1 AND id = $2 AND deleted_at IS NULL FOR UPDATE`,
 		scope.OrgID, eventID,
 	).Scan(&lockedID); err != nil {
 		return nil, db.ErrForbidden()
@@ -1031,9 +1031,10 @@ func (h *Handler) RespondAttendee(ctx context.Context, attendeeID, responseStatu
 	}
 	var existing CalendarAttendee
 	err = scope.QueryRow(ctx,
-		`SELECT id, organisation_id, event_id, user_id, email, display_name, response_status, created_at, updated_at
-		 FROM calendar_event_attendees
-		 WHERE organisation_id = $1 AND id = $2
+		`SELECT a.id, a.organisation_id, a.event_id, a.user_id, a.email, a.display_name, a.response_status, a.created_at, a.updated_at
+		 FROM calendar_event_attendees a
+		 INNER JOIN calendar_events e ON e.id = a.event_id AND e.organisation_id = $1
+		 WHERE a.organisation_id = $1 AND a.id = $2 AND e.deleted_at IS NULL
 		 LIMIT 1`,
 		scope.OrgID, attendeeID,
 	).Scan(&existing.ID, &existing.OrganisationID, &existing.EventID, &existing.UserID, &existing.Email,
@@ -1109,8 +1110,10 @@ func (h *Handler) RemoveAttendee(ctx context.Context, attendeeID string) error {
 	}
 	var eventID string
 	err = scope.QueryRow(ctx,
-		`SELECT event_id FROM calendar_event_attendees
-		 WHERE organisation_id = $1 AND id = $2
+		`SELECT a.event_id
+		 FROM calendar_event_attendees a
+		 INNER JOIN calendar_events e ON e.id = a.event_id AND e.organisation_id = $1
+		 WHERE a.organisation_id = $1 AND a.id = $2 AND e.deleted_at IS NULL
 		 LIMIT 1`,
 		scope.OrgID, attendeeID,
 	).Scan(&eventID)
@@ -1306,7 +1309,7 @@ func (h *Handler) AddReminder(ctx context.Context, eventID string, input AddRemi
 
 	var lockedID string
 	if err := tx.QueryRow(ctx,
-		`SELECT id FROM calendar_events WHERE organisation_id = $1 AND id = $2 FOR UPDATE`,
+		`SELECT id FROM calendar_events WHERE organisation_id = $1 AND id = $2 AND deleted_at IS NULL FOR UPDATE`,
 		scope.OrgID, eventID,
 	).Scan(&lockedID); err != nil {
 		return nil, db.ErrForbidden()
@@ -1476,14 +1479,14 @@ SELECT r.id, r.organisation_id, r.event_id, e.created_by_user_id,
        e.start_at, e.end_at, e.all_day, e.rrule, e.exdate, e.timezone,
        e.status, e.deleted_at, r.minutes_before, r.channel, r.sent_at
 FROM calendar_event_reminders r
-INNER JOIN calendar_events e ON e.id = r.event_id
+INNER JOIN calendar_events e ON e.id = r.event_id AND e.organisation_id = $1
 WHERE r.organisation_id = $1
   AND r.sent_at IS NULL
   AND e.status = 'scheduled'
   AND e.deleted_at IS NULL
   AND (
-    (e.rrule IS NULL AND e.start_at <= ($2 + interval '7 days') AND e.start_at - (r.minutes_before * interval '1 minute') <= $2)
-    OR (e.rrule IS NOT NULL AND e.start_at <= ($2 + interval '7 days'))
+    (e.rrule IS NULL AND e.start_at <= ($2::timestamptz + interval '7 days') AND e.start_at - (r.minutes_before * interval '1 minute') <= $2::timestamptz)
+    OR (e.rrule IS NOT NULL AND e.start_at <= ($2::timestamptz + interval '7 days'))
   )
 ORDER BY (e.start_at - (r.minutes_before * interval '1 minute')) ASC, r.id ASC
 LIMIT $3`

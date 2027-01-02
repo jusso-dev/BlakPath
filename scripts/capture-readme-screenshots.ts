@@ -181,6 +181,29 @@ async function main() {
       },
       'account-security.png',
     );
+
+    await capture(
+      page,
+      '/rights-requests',
+      async () => {
+        await page
+          .getByRole('heading', { name: 'Rights requests', exact: true })
+          .waitFor();
+        await page.getByRole('heading', { name: 'Requests', exact: true }).waitFor();
+        await page.getByRole('button', { name: 'Log a new request' }).waitFor();
+      },
+      'rights-requests.png',
+    );
+
+    await capture(
+      page,
+      '/imports',
+      async () => {
+        await page.getByRole('heading', { name: 'Imports', exact: true }).waitFor();
+        await page.getByRole('button', { name: 'Check import', exact: true }).waitFor();
+      },
+      'imports.png',
+    );
   } finally {
     await browser.close();
   }

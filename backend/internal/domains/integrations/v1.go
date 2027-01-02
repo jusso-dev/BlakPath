@@ -21,14 +21,16 @@ import (
 )
 
 var validApplicationStatuses = map[string]struct{}{
-	"draft":                {},
-	"submitted":            {},
-	"under_review":         {},
-	"information_required": {},
-	"ready_for_committee":  {},
-	"decided":              {},
-	"withdrawn":            {},
-	"closed":               {},
+	"draft":               {},
+	"submitted":           {},
+	"intake_review":       {},
+	"awaiting_evidence":   {},
+	"in_review":           {},
+	"ready_for_committee": {},
+	"in_committee":        {},
+	"decided":             {},
+	"withdrawn":           {},
+	"closed":              {},
 }
 
 // ListApplicationsQuery holds validated pagination and filter options for v1 & MCP.

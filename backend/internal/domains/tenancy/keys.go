@@ -457,15 +457,17 @@ func (h *Handler) handleKeyHealthCheck(w http.ResponseWriter, r *http.Request) {
 
 	ok := failure == nil
 	restored := false
-	if ok && req.Restore && rec.Status == "unavailable" {
+	if ok && req.Restore && rec.Status == "unavailable" && rec.ValidationStatus == "passed" {
 		tag, err := h.Pool.Exec(ctx, `
 			UPDATE organisation_keys
 			SET status = 'active', last_health_at = $1, last_health_state = 'Enabled', updated_at = $1
-			WHERE organisation_id = $2 AND status = 'unavailable'
+			WHERE organisation_id = $2 AND status = 'unavailable' AND validation_status = 'passed'
 		`, checkedAt, tc.OrganisationID)
 		if err == nil && tag.RowsAffected() == 1 {
 			restored = true
 			h.TenantCrypto.EvictOrganisation(tc.OrganisationID)
+			afterRec := *rec
+			afterRec.Status = "active"
 			reason := "key.health_ok"
 			_, _ = audit.RecordAudit(ctx, h.Pool, audit.EventInput{
 				Action:        "key.status_changed",
@@ -474,7 +476,7 @@ func (h *Handler) handleKeyHealthCheck(w http.ResponseWriter, r *http.Request) {
 				Result:        audit.ResultSuccess,
 				Reason:        &reason,
 				PlatformEvent: true,
-				After:         rec.auditMeta(),
+				After:         afterRec.auditMeta(),
 			})
 		}
 	} else if ok {
@@ -523,6 +525,8 @@ func (h *Handler) markKeyUnavailable(ctx context.Context, rec *orgKeyRecord, kms
 	`, now, kmsErr, rec.OrganisationID)
 	if err == nil && tag.RowsAffected() == 1 {
 		h.TenantCrypto.EvictOrganisation(rec.OrganisationID)
+		afterRec := *rec
+		afterRec.Status = "unavailable"
 		reason := "key.kms_refused"
 		_, _ = audit.RecordAudit(ctx, h.Pool, audit.EventInput{
 			Action:        "key.unavailable",
@@ -531,7 +535,7 @@ func (h *Handler) markKeyUnavailable(ctx context.Context, rec *orgKeyRecord, kms
 			Result:        audit.ResultFailure,
 			Reason:        &reason,
 			PlatformEvent: true,
-			After:         rec.auditMeta(),
+			After:         afterRec.auditMeta(),
 		})
 	}
 }

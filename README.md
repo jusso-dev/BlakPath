@@ -29,7 +29,7 @@ image currently stored in `docs/screenshots`, captured directly from the Go
 HTTP/SPA server and Vite React 19 interface.
 
 <details>
-<summary>Open all 9 screenshots, including the analytics dashboard and applications register</summary>
+<summary>Open all 11 screenshots, including the analytics dashboard, meetings, rights requests, and legacy imports</summary>
 
 ### Screenshot index
 
@@ -41,7 +41,9 @@ HTTP/SPA server and Vite React 19 interface.
 6. Work board
 7. Forms
 8. Committee meetings
-9. Account security
+9. Individual rights requests
+10. Legacy imports
+11. Account security
 
 ### Public entry
 
@@ -62,6 +64,10 @@ HTTP/SPA server and Vite React 19 interface.
 ![BlakPath forms](docs/screenshots/forms.png)
 
 ![BlakPath committee meetings](docs/screenshots/meetings.png)
+
+![BlakPath individual rights requests](docs/screenshots/rights-requests.png)
+
+![BlakPath legacy imports](docs/screenshots/imports.png)
 
 ![BlakPath account security](docs/screenshots/account-security.png)
 

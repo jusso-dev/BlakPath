@@ -146,7 +146,7 @@ func withdrawPendingInvitations(ctx context.Context, tx pgx.Tx, orgID, userID st
 	}
 	rows, err := tx.Query(ctx, `
 		UPDATE membership_invitations
-		SET status = 'revoked', revoked_at = $1, updated_at = $1
+		SET status = 'revoked', revoked_at = $1, token_seal = NULL, updated_at = $1
 		WHERE organisation_id = $2 AND LOWER(email) = $3 AND status = 'pending'
 		RETURNING id
 	`, now, orgID, strings.ToLower(strings.TrimSpace(emailAddr)))
@@ -1025,7 +1025,7 @@ func (h *Handler) handleCreateInvitation(w http.ResponseWriter, r *http.Request)
 	expiresAt := now.Add(invitationLifetime)
 	if _, err := tx.Exec(ctx, `
 		UPDATE membership_invitations
-		SET status = 'revoked', revoked_at = $1, updated_at = $1
+		SET status = 'revoked', revoked_at = $1, token_seal = NULL, updated_at = $1
 		WHERE organisation_id = $2 AND LOWER(email) = $3 AND status = 'pending'
 	`, now, tc.OrganisationID, normEmail); err != nil {
 		middleware.WriteError(w, r, err)
@@ -1282,7 +1282,7 @@ func (h *Handler) resolvePendingInvitation(ctx context.Context, rawToken string)
 	if inv.ExpiresAt.Before(h.now()) {
 		_, _ = h.Pool.Exec(ctx, `
 			UPDATE membership_invitations
-			SET status = 'expired', updated_at = $1
+			SET status = 'expired', token_seal = NULL, updated_at = $1
 			WHERE id = $2 AND status = 'pending' AND token_hash = $3
 		`, h.now(), inv.ID, tokenHash)
 		return nil, db.ErrForbidden()

@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/jusso-dev/BlakPath/backend/internal/audit"
 	"github.com/jusso-dev/BlakPath/backend/internal/db"
@@ -159,6 +160,11 @@ func (h *Handler) handleCreateSSOProvider(w http.ResponseWriter, r *http.Request
 		&created.ID, &created.OrganisationID, &created.ProviderKey, &created.Issuer,
 		&created.ClientID, &created.Domain, &created.Enabled, &created.CreatedAt, &created.UpdatedAt,
 	); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			middleware.WriteError(w, r, db.ErrConflict())
+			return
+		}
 		middleware.WriteError(w, r, err)
 		return
 	}
