@@ -499,6 +499,7 @@ func (h *Handler) CreateCalendarEvent(ctx context.Context, input CreateCalendarE
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
+	h.notifyOutlookSync(ctx, scope.OrgID, "calendar_event", created.ID, false)
 	return &CalendarEventMutationResult{Event: created, Conflicts: conflicts}, nil
 }
 
@@ -834,6 +835,7 @@ func (h *Handler) UpdateCalendarEvent(ctx context.Context, eventID string, input
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
+	h.notifyOutlookSync(ctx, scope.OrgID, "calendar_event", saved.ID, false)
 	return &CalendarEventMutationResult{Event: saved, Conflicts: conflicts}, nil
 }
 
@@ -880,7 +882,11 @@ func (h *Handler) DeleteCalendarEvent(ctx context.Context, eventID string) error
 	}); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	h.notifyOutlookSync(ctx, scope.OrgID, "calendar_event", eventID, true)
+	return nil
 }
 
 // AddAttendee attaches an internal member or external email guest to an event.
@@ -1000,6 +1006,7 @@ func (h *Handler) AddAttendee(ctx context.Context, eventID string, input AddAtte
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
+	h.notifyOutlookSync(ctx, scope.OrgID, "calendar_event", eventID, false)
 	return &att, nil
 }
 
@@ -1079,6 +1086,7 @@ func (h *Handler) RespondAttendee(ctx context.Context, attendeeID, responseStatu
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
+	h.notifyOutlookSync(ctx, scope.OrgID, "calendar_event", existing.EventID, false)
 	return &updated, nil
 }
 
@@ -1135,7 +1143,11 @@ func (h *Handler) RemoveAttendee(ctx context.Context, attendeeID string) error {
 	}); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	h.notifyOutlookSync(ctx, scope.OrgID, "calendar_event", eventID, false)
+	return nil
 }
 
 // InviteAttendees emails email-only attendees (those with email and no userId).

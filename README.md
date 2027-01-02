@@ -83,8 +83,10 @@ the platform's underlying systems to use it.
   including an empty one.
 - Empty pages explain what the page is for and offer the next useful action,
   such as creating the first form.
-- Calendar files use plain-language actions: **Add calendar file** and
-  **Download calendar file**.
+- Calendar files use plain-language actions (**Add calendar file** and
+  **Download calendar file**), alongside optional **two-way Microsoft Outlook
+  calendar sync** with per-tenant KMS token encryption and strict exclusion of
+  confidential committee minutes and packs.
 
 ## The one rule everything else serves
 
@@ -272,6 +274,7 @@ BlakPath/
 | [`docs/local-development.md`](docs/local-development.md)                     | Setup, services, Go/Vite commands, testing, troubleshooting                                  |
 | [`docs/council-trust-model.md`](docs/council-trust-model.md)                 | Councils as tenants, clients, teams/groups, identity boundary, onboarding                    |
 | [`docs/calendar-vision.md`](docs/calendar-vision.md)                         | Calendar views, recurrence, attendees, reminders, ICS import/export                          |
+| [`docs/outlook-calendar-sync.md`](docs/outlook-calendar-sync.md)             | Bilateral 2-way Microsoft Outlook Calendar sync (OAuth/PKCE, delta pull, webhook, privacy)   |
 | [`docs/e2e-journeys.md`](docs/e2e-journeys.md)                               | Full user-journey e2e matrix across auth, CoA, teams, calendar                               |
 | [`docs/eks-runbook.md`](docs/eks-runbook.md)                                 | EKS deploy, secret sync, origin edge, restore drill, alarms                                  |
 | [`docs/adr/0001-dedicated-cluster.md`](docs/adr/0001-dedicated-cluster.md)   | Dedicated EKS cluster for BlakPath; shared-cluster rules until cutover                       |

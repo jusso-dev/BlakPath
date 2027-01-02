@@ -10,6 +10,7 @@
  */
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 function readTree(dir) {
   let out = '';
@@ -19,6 +20,137 @@ function readTree(dir) {
     else out += `\n${readFileSync(full, 'utf8')}`;
   }
   return out;
+}
+
+function walkYamlFiles(dir) {
+  const files = [];
+  for (const entry of readdirSync(dir).sort()) {
+    const full = path.join(dir, entry);
+    if (statSync(full).isDirectory()) {
+      files.push(...walkYamlFiles(full));
+    } else if (/\.ya?ml$/i.test(entry)) {
+      files.push(full);
+    }
+  }
+  return files;
+}
+
+/**
+ * Matches a container image reference pinned to an exact 64-hex sha256 digest
+ * (with or without an informational tag before `@sha256:`).
+ */
+const PINNED_DIGEST_IMAGE =
+  /^[a-z0-9][a-z0-9._-]*(?::[0-9]+)?(?:\/[a-z0-9][a-z0-9._-]*)*(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?@sha256:[a-f0-9]{64}$/;
+
+/** Exact sha256 digest value accepted in kustomization `digest:` entries. */
+const PINNED_DIGEST_VALUE = /^sha256:[a-f0-9]{64}$/;
+
+/**
+ * Explicit BlakPath release placeholders permitted in source manifests under
+ * `infra/k8s/`. `scripts/render-release.ts` replaces these with `@sha256:`
+ * digests and refuses mutable tags.
+ */
+const SOURCE_IMAGE_PLACEHOLDERS = new Set([
+  'blakpath/app:unset',
+  'blakpath/worker:unset',
+  '__IMAGE__',
+  '__ECR_REGISTRY__/blakpath/app:__IMAGE_TAG__',
+  '__ECR_REGISTRY__/blakpath/worker:__IMAGE_TAG__',
+]);
+
+/**
+ * Placeholders permitted in kustomize-rendered manifests prior to
+ * `scripts/render-release.ts` digest pinning (`:unset` and `__IMAGE__` must
+ * already be substituted).
+ */
+const RENDERED_IMAGE_PLACEHOLDERS = new Set([
+  '__ECR_REGISTRY__/blakpath/app:__IMAGE_TAG__',
+  '__ECR_REGISTRY__/blakpath/worker:__IMAGE_TAG__',
+]);
+
+function parseYamlScalar(raw) {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return '';
+  const quote = trimmed[0];
+  if (quote === '"' || quote === "'") {
+    const end = trimmed.indexOf(quote, 1);
+    if (end > 0) return trimmed.slice(1, end);
+  }
+  return trimmed.replace(/\s+#.*$/, '').trim();
+}
+
+export function isAllowedImageRef(
+  image,
+  allowedPlaceholders = SOURCE_IMAGE_PLACEHOLDERS,
+) {
+  return PINNED_DIGEST_IMAGE.test(image) || allowedPlaceholders.has(image);
+}
+
+/**
+ * Validates every `image:`, `newTag:`, and `digest:` line in a YAML document.
+ * Any hardcoded mutable tag (e.g. `:latest`, `:main`, `:7350f7c`, `:1.4`) fails
+ * with the exact location and image value.
+ */
+export function imagePinErrorsInText(
+  label,
+  text,
+  allowedPlaceholders = SOURCE_IMAGE_PLACEHOLDERS,
+) {
+  const errors = [];
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i] ?? '';
+    if (/^\s*#/.test(line)) continue;
+
+    const imageMatch = line.match(/^\s*(?:-\s+)?image:\s*(.+)$/);
+    if (imageMatch) {
+      const value = parseYamlScalar(imageMatch[1] ?? '');
+      if (!isAllowedImageRef(value, allowedPlaceholders)) {
+        errors.push(
+          `${label}:${i + 1} has unpinned image "${value}" (must pin @sha256:<64-hex> digest or an explicit BlakPath release placeholder)`,
+        );
+      }
+      continue;
+    }
+
+    const newTagMatch = line.match(/^\s*(?:-\s+)?newTag:\s*(.+)$/);
+    if (newTagMatch) {
+      const value = parseYamlScalar(newTagMatch[1] ?? '');
+      if (value !== '__IMAGE_TAG__') {
+        errors.push(
+          `${label}:${i + 1} has hardcoded mutable kustomize newTag "${value}" (must be "__IMAGE_TAG__" or pin by digest)`,
+        );
+      }
+      continue;
+    }
+
+    const digestMatch = line.match(/^\s*(?:-\s+)?digest:\s*(.+)$/);
+    if (digestMatch) {
+      const value = parseYamlScalar(digestMatch[1] ?? '');
+      if (!PINNED_DIGEST_VALUE.test(value)) {
+        errors.push(
+          `${label}:${i + 1} has invalid kustomize digest "${value}" (must match sha256:<64-hex>)`,
+        );
+      }
+    }
+  }
+  return errors;
+}
+
+export function imagePinErrorsInTree(root, relDir = 'infra/k8s') {
+  const errors = [];
+  const target = path.join(root, relDir);
+  for (const file of walkYamlFiles(target)) {
+    const relPath = path.relative(root, file).split(path.sep).join('/');
+    errors.push(
+      ...imagePinErrorsInText(
+        relPath,
+        readFileSync(file, 'utf8'),
+        SOURCE_IMAGE_PLACEHOLDERS,
+      ),
+    );
+  }
+  return errors;
 }
 
 /**
@@ -73,7 +205,7 @@ function identifierErrors(label, text) {
   return errors;
 }
 
-function sourceErrors(root) {
+export function sourceErrors(root) {
   const errors = [];
   const base = readTree(path.join(root, 'infra/k8s/base'));
   const staging = readTree(path.join(root, 'infra/k8s/overlays/staging'));
@@ -81,6 +213,7 @@ function sourceErrors(root) {
   const cluster = readTree(path.join(root, 'infra/k8s/cluster'));
   const runbook = readFileSync(path.join(root, 'docs/eks-runbook.md'), 'utf8');
 
+  errors.push(...imagePinErrorsInTree(root, 'infra/k8s'));
   errors.push(
     ...identifierErrors('k8s manifests', base + staging + production + cluster),
   );
@@ -172,8 +305,11 @@ function sourceErrors(root) {
   return errors;
 }
 
-function renderedErrors(staging, production) {
+export function renderedErrors(staging, production) {
   const errors = [];
+  errors.push(
+    ...imagePinErrorsInText('rendered staging', staging, RENDERED_IMAGE_PLACEHOLDERS),
+  );
   errors.push(...identifierErrors('rendered staging', staging));
   forbidden(errors, 'rendered staging', staging, [
     '/blakpath/production/',
@@ -205,6 +341,13 @@ function renderedErrors(staging, production) {
     'name: blakpath-staging',
   ]);
 
+  errors.push(
+    ...imagePinErrorsInText(
+      'rendered production',
+      production,
+      RENDERED_IMAGE_PLACEHOLDERS,
+    ),
+  );
   errors.push(...identifierErrors('rendered production', production));
   forbidden(errors, 'rendered production', production, [
     'blakpath-staging',
@@ -256,4 +399,6 @@ function main() {
   console.log('kustomize overlays ok');
 }
 
-main();
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main();
+}

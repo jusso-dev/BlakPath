@@ -272,6 +272,7 @@ func (h *Handler) CreateMeeting(ctx context.Context, input CreateMeetingInput) (
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
+	h.notifyOutlookSync(ctx, scope.OrgID, "meeting", m.ID, false)
 	return &m, nil
 }
 
@@ -521,6 +522,9 @@ func (h *Handler) UpdateMeeting(ctx context.Context, meetingID string, input Upd
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
+	if len(changed) > 0 {
+		h.notifyOutlookSync(ctx, scope.OrgID, "meeting", saved.ID, false)
+	}
 	if err := h.openMeeting(ctx, scope.OrgID, &saved); err != nil {
 		return nil, err
 	}
@@ -613,6 +617,7 @@ func (h *Handler) CancelMeeting(ctx context.Context, meetingID string) (*CancelM
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
+	h.notifyOutlookSync(ctx, scope.OrgID, "meeting", cancelled.ID, true)
 
 	notReturned := h.returnCasesWithoutASitting(ctx, scope, tc, appIDs)
 	if err := h.openMeeting(ctx, scope.OrgID, &cancelled); err != nil {

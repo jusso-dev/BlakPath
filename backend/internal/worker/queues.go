@@ -17,7 +17,7 @@ import (
 	"github.com/jusso-dev/BlakPath/backend/internal/db"
 )
 
-// All 14 BlakPath Asynq queues (13 operational queues + DLQ tracking queue).
+// All 15 BlakPath Asynq queues (14 operational queues + DLQ tracking queue).
 const (
 	QueueMalwareScan        = "malware-scan"
 	QueueEmail              = "email"
@@ -28,6 +28,7 @@ const (
 	QueueImport             = "import"
 	QueueWebhook            = "webhook"
 	QueueReminder           = "reminder"
+	QueueOutlookSync        = "outlook-sync"
 	QueueEncryptionBackfill = "encryption-backfill"
 	QueueKeyHealth          = "key-health"
 	QueueKeyRewrap          = "key-rewrap"
@@ -35,7 +36,7 @@ const (
 	QueueMalwareScanDLQ     = "malware-scan-dlq"
 )
 
-// AllQueues lists all 14 registered queues in stable priority order.
+// AllQueues lists all 15 registered queues in stable priority order.
 var AllQueues = []string{
 	QueueAuthEmail,
 	QueueEmail,
@@ -45,6 +46,7 @@ var AllQueues = []string{
 	QueueExport,
 	QueueImport,
 	QueueReminder,
+	QueueOutlookSync,
 	QueueKeyHealth,
 	QueueKeyRewrap,
 	QueueAuditVerify,
@@ -53,7 +55,7 @@ var AllQueues = []string{
 	QueueMalwareScanDLQ,
 }
 
-// DefaultQueueWeights returns the Asynq queue priority map covering all 14 queues.
+// DefaultQueueWeights returns the Asynq queue priority map covering all 15 queues.
 func DefaultQueueWeights() map[string]int {
 	return map[string]int{
 		QueueAuthEmail:          6,
@@ -64,6 +66,7 @@ func DefaultQueueWeights() map[string]int {
 		QueueExport:             3,
 		QueueImport:             3,
 		QueueReminder:           3,
+		QueueOutlookSync:        3,
 		QueueKeyHealth:          5,
 		QueueKeyRewrap:          2,
 		QueueAuditVerify:        3,
@@ -75,25 +78,28 @@ func DefaultQueueWeights() map[string]int {
 
 // Task type identifiers routed through the Asynq ServeMux.
 const (
-	TaskMalwareScan        = "malware-scan:scan"
-	TaskMalwareScanSweep   = "malware-scan:sweep"
-	TaskMalwareScanDLQ     = "malware-scan-dlq:record"
-	TaskEmailDeliver       = "email:deliver"
-	TaskEmailInvitation    = "email:invitation"
-	TaskEmailLetter        = "email:letter"
-	TaskNotificationSend   = "notification:send"
-	TaskAuditVerify        = "audit-verify:verify"
-	TaskRetentionSweep     = "retention:sweep"
-	TaskExportGenerate     = "export:generate"
-	TaskExportSweep        = "export:sweep"
-	TaskImportApplications = "import:applications"
-	TaskWebhookDeliver     = "webhook:deliver"
-	TaskWebhookSweep       = "webhook:sweep"
-	TaskReminderSweep      = "reminder:sweep"
-	TaskEncryptionBackfill = "encryption-backfill:batch"
-	TaskKeyHealthCheck     = "key-health:check"
-	TaskKeyRewrap          = "key-rewrap:run"
-	TaskAuthEmailReset     = "auth-email:password-reset"
+	TaskMalwareScan           = "malware-scan:scan"
+	TaskMalwareScanSweep      = "malware-scan:sweep"
+	TaskMalwareScanDLQ        = "malware-scan-dlq:record"
+	TaskEmailDeliver          = "email:deliver"
+	TaskEmailInvitation       = "email:invitation"
+	TaskEmailLetter           = "email:letter"
+	TaskNotificationSend      = "notification:send"
+	TaskAuditVerify           = "audit-verify:verify"
+	TaskRetentionSweep        = "retention:sweep"
+	TaskExportGenerate        = "export:generate"
+	TaskExportSweep           = "export:sweep"
+	TaskImportApplications    = "import:applications"
+	TaskWebhookDeliver        = "webhook:deliver"
+	TaskWebhookSweep          = "webhook:sweep"
+	TaskReminderSweep         = "reminder:sweep"
+	TaskOutlookSyncSweep      = "outlook-sync:sweep"
+	TaskOutlookSyncConnection = "outlook-sync:connection"
+	TaskOutlookSyncPush       = "outlook-sync:push"
+	TaskEncryptionBackfill    = "encryption-backfill:batch"
+	TaskKeyHealthCheck        = "key-health:check"
+	TaskKeyRewrap             = "key-rewrap:run"
+	TaskAuthEmailReset        = "auth-email:password-reset"
 )
 
 // PlatformChainID is the sentinel organisationId for platform-level audit-verify jobs.
@@ -104,25 +110,28 @@ const DefaultShutdownGrace = 25 * time.Second
 
 // TaskQueue maps every registered task type to its owning queue name.
 var TaskQueue = map[string]string{
-	TaskMalwareScan:        QueueMalwareScan,
-	TaskMalwareScanSweep:   QueueMalwareScan,
-	TaskMalwareScanDLQ:     QueueMalwareScanDLQ,
-	TaskEmailDeliver:       QueueEmail,
-	TaskEmailInvitation:    QueueEmail,
-	TaskEmailLetter:        QueueEmail,
-	TaskNotificationSend:   QueueNotification,
-	TaskAuditVerify:        QueueAuditVerify,
-	TaskRetentionSweep:     QueueRetention,
-	TaskExportGenerate:     QueueExport,
-	TaskExportSweep:        QueueExport,
-	TaskImportApplications: QueueImport,
-	TaskWebhookDeliver:     QueueWebhook,
-	TaskWebhookSweep:       QueueWebhook,
-	TaskReminderSweep:      QueueReminder,
-	TaskEncryptionBackfill: QueueEncryptionBackfill,
-	TaskKeyHealthCheck:     QueueKeyHealth,
-	TaskKeyRewrap:          QueueKeyRewrap,
-	TaskAuthEmailReset:     QueueAuthEmail,
+	TaskMalwareScan:           QueueMalwareScan,
+	TaskMalwareScanSweep:      QueueMalwareScan,
+	TaskMalwareScanDLQ:        QueueMalwareScanDLQ,
+	TaskEmailDeliver:          QueueEmail,
+	TaskEmailInvitation:       QueueEmail,
+	TaskEmailLetter:           QueueEmail,
+	TaskNotificationSend:      QueueNotification,
+	TaskAuditVerify:           QueueAuditVerify,
+	TaskRetentionSweep:        QueueRetention,
+	TaskExportGenerate:        QueueExport,
+	TaskExportSweep:           QueueExport,
+	TaskImportApplications:    QueueImport,
+	TaskWebhookDeliver:        QueueWebhook,
+	TaskWebhookSweep:          QueueWebhook,
+	TaskReminderSweep:         QueueReminder,
+	TaskOutlookSyncSweep:      QueueOutlookSync,
+	TaskOutlookSyncConnection: QueueOutlookSync,
+	TaskOutlookSyncPush:       QueueOutlookSync,
+	TaskEncryptionBackfill:    QueueEncryptionBackfill,
+	TaskKeyHealthCheck:        QueueKeyHealth,
+	TaskKeyRewrap:             QueueKeyRewrap,
+	TaskAuthEmailReset:        QueueAuthEmail,
 }
 
 // ParseRedisOpt parses a REDIS_URL into an asynq.RedisConnOpt.
@@ -210,6 +219,24 @@ type KeyRewrapPayload struct {
 	OrganisationID string `json:"organisationId"`
 	CorrelationID  string `json:"correlationId"`
 	RewrapID       string `json:"rewrapId"`
+}
+
+// OutlookSyncConnectionPayload identifies one Outlook Calendar connection to sync (IDs-only).
+type OutlookSyncConnectionPayload struct {
+	OrganisationID string `json:"organisationId"`
+	CorrelationID  string `json:"correlationId"`
+	ConnectionID   string `json:"connectionId"`
+	SyncMode       string `json:"syncMode,omitempty"` // "delta" | "full" | "webhook"
+}
+
+// OutlookSyncPushPayload identifies one local calendar event or committee meeting
+// to push to active Outlook connections in the organisation (IDs-only).
+type OutlookSyncPushPayload struct {
+	OrganisationID string `json:"organisationId"`
+	CorrelationID  string `json:"correlationId"`
+	EntityType     string `json:"entityType"` // "calendar_event" | "meeting"
+	EntityID       string `json:"entityId"`
+	SyncMode       string `json:"syncMode,omitempty"` // "upsert" | "delete"
 }
 
 // AuthEmailPayload delivers a password-reset email (non-tenant auth-email queue).
@@ -398,6 +425,44 @@ func (e *Enqueuer) EnqueueKeyRewrap(ctx context.Context, orgID, rewrapID, correl
 		CorrelationID:  correlationID,
 		RewrapID:       rewrapID,
 	}, asynq.MaxRetry(5), asynq.TaskID("rewrap-"+rewrapID))
+	return err
+}
+
+// EnqueueOutlookSyncConnection enqueues an IDs-only bilateral sync job for one
+// Outlook Calendar connection.
+func (e *Enqueuer) EnqueueOutlookSyncConnection(ctx context.Context, orgID, connectionID, syncMode, correlationID string) error {
+	if correlationID == "" {
+		correlationID = db.NewUUIDv7()
+	}
+	if syncMode == "" {
+		syncMode = "delta"
+	}
+	_, err := e.EnqueueTenantTask(ctx, QueueOutlookSync, TaskOutlookSyncConnection, OutlookSyncConnectionPayload{
+		OrganisationID: orgID,
+		CorrelationID:  correlationID,
+		ConnectionID:   connectionID,
+		SyncMode:       syncMode,
+	}, asynq.MaxRetry(5))
+	return err
+}
+
+// EnqueueOutlookSyncPush enqueues an IDs-only outbound push job for a single
+// BlakPath calendar_event or meeting change.
+func (e *Enqueuer) EnqueueOutlookSyncPush(ctx context.Context, orgID, entityType, entityID string, deleted bool, correlationID string) error {
+	if correlationID == "" {
+		correlationID = db.NewUUIDv7()
+	}
+	mode := "upsert"
+	if deleted {
+		mode = "delete"
+	}
+	_, err := e.EnqueueTenantTask(ctx, QueueOutlookSync, TaskOutlookSyncPush, OutlookSyncPushPayload{
+		OrganisationID: orgID,
+		CorrelationID:  correlationID,
+		EntityType:     entityType,
+		EntityID:       entityID,
+		SyncMode:       mode,
+	}, asynq.MaxRetry(5))
 	return err
 }
 

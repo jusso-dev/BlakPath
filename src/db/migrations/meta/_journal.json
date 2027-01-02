@@ -414,6 +414,13 @@
       "when": 1798889312007,
       "tag": "0058_import_jobs_and_legacy_provenance",
       "breakpoints": true
+    },
+    {
+      "idx": 59,
+      "version": "7",
+      "when": 1798890195869,
+      "tag": "0059_outlook_calendar_sync",
+      "breakpoints": true
     }
   ]
 }

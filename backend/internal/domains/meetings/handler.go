@@ -22,11 +22,19 @@ const maxICSBytes = 1024 * 1024
 // Handler serves committee meeting, agenda, conflict, meeting pack, calendar,
 // and ICS import/export endpoints.
 type Handler struct {
-	Pool         *pgxpool.Pool
-	Auth         *middleware.Authenticator
-	Crypto       *tenantcrypto.Service
-	Mailer       *email.Sender
-	EnqueueEmail func(ctx context.Context, orgID, correlationID, messageID string) error
+	Pool                    *pgxpool.Pool
+	Auth                    *middleware.Authenticator
+	Crypto                  *tenantcrypto.Service
+	Mailer                  *email.Sender
+	EnqueueEmail            func(ctx context.Context, orgID, correlationID, messageID string) error
+	EnqueueOutlookEventSync func(ctx context.Context, orgID, entityType, entityID string, deleted bool) error
+}
+
+func (h *Handler) notifyOutlookSync(ctx context.Context, orgID, entityType, entityID string, deleted bool) {
+	if h == nil || h.EnqueueOutlookEventSync == nil || orgID == "" || entityID == "" {
+		return
+	}
+	_ = h.EnqueueOutlookEventSync(ctx, orgID, entityType, entityID, deleted)
 }
 
 // NewHandler constructs a meetings/calendar Handler.

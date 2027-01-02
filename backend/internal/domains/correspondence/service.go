@@ -7,6 +7,7 @@ import (
 	"net/mail"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 
@@ -186,8 +187,8 @@ func (h *Handler) CreateTemplate(ctx context.Context, input CreateTemplateInput)
 	name := strings.TrimSpace(input.Name)
 	subj := strings.TrimSpace(input.SubjectTemplate)
 	body := strings.TrimSpace(input.BodyTemplate)
-	if name == "" || len(name) > 120 || !validKinds[input.Kind] ||
-		subj == "" || len(subj) > 200 || body == "" || len(body) > 20000 {
+	if name == "" || utf8.RuneCountInString(name) > 120 || !validKinds[input.Kind] ||
+		subj == "" || utf8.RuneCountInString(subj) > 200 || body == "" || utf8.RuneCountInString(body) > 20000 {
 		return nil, db.ErrValidation("Invalid request")
 	}
 	if err := assertKnownMerge(subj); err != nil {
@@ -276,7 +277,7 @@ func (h *Handler) UpdateTemplate(ctx context.Context, templateID string, input U
 	var nextName *string
 	if input.Name != nil {
 		s := strings.TrimSpace(*input.Name)
-		if s == "" || len(s) > 120 {
+		if s == "" || utf8.RuneCountInString(s) > 120 {
 			return nil, "", db.ErrValidation("Invalid request")
 		}
 		nextName = &s
@@ -284,7 +285,7 @@ func (h *Handler) UpdateTemplate(ctx context.Context, templateID string, input U
 	var nextSubj *string
 	if input.SubjectTemplate != nil {
 		s := strings.TrimSpace(*input.SubjectTemplate)
-		if s == "" || len(s) > 200 {
+		if s == "" || utf8.RuneCountInString(s) > 200 {
 			return nil, "", db.ErrValidation("Invalid request")
 		}
 		if err := assertKnownMerge(s); err != nil {
@@ -295,7 +296,7 @@ func (h *Handler) UpdateTemplate(ctx context.Context, templateID string, input U
 	var nextBody *string
 	if input.BodyTemplate != nil {
 		s := strings.TrimSpace(*input.BodyTemplate)
-		if s == "" || len(s) > 20000 {
+		if s == "" || utf8.RuneCountInString(s) > 20000 {
 			return nil, "", db.ErrValidation("Invalid request")
 		}
 		if err := assertKnownMerge(s); err != nil {
@@ -678,7 +679,7 @@ func (h *Handler) loadDecisionFacts(ctx context.Context, scope *db.TenantScope, 
 	var rowAppID string
 	err := scope.QueryRow(ctx,
 		`SELECT id, application_id, status, final_outcome, finalised_at
-		 FROM decisions WHERE organisation_id = $1 AND id = $2 LIMIT 1`,
+		 FROM decisions WHERE organisation_id = $1 AND id = $2 AND deleted_at IS NULL LIMIT 1`,
 		scope.OrgID, decID,
 	).Scan(&f.ID, &rowAppID, &f.Status, &f.FinalOutcome, &f.FinalisedAt)
 	if errors.Is(err, pgx.ErrNoRows) || rowAppID != appID {
@@ -712,7 +713,7 @@ func (h *Handler) loadCertFacts(ctx context.Context, scope *db.TenantScope, appI
 	var rowAppID string
 	err := scope.QueryRow(ctx,
 		`SELECT id, application_id, status, reference, pdf_object_key
-		 FROM certificates WHERE organisation_id = $1 AND id = $2 LIMIT 1`,
+		 FROM certificates WHERE organisation_id = $1 AND id = $2 AND deleted_at IS NULL LIMIT 1`,
 		scope.OrgID, certID,
 	).Scan(&f.ID, &rowAppID, &f.Status, &f.Reference, &f.PDFObjectKey)
 	if errors.Is(err, pgx.ErrNoRows) || rowAppID != appID {
@@ -865,13 +866,13 @@ func (h *Handler) DraftCorrespondence(ctx context.Context, applicationID string,
 	var subjTmpl, bodyTmpl string
 	if input.SubjectTemplate != nil {
 		subjTmpl = strings.TrimSpace(*input.SubjectTemplate)
-		if len(subjTmpl) > 200 {
+		if utf8.RuneCountInString(subjTmpl) > 200 {
 			return nil, db.ErrValidation("Invalid request")
 		}
 	}
 	if input.BodyTemplate != nil {
 		bodyTmpl = strings.TrimSpace(*input.BodyTemplate)
-		if len(bodyTmpl) > 20000 {
+		if utf8.RuneCountInString(bodyTmpl) > 20000 {
 			return nil, db.ErrValidation("Invalid request")
 		}
 	}
@@ -1159,6 +1160,9 @@ func (h *Handler) SendCorrespondence(ctx context.Context, correspondenceID, expe
 		MissingMergeFields:   missing,
 		HasRelatedRecord:     hasRelated,
 	}); block != "" {
+		if block == "communications_paused" {
+			h.recordSendBlockedAudit(ctx, existing.ID, existing.Kind, existing.Channel, existing.ApplicationID, block)
+		}
 		return nil, newCorrespondenceError(block)
 	}
 
@@ -1244,9 +1248,43 @@ func (h *Handler) SendCorrespondence(ctx context.Context, correspondenceID, expe
 
 	tx, err := scope.Begin(ctx)
 	if err != nil {
+		if pdfKey != nil && h.Storage != nil {
+			_ = h.Storage.DeleteObject(ctx, h.Storage.EvidenceBucket(), *pdfKey)
+		}
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Re-check Sorry Business communication pause atomically against the live
+	// application row so a pause activated concurrently cannot be bypassed.
+	var livePausedAt *time.Time
+	err = tx.QueryRow(ctx,
+		`SELECT communications_paused_at
+		 FROM applications
+		 WHERE organisation_id = $1 AND id = $2 AND deleted_at IS NULL
+		 FOR SHARE`,
+		scope.OrgID, existing.ApplicationID,
+	).Scan(&livePausedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		if pdfKey != nil && h.Storage != nil {
+			_ = h.Storage.DeleteObject(ctx, h.Storage.EvidenceBucket(), *pdfKey)
+		}
+		return nil, db.ErrForbidden()
+	}
+	if err != nil {
+		if pdfKey != nil && h.Storage != nil {
+			_ = h.Storage.DeleteObject(ctx, h.Storage.EvidenceBucket(), *pdfKey)
+		}
+		return nil, err
+	}
+	if livePausedAt != nil {
+		_ = tx.Rollback(ctx)
+		if pdfKey != nil && h.Storage != nil {
+			_ = h.Storage.DeleteObject(ctx, h.Storage.EvidenceBucket(), *pdfKey)
+		}
+		h.recordSendBlockedAudit(ctx, existing.ID, existing.Kind, existing.Channel, existing.ApplicationID, "communications_paused")
+		return nil, newCorrespondenceError("communications_paused")
+	}
 
 	sent, err := scanCorrItem(tx.QueryRow(ctx,
 		`UPDATE correspondence_items
@@ -1538,4 +1576,28 @@ func (h *Handler) GetPublicCertificateDownloadURL(ctx context.Context, token str
 		After:          &audit.MetaInput{Data: map[string]any{"via": "correspondence"}, Allow: []string{"via"}},
 	})
 	return signed.URL, nil
+}
+
+func (h *Handler) recordSendBlockedAudit(ctx context.Context, correspondenceID, kind, channel, applicationID, block string) {
+	if h.Pool == nil {
+		return
+	}
+	reason := "correspondence." + block
+	resID := correspondenceID
+	_, _ = audit.RecordAudit(ctx, h.Pool, audit.EventInput{
+		Action:       "correspondence.send_blocked",
+		ResourceType: "correspondence",
+		ResourceID:   &resID,
+		Result:       audit.ResultDenied,
+		Reason:       &reason,
+		After: &audit.MetaInput{
+			Data: map[string]any{
+				"kind":          kind,
+				"channel":       channel,
+				"applicationId": applicationID,
+				"block":         block,
+			},
+			Allow: []string{"kind", "channel", "applicationId", "block"},
+		},
+	})
 }

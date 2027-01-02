@@ -109,6 +109,23 @@ func ValidateTenantPayload(queue string, raw []byte) error {
 				return fmt.Errorf("%w: email invitation kind must be membership or form", ErrPayloadInvalid)
 			}
 			continue
+		case key == "syncMode" && queue == QueueOutlookSync:
+			s, ok := val.(string)
+			if !ok {
+				return fmt.Errorf("%w: outlook syncMode must be a string", ErrPayloadInvalid)
+			}
+			switch s {
+			case "delta", "full", "webhook", "upsert", "delete":
+			default:
+				return fmt.Errorf("%w: outlook syncMode must be delta, full, webhook, upsert, or delete", ErrPayloadInvalid)
+			}
+			continue
+		case key == "entityType" && queue == QueueOutlookSync:
+			s, ok := val.(string)
+			if !ok || (s != "calendar_event" && s != "meeting") {
+				return fmt.Errorf("%w: outlook entityType must be calendar_event or meeting", ErrPayloadInvalid)
+			}
+			continue
 		case idFieldPattern.MatchString(key):
 			s, ok := val.(string)
 			if !ok || strings.TrimSpace(s) == "" {

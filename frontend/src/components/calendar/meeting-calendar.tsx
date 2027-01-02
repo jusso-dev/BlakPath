@@ -1,13 +1,18 @@
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
-import { useEffect, useMemo, useRef, useState, useTransition } from 'react';
-import { Repeat } from 'lucide-react';
+import { usePathname, useRouter, useSearchParams } from 'next/navigation';
+import { useCallback, useEffect, useMemo, useRef, useState, useTransition } from 'react';
+import { RefreshCw, Repeat, X } from 'lucide-react';
 import {
   CalendarEventDetail,
   describeRecurrence,
   type CalendarDetailEvent,
   type CalendarDetailStaffOption,
 } from '@/components/calendar/calendar-event-detail';
+import {
+  OutlookSyncDialog,
+  type OutlookConnectionStatus,
+} from '@/components/calendar/outlook-sync-dialog';
+import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { expandOccurrences } from '@/domains/calendar/recurrence';
 import { cn } from '@/lib/utils';
@@ -228,6 +233,30 @@ function importSummary(result: {
   return parts.join(' ');
 }
 
+function describeOutlookCallbackError(reason: string | null): string {
+  switch (reason) {
+    case 'access_denied':
+    case 'cancelled':
+      return 'Microsoft sign-in was cancelled before calendar access was granted.';
+    case 'invalid_state':
+    case 'state_mismatch':
+    case 'expired_state':
+      return 'Your sign-in session expired before returning to BlakPath. Please try connecting again.';
+    case 'not_configured':
+      return 'Microsoft Outlook sync is not configured for this environment.';
+    case 'no_refresh_token':
+    case 'token_exchange_failed':
+      return 'Microsoft did not complete calendar authorisation. Please try again.';
+    case 'permission_denied':
+    case 'forbidden':
+      return 'You do not have permission to connect Microsoft Outlook sync.';
+    case 'missing_code':
+      return 'Microsoft did not return an authorisation code. Please try again.';
+    default:
+      return 'Could not connect Microsoft Outlook. Please try again.';
+  }
+}
+
 export function MeetingCalendar({
   events,
   calendarEvents = [],
@@ -237,6 +266,7 @@ export function MeetingCalendar({
   canImportMeetings = false,
   currentUserId,
   staffOptions = [],
+  onReload,
 }: {
   events: CalendarEvent[];
   calendarEvents?: CalendarEvent[];
@@ -246,13 +276,25 @@ export function MeetingCalendar({
   canImportMeetings?: boolean;
   currentUserId?: string;
   staffOptions?: readonly CalendarDetailStaffOption[];
+  onReload?: () => void;
 }) {
   const router = useRouter();
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
   const now = useMemo(() => new Date(), []);
   const [view, setView] = useState({ year: now.getFullYear(), month: now.getMonth() });
   const [mode, setMode] = useState<CalendarView>('month');
   const [weekAnchor, setWeekAnchor] = useState<Date>(now);
   const [dayAnchor, setDayAnchor] = useState<Date>(now);
+  const [outlookDialogOpen, setOutlookDialogOpen] = useState(false);
+  const [outlookStatus, setOutlookStatus] = useState<OutlookConnectionStatus | null>(
+    null,
+  );
+  const [outlookBanner, setOutlookBanner] = useState<{
+    tone: 'success' | 'destructive';
+    title: string;
+    message: string;
+  } | null>(null);
   const [overlay, setOverlay] = useState<{
     serverRef: CalendarEvent[];
     created: CalendarEvent[];
@@ -333,6 +375,14 @@ export function MeetingCalendar({
     });
   }
 
+  const refreshCalendar = useCallback(() => {
+    if (onReload) {
+      onReload();
+    } else {
+      router.refresh();
+    }
+  }, [onReload, router]);
+
   // Time-dependent display (today highlights, local-zone times) must only
   // render on client. Server/client clock or zone skew otherwise causes
   // hydration mismatch and spurious page errors in e2e.
@@ -340,6 +390,77 @@ export function MeetingCalendar({
     // eslint-disable-next-line react-hooks/set-state-in-effect -- client-only mount gate prevents SSR hydration mismatch on time-dependent display
     setMounted(true);
   }, []);
+
+  // Silently fetch Outlook sync status for the toolbar indicator dot.
+  // Fails silently on 401/403/500 or network errors so existing calendar
+  // flows and tests are unaffected.
+  const fetchOutlookStatusSilently = useCallback(async (signal?: AbortSignal) => {
+    if (typeof fetch !== 'function') return;
+    try {
+      const res = await fetch('/api/calendar/outlook', {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: { Accept: 'application/json' },
+        signal,
+      });
+      if (!res.ok || signal?.aborted) return;
+      const payload = (await res.json()) as {
+        connection?: { status?: OutlookConnectionStatus } | null;
+      };
+      if (signal?.aborted) return;
+      setOutlookStatus(payload.connection?.status ?? null);
+    } catch {
+      // Fail silently — Outlook sync status is optional chrome on the toolbar.
+    }
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetchOutlookStatusSilently(controller.signal);
+    return () => {
+      controller.abort();
+    };
+  }, [fetchOutlookStatusSilently]);
+
+  // Handle OAuth callback query params (?outlook=connected or ?outlook=error&reason=...).
+  const outlookParam = searchParams.get('outlook');
+  const outlookReasonParam = searchParams.get('reason');
+  const searchParamsString = searchParams.toString();
+
+  useEffect(() => {
+    if (outlookParam !== 'connected' && outlookParam !== 'error') return;
+
+    if (outlookParam === 'connected') {
+      setOutlookBanner({
+        tone: 'success',
+        title: 'Microsoft Outlook connected',
+        message:
+          'Your Microsoft Outlook calendar is now connected and syncing with BlakPath.',
+      });
+      void fetchOutlookStatusSilently();
+      refreshCalendar();
+    } else {
+      setOutlookBanner({
+        tone: 'destructive',
+        title: 'Could not connect Microsoft Outlook',
+        message: describeOutlookCallbackError(outlookReasonParam),
+      });
+    }
+
+    const nextParams = new URLSearchParams(searchParamsString);
+    nextParams.delete('outlook');
+    nextParams.delete('reason');
+    const query = nextParams.toString();
+    router.replace(query ? `${pathname}?${query}` : pathname);
+  }, [
+    outlookParam,
+    outlookReasonParam,
+    searchParamsString,
+    pathname,
+    router,
+    fetchOutlookStatusSilently,
+    refreshCalendar,
+  ]);
 
   const todayKey = ymd(now);
   const allEvents = useMemo(
@@ -796,7 +917,33 @@ export function MeetingCalendar({
               ))}
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setOutlookDialogOpen(true)}
+              >
+                <RefreshCw className="size-3.5" aria-hidden="true" />
+                <span>Outlook sync</span>
+                {outlookStatus === 'active' ? (
+                  <>
+                    <span
+                      aria-hidden="true"
+                      className="size-2 rounded-full bg-emerald-600"
+                    />
+                    <span className="sr-only"> (connected)</span>
+                  </>
+                ) : outlookStatus === 'reauth_required' || outlookStatus === 'error' ? (
+                  <>
+                    <span
+                      aria-hidden="true"
+                      className="size-2 rounded-full bg-amber-500"
+                    />
+                    <span className="sr-only"> (needs attention)</span>
+                  </>
+                ) : null}
+              </Button>
               <Button asChild variant="outline" size="sm">
                 <a href="/api/calendar/meetings" download>
                   Download calendar file
@@ -825,6 +972,38 @@ export function MeetingCalendar({
               ) : null}
             </div>
           </div>
+
+          {outlookBanner ? (
+            <Alert
+              tone={outlookBanner.tone}
+              role={outlookBanner.tone === 'destructive' ? 'alert' : 'status'}
+              title={outlookBanner.title}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <p>{outlookBanner.message}</p>
+                <div className="flex items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setOutlookDialogOpen(true)}
+                  >
+                    Open Outlook sync
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    aria-label="Dismiss Outlook status message"
+                    onClick={() => setOutlookBanner(null)}
+                    className="h-8 w-8 p-0"
+                  >
+                    <X className="size-4" aria-hidden="true" />
+                  </Button>
+                </div>
+              </div>
+            </Alert>
+          ) : null}
 
           {importMessage ? (
             <p role="status" className="text-muted-foreground text-sm">
@@ -1351,6 +1530,12 @@ export function MeetingCalendar({
               </div>
             </div>
           )}
+          <OutlookSyncDialog
+            open={outlookDialogOpen}
+            onOpenChange={setOutlookDialogOpen}
+            onStatusChange={setOutlookStatus}
+            onSynced={refreshCalendar}
+          />
         </>
       )}
     </section>

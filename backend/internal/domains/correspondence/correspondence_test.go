@@ -354,3 +354,207 @@ func TestCorrespondenceNotificationsAndDashboardIntegration(t *testing.T) {
 		t.Fatalf("unexpected dashboard stats: %+v", stats)
 	}
 }
+
+func TestSorryBusinessPauseBlocksEmailAndLetterWithAuditAndResumeRestores(t *testing.T) {
+	pool, cfg := openTestCorrDB(t)
+	ctx := context.Background()
+
+	orgA := db.NewUUIDv7()
+	orgB := db.NewUUIDv7()
+	userA := db.NewUUIDv7()
+	userB := db.NewUUIDv7()
+	memA := db.NewUUIDv7()
+	memB := db.NewUUIDv7()
+	appA := db.NewUUIDv7()
+
+	t.Cleanup(func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, _ = pool.Exec(cleanCtx, `DELETE FROM organisations WHERE id = ANY($1::uuid[])`, []string{orgA, orgB})
+		_, _ = pool.Exec(cleanCtx, `DELETE FROM users WHERE id = ANY($1::uuid[])`, []string{userA, userB})
+	})
+
+	for _, o := range [][2]string{{orgA, "Wiradjuri LALC"}, {orgB, "Other Tenant LALC"}} {
+		if _, err := pool.Exec(ctx,
+			`INSERT INTO organisations (id, legal_name, slug, status) VALUES ($1, $2, $3, 'active')`,
+			o[0], o[1], "test-sorry-"+o[0],
+		); err != nil {
+			t.Fatalf("insert org %s: %v", o[1], err)
+		}
+	}
+	for _, u := range [][2]string{{userA, "Officer A"}, {userB, "Officer B"}} {
+		if _, err := pool.Exec(ctx,
+			`INSERT INTO users (id, name, email, email_verified) VALUES ($1, $2, $3, true)`,
+			u[0], u[1], "sorry-"+u[0]+"@test.local",
+		); err != nil {
+			t.Fatalf("insert user %s: %v", u[1], err)
+		}
+	}
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO memberships (id, organisation_id, user_id, status, email_notifications)
+		 VALUES ($1, $2, $3, 'active', true), ($4, $5, $6, 'active', true)`,
+		memA, orgA, userA, memB, orgB, userB,
+	); err != nil {
+		t.Fatalf("insert memberships: %v", err)
+	}
+
+	provider, _ := crypto.NewLocalKeyProvider(crypto.DevLocalKey)
+	cryptoSvc := tenantcrypto.NewService(pool, cfg, provider)
+	sealedApplicant, err := cryptoSvc.SealField(ctx, orgA, "applications", "applicant_name", appA, "Talia Mundine")
+	if err != nil {
+		t.Fatalf("seal applicant: %v", err)
+	}
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO applications (id, organisation_id, reference, applicant_name, status, intake)
+		 VALUES ($1, $2, $3, $4, 'in_review', '{"email":"talia@example.test"}'::jsonb)`,
+		appA, orgA, "APP-2026-SRY"+appA[len(appA)-4:], sealedApplicant,
+	); err != nil {
+		t.Fatalf("insert app: %v", err)
+	}
+
+	var enqueued []string
+	var enqMu sync.Mutex
+	store := newMemCorrStore()
+	limiter := middleware.NewRateLimiter(middleware.NewMemoryCounterStore(nil), cfg)
+	h := NewHandler(pool, cfg, nil, cryptoSvc, store, limiter)
+	h.EnqueueLetter = func(_ context.Context, _ string, _ string, msgID string) error {
+		enqMu.Lock()
+		defer enqMu.Unlock()
+		enqueued = append(enqueued, msgID)
+		return nil
+	}
+	r := chi.NewRouter()
+	h.RegisterRoutes(r)
+
+	makeTC := func(orgID, userID, memID string) *db.TenantContext {
+		return &db.TenantContext{
+			OrganisationID: orgID,
+			UserID:         userID,
+			MembershipID:   memID,
+			Permissions: map[string]bool{
+				string(permissions.PermCorrespondenceManageTemplates): true,
+				string(permissions.PermCorrespondenceSend):            true,
+				string(permissions.PermApplicationReadAny):            true,
+			},
+			Roles:         []string{"org-admin"},
+			CorrelationID: db.NewUUIDv7(),
+			RequestID:     db.NewUUIDv7(),
+		}
+	}
+	tcA := makeTC(orgA, userA, memA)
+	tcB := makeTC(orgB, userB, memB)
+
+	// Draft both an outbound email and a printed letter.
+	draftEmailRec := doCorrReq(t, r, tcA, http.MethodPost, "/api/applications/"+appA+"/correspondence", map[string]any{
+		"kind":           "general",
+		"channel":        "email",
+		"recipientEmail": "talia@example.test",
+	})
+	if draftEmailRec.Code != http.StatusCreated {
+		t.Fatalf("draft email = %d: %s", draftEmailRec.Code, draftEmailRec.Body.String())
+	}
+	var emailDraft DraftCorrespondenceResult
+	_ = json.Unmarshal(draftEmailRec.Body.Bytes(), &emailDraft)
+
+	draftLetterRec := doCorrReq(t, r, tcA, http.MethodPost, "/api/applications/"+appA+"/correspondence", map[string]any{
+		"kind":    "general",
+		"channel": "letter",
+	})
+	if draftLetterRec.Code != http.StatusCreated {
+		t.Fatalf("draft letter = %d: %s", draftLetterRec.Code, draftLetterRec.Body.String())
+	}
+	var letterDraft DraftCorrespondenceResult
+	_ = json.Unmarshal(draftLetterRec.Body.Bytes(), &letterDraft)
+
+	// Enable Sorry Business communications pause on application.
+	if _, err := pool.Exec(ctx,
+		`UPDATE applications
+		 SET communications_paused_at = now(), communications_pause_reason = 'sorry_business'
+		 WHERE id = $1`,
+		appA,
+	); err != nil {
+		t.Fatalf("pause app: %v", err)
+	}
+
+	// 1. Outbound EMAIL is blocked with 409 CORRESPONDENCE_COMMUNICATIONS_PAUSED and respectful message.
+	blockedEmail := doCorrReq(t, r, tcA, http.MethodPost, "/api/applications/"+appA+"/correspondence/"+emailDraft.Item.ID+"/send", nil)
+	if blockedEmail.Code != http.StatusConflict ||
+		!strings.Contains(blockedEmail.Body.String(), "CORRESPONDENCE_COMMUNICATIONS_PAUSED") ||
+		!strings.Contains(blockedEmail.Body.String(), "Sorry Business") {
+		t.Fatalf("expected 409 Sorry Business refusal on email, got %d: %s", blockedEmail.Code, blockedEmail.Body.String())
+	}
+
+	// Verify NO message row created and NO email enqueued while paused.
+	var msgCount int
+	_ = pool.QueryRow(ctx, `SELECT COUNT(*) FROM correspondence_messages WHERE organisation_id = $1`, orgA).Scan(&msgCount)
+	if msgCount != 0 || len(enqueued) != 0 {
+		t.Fatalf("expected 0 messages/enqueues while paused, got msgCount=%d enqueued=%d", msgCount, len(enqueued))
+	}
+
+	// 2. Outbound LETTER is also blocked with 409 CORRESPONDENCE_COMMUNICATIONS_PAUSED, no PDF uploaded.
+	blockedLetter := doCorrReq(t, r, tcA, http.MethodPost, "/api/applications/"+appA+"/correspondence/"+letterDraft.Item.ID+"/send", nil)
+	if blockedLetter.Code != http.StatusConflict ||
+		!strings.Contains(blockedLetter.Body.String(), "CORRESPONDENCE_COMMUNICATIONS_PAUSED") {
+		t.Fatalf("expected 409 Sorry Business refusal on letter, got %d: %s", blockedLetter.Code, blockedLetter.Body.String())
+	}
+	if len(store.objects) != 0 {
+		t.Fatalf("expected 0 letter PDFs uploaded while paused, got %d", len(store.objects))
+	}
+
+	// 3. Verify immutable audit events were written for BOTH blocked sends!
+	var blockedAuditCount int
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM audit_events
+		WHERE organisation_id = $1
+		  AND action = 'correspondence.send_blocked'
+		  AND resource_type = 'correspondence'
+		  AND result = 'denied'
+		  AND reason = 'correspondence.communications_paused'
+	`, orgA).Scan(&blockedAuditCount); err != nil {
+		t.Fatalf("query blocked audit events: %v", err)
+	}
+	if blockedAuditCount != 2 {
+		t.Fatalf("expected 2 denied correspondence.send_blocked audit rows, got %d", blockedAuditCount)
+	}
+
+	// 4. Cross-tenant actor (orgB) MUST be refused (403) on list/draft/send for orgA's application.
+	if rec := doCorrReq(t, r, tcB, http.MethodGet, "/api/applications/"+appA+"/correspondence", nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-tenant list = %d, want 403", rec.Code)
+	}
+	if rec := doCorrReq(t, r, tcB, http.MethodPost, "/api/applications/"+appA+"/correspondence/"+emailDraft.Item.ID+"/send", nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-tenant send = %d, want 403", rec.Code)
+	}
+
+	// 5. Resume communications -> both email and letter now send cleanly!
+	if _, err := pool.Exec(ctx,
+		`UPDATE applications
+		 SET communications_paused_at = NULL, communications_pause_reason = NULL
+		 WHERE id = $1`,
+		appA,
+	); err != nil {
+		t.Fatalf("resume app: %v", err)
+	}
+
+	sentEmail := doCorrReq(t, r, tcA, http.MethodPost, "/api/applications/"+appA+"/correspondence/"+emailDraft.Item.ID+"/send", nil)
+	if sentEmail.Code != http.StatusOK {
+		t.Fatalf("send email after resume = %d: %s", sentEmail.Code, sentEmail.Body.String())
+	}
+	var sentEmailResp struct {
+		Correspondence CorrespondenceItem `json:"correspondence"`
+	}
+	_ = json.Unmarshal(sentEmail.Body.Bytes(), &sentEmailResp)
+	if sentEmailResp.Correspondence.Status != "sent" || sentEmailResp.Correspondence.MessageID == nil {
+		t.Fatalf("expected sent email with messageId, got %+v", sentEmailResp.Correspondence)
+	}
+	if len(enqueued) != 1 || enqueued[0] != *sentEmailResp.Correspondence.MessageID {
+		t.Fatalf("expected enqueued messageId %s, got %v", *sentEmailResp.Correspondence.MessageID, enqueued)
+	}
+
+	sentLetter := doCorrReq(t, r, tcA, http.MethodPost, "/api/applications/"+appA+"/correspondence/"+letterDraft.Item.ID+"/send", nil)
+	if sentLetter.Code != http.StatusOK {
+		t.Fatalf("send letter after resume = %d: %s", sentLetter.Code, sentLetter.Body.String())
+	}
+	if len(store.objects) != 1 {
+		t.Fatalf("expected 1 uploaded letter PDF after resume, got %d", len(store.objects))
+	}
+}

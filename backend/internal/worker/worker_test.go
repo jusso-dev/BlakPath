@@ -71,13 +71,13 @@ func (m *mockRegistrar) Shutdown() {
 	m.shutdown = true
 }
 
-func TestAll14QueuesRegistered(t *testing.T) {
-	if len(AllQueues) != 14 {
-		t.Fatalf("len(AllQueues) = %d, want 14", len(AllQueues))
+func TestAll15QueuesRegistered(t *testing.T) {
+	if len(AllQueues) != 15 {
+		t.Fatalf("len(AllQueues) = %d, want 15", len(AllQueues))
 	}
 	weights := DefaultQueueWeights()
-	if len(weights) != 14 {
-		t.Fatalf("len(DefaultQueueWeights) = %d, want 14", len(weights))
+	if len(weights) != 15 {
+		t.Fatalf("len(DefaultQueueWeights) = %d, want 15", len(weights))
 	}
 	for _, q := range AllQueues {
 		if weights[q] <= 0 {
@@ -98,6 +98,8 @@ func TestIDsOnlyPayloadValidation(t *testing.T) {
 		{QueueImport, `{"organisationId":"` + orgID + `","correlationId":"corr-1","importJobId":"` + evID + `"}`},
 		{QueueEmail, `{"organisationId":"` + orgID + `","correlationId":"corr-1","invitationId":"` + evID + `","kind":"membership"}`},
 		{QueueEncryptionBackfill, `{"organisationId":"` + orgID + `","correlationId":"corr-1","cursor":"` + evID + `"}`},
+		{QueueOutlookSync, `{"organisationId":"` + orgID + `","correlationId":"corr-1","connectionId":"` + evID + `","syncMode":"webhook"}`},
+		{QueueOutlookSync, `{"organisationId":"` + orgID + `","correlationId":"corr-1","entityType":"calendar_event","entityId":"` + evID + `","syncMode":"upsert"}`},
 		{QueueAuditVerify, `{"organisationId":"platform","correlationId":"bp:scheduled:audit-verify:platform","platformChain":true}`},
 	}
 	for _, tc := range validPayloads {
@@ -119,6 +121,9 @@ func TestIDsOnlyPayloadValidation(t *testing.T) {
 		{"platform sentinel rejected on non-audit queue", QueueRetention, `{"organisationId":"platform","correlationId":"c1","platformChain":true}`},
 		{"missing correlationId", QueueRetention, `{"organisationId":"` + orgID + `"}`},
 		{"invalid email kind", QueueEmail, `{"organisationId":"` + orgID + `","correlationId":"c1","invitationId":"` + evID + `","kind":"reset"}`},
+		{"invalid outlook syncMode", QueueOutlookSync, `{"organisationId":"` + orgID + `","correlationId":"c1","connectionId":"` + evID + `","syncMode":"arbitrary"}`},
+		{"invalid outlook entityType", QueueOutlookSync, `{"organisationId":"` + orgID + `","correlationId":"c1","entityType":"applicant","entityId":"` + evID + `"}`},
+		{"PII subject on outlook queue", QueueOutlookSync, `{"organisationId":"` + orgID + `","correlationId":"c1","connectionId":"` + evID + `","subject":"Confidential Meeting"}`},
 	}
 	for _, tc := range invalidPayloads {
 		if err := ValidateTenantPayload(tc.queue, []byte(tc.body)); err == nil {
@@ -216,6 +221,12 @@ func TestEnqueuerValidatesIDsOnlyAndEnqueues(t *testing.T) {
 	if err := enq.EnqueueApplicationImport(context.Background(), orgID, id, "corr-imp"); err != nil {
 		t.Fatalf("EnqueueApplicationImport: %v", err)
 	}
+	if err := enq.EnqueueOutlookSyncConnection(context.Background(), orgID, id, "webhook", "corr-out-conn"); err != nil {
+		t.Fatalf("EnqueueOutlookSyncConnection: %v", err)
+	}
+	if err := enq.EnqueueOutlookSyncPush(context.Background(), orgID, "calendar_event", id, false, "corr-out-push"); err != nil {
+		t.Fatalf("EnqueueOutlookSyncPush: %v", err)
+	}
 	if err := enq.EnqueueAuthEmail(context.Background(), AuthEmailPayload{
 		Kind: "password-reset",
 		To:   "user@example.test",
@@ -224,8 +235,8 @@ func TestEnqueuerValidatesIDsOnlyAndEnqueues(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("EnqueueAuthEmail: %v", err)
 	}
-	if len(mc.tasks) != 5 {
-		t.Fatalf("enqueued tasks = %d, want 5", len(mc.tasks))
+	if len(mc.tasks) != 7 {
+		t.Fatalf("enqueued tasks = %d, want 7", len(mc.tasks))
 	}
 }
 
@@ -353,13 +364,13 @@ func TestSchedulerReconciliation(t *testing.T) {
 	orgA := db.NewUUIDv7()
 	orgB := db.NewUUIDv7()
 
-	// 2 active orgs -> 1 platform audit + 2*7 tenant schedules = 15 entries
+	// 2 active orgs -> 1 platform audit + 2*8 tenant schedules = 17 entries
 	res1, err := sched.Reconcile([]string{orgA, orgB, orgA})
 	if err != nil {
 		t.Fatalf("Reconcile 1: %v", err)
 	}
-	if res1.ActiveTenants != 2 || res1.Registered != 15 || res1.Removed != 0 {
-		t.Fatalf("Reconcile 1 = %+v, want ActiveTenants=2 Registered=15 Removed=0", res1)
+	if res1.ActiveTenants != 2 || res1.Registered != 17 || res1.Removed != 0 {
+		t.Fatalf("Reconcile 1 = %+v, want ActiveTenants=2 Registered=17 Removed=0", res1)
 	}
 
 	// Re-running with same set is idempotent.
@@ -371,13 +382,13 @@ func TestSchedulerReconciliation(t *testing.T) {
 		t.Fatalf("Reconcile 2 = %+v, want 0 registered/removed", res2)
 	}
 
-	// Suspending orgB unregisters its 7 schedules while keeping platform + orgA (8 total).
+	// Suspending orgB unregisters its 8 schedules while keeping platform + orgA (9 total).
 	res3, err := sched.Reconcile([]string{orgA})
 	if err != nil {
 		t.Fatalf("Reconcile 3: %v", err)
 	}
-	if res3.Removed != 7 || len(reg.registered) != 8 {
-		t.Fatalf("Reconcile 3 = %+v len=%d, want Removed=7 len=8", res3, len(reg.registered))
+	if res3.Removed != 8 || len(reg.registered) != 9 {
+		t.Fatalf("Reconcile 3 = %+v len=%d, want Removed=8 len=9", res3, len(reg.registered))
 	}
 }
 

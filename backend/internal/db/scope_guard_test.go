@@ -69,6 +69,10 @@ var tenantScopedTables = map[string]bool{
 	"organisation_keys":             true,
 	"organisation_settings":         true,
 	"organisation_sso_providers":    true,
+	"outlook_calendar_connections":  true,
+	"outlook_calendar_oauth_states": true,
+	"outlook_calendar_sync_items":   true,
+	"outlook_calendar_sync_runs":    true,
 	"representative_authorisations": true,
 	"retention_policies":            true,
 	"review_comments":               true,
@@ -134,6 +138,7 @@ var scopeGuardAllowlist = map[allowlistKey]string{
 	{"integrations/scim.go", "handleSCIMDeleteUsers"}: "SCIM user deprovisioning revokes membership ID resolved within path org",
 
 	// Public join/invitation flows and authenticated user's own organisation selector.
+	{"outlook/handler.go", "lookupConnectionBySubscriptionID"}:   "unauthenticated Graph webhook lookup by subscription_id followed by constant-time SHA-256 clientState verification",
 	{"pagedata/handler.go", "listMembershipsForUser"}:            "lists authenticated user's own active memberships for org switcher",
 	{"pagedata/handler.go", "hasUnavailableMembership"}:          "checks if authenticated user belongs to a suspended/closed organisation",
 	{"pagedata/public_auth.go", "handleJoinInvitation"}:          "public join invitation lookup & expiry by token_hash",

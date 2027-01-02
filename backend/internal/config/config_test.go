@@ -143,3 +143,58 @@ func TestLoadFromOverrides(t *testing.T) {
 		t.Fatalf("AppOrigin = %q, %v", origin, err)
 	}
 }
+
+func TestLoadFromMicrosoftOutlookConfig(t *testing.T) {
+	t.Run("defaults tenant ID to common", func(t *testing.T) {
+		cfg, err := LoadFrom(mapLookup(baseEnv()))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.MicrosoftOAuthTenantID != "common" {
+			t.Errorf("MicrosoftOAuthTenantID = %q, want common", cfg.MicrosoftOAuthTenantID)
+		}
+		if cfg.MicrosoftOAuthClientID != "" || cfg.MicrosoftOAuthClientSecret != "" {
+			t.Errorf("expected empty Microsoft OAuth creds by default")
+		}
+	})
+
+	t.Run("accepts valid Outlook OAuth and webhook settings", func(t *testing.T) {
+		env := baseEnv()
+		env["MICROSOFT_OAUTH_CLIENT_ID"] = "client-123"
+		env["MICROSOFT_OAUTH_CLIENT_SECRET"] = "secret-456"
+		env["MICROSOFT_OAUTH_TENANT_ID"] = "organizations"
+		env["MICROSOFT_OAUTH_REDIRECT_URI"] = "https://app.blakpath.org.au/api/calendar/outlook/callback"
+		env["MICROSOFT_GRAPH_WEBHOOK_URL"] = "https://app.blakpath.org.au/api/calendar/outlook/webhook"
+		cfg, err := LoadFrom(mapLookup(env))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.MicrosoftOAuthClientID != "client-123" ||
+			cfg.MicrosoftOAuthClientSecret != "secret-456" ||
+			cfg.MicrosoftOAuthTenantID != "organizations" ||
+			cfg.MicrosoftOAuthRedirectURI != "https://app.blakpath.org.au/api/calendar/outlook/callback" ||
+			cfg.MicrosoftGraphWebhookURL != "https://app.blakpath.org.au/api/calendar/outlook/webhook" {
+			t.Fatalf("unexpected outlook config: %+v", cfg)
+		}
+	})
+
+	t.Run("rejects invalid Outlook URLs and malformed tenant ID", func(t *testing.T) {
+		env := baseEnv()
+		env["MICROSOFT_OAUTH_TENANT_ID"] = "../evil/tenant"
+		env["MICROSOFT_OAUTH_REDIRECT_URI"] = "not-a-url"
+		env["MICROSOFT_GRAPH_WEBHOOK_URL"] = "also-not-a-url"
+		_, err := LoadFrom(mapLookup(env))
+		if err == nil {
+			t.Fatal("expected error for invalid Outlook config")
+		}
+		for _, key := range []string{
+			"MICROSOFT_OAUTH_TENANT_ID",
+			"MICROSOFT_OAUTH_REDIRECT_URI",
+			"MICROSOFT_GRAPH_WEBHOOK_URL",
+		} {
+			if !strings.Contains(err.Error(), key) {
+				t.Errorf("error %q missing key %q", err.Error(), key)
+			}
+		}
+	})
+}

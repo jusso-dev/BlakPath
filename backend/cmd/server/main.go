@@ -28,10 +28,12 @@ import (
 	"github.com/jusso-dev/BlakPath/backend/internal/domains/governance"
 	"github.com/jusso-dev/BlakPath/backend/internal/domains/integrations"
 	"github.com/jusso-dev/BlakPath/backend/internal/domains/meetings"
+	"github.com/jusso-dev/BlakPath/backend/internal/domains/outlook"
 	"github.com/jusso-dev/BlakPath/backend/internal/domains/pagedata"
 	"github.com/jusso-dev/BlakPath/backend/internal/domains/tenancy"
 	"github.com/jusso-dev/BlakPath/backend/internal/email"
 	"github.com/jusso-dev/BlakPath/backend/internal/middleware"
+	"github.com/jusso-dev/BlakPath/backend/internal/observability"
 	"github.com/jusso-dev/BlakPath/backend/internal/storage"
 	"github.com/jusso-dev/BlakPath/backend/internal/tenantcrypto"
 	"github.com/jusso-dev/BlakPath/backend/internal/worker"
@@ -156,7 +158,25 @@ func buildRouter(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, rd
 		meetingsHandler.EnqueueEmail = func(ctx context.Context, orgID, correlationID, messageID string) error {
 			return enq.EnqueueLetterEmail(ctx, orgID, messageID, correlationID)
 		}
+		meetingsHandler.EnqueueOutlookEventSync = func(ctx context.Context, orgID, entityType, entityID string, deleted bool) error {
+			return enq.EnqueueOutlookSyncPush(ctx, orgID, entityType, entityID, deleted, middleware.GetCorrelationID(ctx))
+		}
 	}
+
+	var enqueueOutlookConn outlook.EnqueueConnectionSyncFunc
+	if enq != nil {
+		enqueueOutlookConn = func(ctx context.Context, orgID, connID, syncMode, corrID string) error {
+			return enq.EnqueueOutlookSyncConnection(ctx, orgID, connID, syncMode, corrID)
+		}
+	}
+	outlookSvc := outlook.NewService(outlook.ServiceOptions{
+		Pool:            pool,
+		Config:          cfg,
+		Crypto:          tcSvc,
+		EnqueueConnSync: enqueueOutlookConn,
+		Logger:          logger,
+	})
+	outlookHandler := outlook.NewHandler(outlookSvc, authenticator)
 
 	certsHandler := certificates.NewHandler(pool, cfg, authenticator, tcSvc, s3Client, limiter)
 
@@ -243,20 +263,27 @@ func buildRouter(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, rd
 		return nil, fmt.Errorf("init SPA handler (%s): %w", cfg.FrontendDistDir, err)
 	}
 
+	obsReg := observability.NewRegistry()
+
 	r := chi.NewRouter()
 	r.Use(chimw.Recoverer)
 	r.Use(middleware.RequestID)
 	r.Use(middleware.CorrelationID)
+	r.Use(observability.HTTPMiddleware(obsReg, logger))
 	r.Use(middleware.SecurityHeaders)
 	r.Use(middleware.OriginVerify(cfg))
 	r.Use(middleware.CSP(cfg))
 	r.Use(middleware.MutationGuard(cfg))
+
+	// Internal Prometheus metrics endpoint (refused at public edge).
+	r.Get("/api/metrics", observability.MetricsHandler(obsReg))
 
 	// Register all API handlers.
 	authHandler.RegisterRoutes(r)
 	tenancyHandler.RegisterRoutes(r)
 	appsHandler.RegisterRoutes(r)
 	meetingsHandler.RegisterRoutes(r)
+	outlookHandler.RegisterRoutes(r)
 	certsHandler.RegisterRoutes(r)
 	corrHandler.RegisterRoutes(r)
 	formsHandler.RegisterRoutes(r)

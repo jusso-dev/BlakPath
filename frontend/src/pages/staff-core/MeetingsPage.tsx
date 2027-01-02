@@ -79,6 +79,7 @@ export function MeetingsPage() {
           canImportMeetings={data.canImportMeetings ?? data.canCreateMeeting}
           currentUserId={data.currentUserId}
           staffOptions={data.staffOptions}
+          onReload={reload}
         />
         {data.canCreateMeeting ? <ScheduleMeetingForm /> : null}
       </div>

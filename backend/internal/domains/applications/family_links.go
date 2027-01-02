@@ -56,6 +56,9 @@ func CanReadFamilyLinks(tc *db.TenantContext) bool {
 }
 
 func (h *Handler) openFamilyLink(ctx context.Context, orgID string, link FamilyLink) (FamilyLink, error) {
+	if h.Crypto == nil {
+		return link, nil
+	}
 	var err error
 	link.RelativeName, err = h.Crypto.OpenField(ctx, orgID, "family_links", "relative_name", link.ID, link.RelativeName)
 	if err != nil {
@@ -97,9 +100,15 @@ func (h *Handler) loadFamilyLink(ctx context.Context, scope *db.TenantScope, lin
 		return nil, nil
 	}
 	link, err := scanFamilyLink(scope.QueryRow(ctx,
-		`SELECT `+familyLinkSelectCols+`
-		 FROM family_links
-		 WHERE organisation_id = $1 AND id = $2 AND deleted_at IS NULL
+		`SELECT fl.id, fl.application_id, fl.requested_by_user_id, fl.relationship, fl.relative_name,
+		        fl.community, fl.notes, fl.relative_deceased, fl.status, fl.decided_by_user_id,
+		        fl.decided_at, fl.decision_note, fl.created_at
+		 FROM family_links fl
+		 INNER JOIN applications a
+		   ON a.id = fl.application_id
+		  AND a.organisation_id = fl.organisation_id
+		  AND a.deleted_at IS NULL
+		 WHERE fl.organisation_id = $1 AND fl.id = $2 AND fl.deleted_at IS NULL
 		 LIMIT 1`,
 		scope.OrgID, linkID,
 	))
@@ -210,17 +219,20 @@ func (h *Handler) RequestFamilyLink(ctx context.Context, applicationID string, i
 	}
 
 	id := db.NewUUIDv7()
-	sealedRelName, err := h.Crypto.SealField(ctx, scope.OrgID, "family_links", "relative_name", id, relName)
-	if err != nil {
-		return nil, err
-	}
-	sealedComm, err := h.Crypto.SealOptionalField(ctx, scope.OrgID, "family_links", "community", id, comm)
-	if err != nil {
-		return nil, err
-	}
-	sealedNotes, err := h.Crypto.SealOptionalField(ctx, scope.OrgID, "family_links", "notes", id, notes)
-	if err != nil {
-		return nil, err
+	sealedRelName, sealedComm, sealedNotes := relName, comm, notes
+	if h.Crypto != nil {
+		sealedRelName, err = h.Crypto.SealField(ctx, scope.OrgID, "family_links", "relative_name", id, relName)
+		if err != nil {
+			return nil, err
+		}
+		sealedComm, err = h.Crypto.SealOptionalField(ctx, scope.OrgID, "family_links", "community", id, comm)
+		if err != nil {
+			return nil, err
+		}
+		sealedNotes, err = h.Crypto.SealOptionalField(ctx, scope.OrgID, "family_links", "notes", id, notes)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	tx, err := scope.Begin(ctx)
@@ -328,9 +340,12 @@ func (h *Handler) decideFamilyLink(ctx context.Context, applicationID, linkID, n
 		return nil, err
 	}
 
-	sealedNote, err := h.Crypto.SealOptionalField(ctx, scope.OrgID, "family_links", "decision_note", linkID, cleanNote)
-	if err != nil {
-		return nil, err
+	sealedNote := cleanNote
+	if h.Crypto != nil {
+		sealedNote, err = h.Crypto.SealOptionalField(ctx, scope.OrgID, "family_links", "decision_note", linkID, cleanNote)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	tx, err := scope.Begin(ctx)
@@ -467,6 +482,89 @@ func (h *Handler) WithdrawFamilyLink(ctx context.Context, applicationID, linkID 
 	return &opened, nil
 }
 
+// UpdateFamilyLinkDeceased updates the cultural-safety deceased-person flag on
+// an existing family link with full tenant isolation and audit logging.
+func (h *Handler) UpdateFamilyLinkDeceased(ctx context.Context, applicationID, linkID string, relativeDeceased bool) (*FamilyLink, error) {
+	tc, err := db.RequireTenantContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !CanReadFamilyLinks(tc) {
+		return nil, permissions.NewAuthorizationError(permissions.ErrCodePermissionDenied)
+	}
+	scope, err := db.ScopeFromContext(ctx, h.Pool)
+	if err != nil {
+		return nil, err
+	}
+	if err := scope.AssertWritable(); err != nil {
+		return nil, err
+	}
+	if _, err := h.GetApplication(ctx, applicationID); err != nil {
+		return nil, err
+	}
+
+	existing, err := h.loadFamilyLink(ctx, scope, linkID)
+	if err != nil {
+		return nil, err
+	}
+	if existing == nil || existing.ApplicationID != applicationID {
+		return nil, permissions.NewAuthorizationError(permissions.ErrCodePolicyDenied)
+	}
+
+	tx, err := scope.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	updated, err := scanFamilyLink(tx.QueryRow(ctx,
+		`UPDATE family_links
+		 SET relative_deceased = $1, updated_at = now()
+		 WHERE organisation_id = $2 AND id = $3 AND application_id = $4 AND deleted_at IS NULL
+		 RETURNING `+familyLinkSelectCols,
+		relativeDeceased, scope.OrgID, linkID, applicationID,
+	))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, permissions.NewAuthorizationError(permissions.ErrCodePolicyDenied)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	resID := linkID
+	if _, err := audit.RecordAudit(ctx, tx, audit.EventInput{
+		Action:       "family_link.updated",
+		ResourceType: "family_link",
+		ResourceID:   &resID,
+		Result:       audit.ResultSuccess,
+		Before: &audit.MetaInput{
+			Data: map[string]any{
+				"relativeDeceased": existing.RelativeDeceased,
+			},
+			Allow: []string{"relativeDeceased"},
+		},
+		After: &audit.MetaInput{
+			Data: map[string]any{
+				"applicationId":    applicationID,
+				"relativeDeceased": updated.RelativeDeceased,
+			},
+			Allow: []string{"applicationId", "relativeDeceased"},
+		},
+	}); err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+
+	opened, err := h.openFamilyLink(ctx, scope.OrgID, updated)
+	if err != nil {
+		return nil, err
+	}
+	return &opened, nil
+}
+
 // ---------------------------------------------------------------------------
 // HTTP Handlers
 // ---------------------------------------------------------------------------
@@ -478,7 +576,14 @@ func (h *Handler) handleListFamilyLinks(w http.ResponseWriter, r *http.Request) 
 		writeDomainError(w, r, err)
 		return
 	}
-	middleware.WriteJSON(w, http.StatusOK, map[string]any{"links": links})
+	warning := DefaultDeceasedNameWarning
+	if scope, err := db.ScopeFromContext(r.Context(), h.Pool); err == nil {
+		warning = h.LoadDeceasedNameWarning(r.Context(), scope)
+	}
+	middleware.WriteJSON(w, http.StatusOK, map[string]any{
+		"links":           links,
+		"deceasedWarning": warning,
+	})
 }
 
 func (h *Handler) handleRequestFamilyLink(w http.ResponseWriter, r *http.Request) {
@@ -500,8 +605,9 @@ func (h *Handler) handlePatchFamilyLink(w http.ResponseWriter, r *http.Request) 
 	id := chi.URLParam(r, "id")
 	linkID := chi.URLParam(r, "linkId")
 	var req struct {
-		Operation string  `json:"operation"`
-		Note      *string `json:"note"`
+		Operation        string  `json:"operation"`
+		Note             *string `json:"note"`
+		RelativeDeceased *bool   `json:"relativeDeceased"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeDomainError(w, r, err)
@@ -519,6 +625,12 @@ func (h *Handler) handlePatchFamilyLink(w http.ResponseWriter, r *http.Request) 
 		link, err = h.DisputeFamilyLink(r.Context(), id, linkID, req.Note)
 	case "withdraw":
 		link, err = h.WithdrawFamilyLink(r.Context(), id, linkID)
+	case "set_deceased":
+		if req.RelativeDeceased == nil {
+			writeDomainError(w, r, db.ErrInvalidRequest())
+			return
+		}
+		link, err = h.UpdateFamilyLinkDeceased(r.Context(), id, linkID, *req.RelativeDeceased)
 	default:
 		writeDomainError(w, r, db.ErrInvalidRequest())
 		return

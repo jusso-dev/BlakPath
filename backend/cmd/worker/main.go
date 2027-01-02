@@ -18,6 +18,7 @@ import (
 	"github.com/jusso-dev/BlakPath/backend/internal/config"
 	"github.com/jusso-dev/BlakPath/backend/internal/crypto"
 	"github.com/jusso-dev/BlakPath/backend/internal/db"
+	"github.com/jusso-dev/BlakPath/backend/internal/domains/outlook"
 	"github.com/jusso-dev/BlakPath/backend/internal/email"
 	"github.com/jusso-dev/BlakPath/backend/internal/storage"
 	"github.com/jusso-dev/BlakPath/backend/internal/tenantcrypto"
@@ -118,14 +119,25 @@ func main() {
 	redisClient := redis.NewClient(redisOpt)
 	defer func() { _ = redisClient.Close() }()
 
+	outlookSvc := outlook.NewService(outlook.ServiceOptions{
+		Pool:   pool,
+		Config: cfg,
+		Crypto: tcService,
+		EnqueueConnSync: func(ctx context.Context, orgID, connID, syncMode, corrID string) error {
+			return enqueuer.EnqueueOutlookSyncConnection(ctx, orgID, connID, syncMode, corrID)
+		},
+		Logger: logger,
+	})
+
 	srv, err := worker.NewServer(cfg.RedisURL, worker.Deps{
-		Pool:     pool,
-		Config:   cfg,
-		S3:       s3Client,
-		Crypto:   tcService,
-		Email:    mailer,
-		Enqueuer: enqueuer,
-		Logger:   logger,
+		Pool:           pool,
+		Config:         cfg,
+		S3:             s3Client,
+		Crypto:         tcService,
+		Email:          mailer,
+		Enqueuer:       enqueuer,
+		OutlookService: outlookSvc,
+		Logger:         logger,
 	})
 	if err != nil {
 		logger.Error("failed to initialise worker server", slog.String("err", err.Error()))

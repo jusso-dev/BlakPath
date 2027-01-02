@@ -26,6 +26,7 @@ import (
 	"github.com/jusso-dev/BlakPath/backend/internal/db"
 	"github.com/jusso-dev/BlakPath/backend/internal/domains/applications"
 	"github.com/jusso-dev/BlakPath/backend/internal/domains/integrations"
+	"github.com/jusso-dev/BlakPath/backend/internal/domains/outlook"
 	"github.com/jusso-dev/BlakPath/backend/internal/email"
 	"github.com/jusso-dev/BlakPath/backend/internal/storage"
 	"github.com/jusso-dev/BlakPath/backend/internal/tenantcrypto"
@@ -61,9 +62,10 @@ type Deps struct {
 	ScanStream        ScanStreamFunc
 	WebhookHTTPClient *http.Client
 	HostResolver      integrations.HostResolver
+	OutlookService    *outlook.Service
 }
 
-// Processor implements all 13 Asynq queue handlers and pre-processor gates.
+// Processor implements all 15 Asynq queue handlers and pre-processor gates.
 type Processor struct {
 	pool        *pgxpool.Pool
 	cfg         *config.Config
@@ -71,6 +73,7 @@ type Processor struct {
 	crypto      *tenantcrypto.Service
 	email       *email.Sender
 	enqueuer    *Enqueuer
+	outlook     *outlook.Service
 	logger      *slog.Logger
 	nowFn       func() time.Time
 	orgLoader   OrgStatusLoader
@@ -114,6 +117,24 @@ func NewProcessor(deps Deps) *Processor {
 	if webhookClient == nil {
 		webhookClient = NewSafeWebhookHTTPClient(denyCIDRs, resolver)
 	}
+	outlookSvc := deps.OutlookService
+	if outlookSvc == nil && deps.Pool != nil {
+		var enqueueConn outlook.EnqueueConnectionSyncFunc
+		if deps.Enqueuer != nil {
+			enq := deps.Enqueuer
+			enqueueConn = func(ctx context.Context, orgID, connID, syncMode, corrID string) error {
+				return enq.EnqueueOutlookSyncConnection(ctx, orgID, connID, syncMode, corrID)
+			}
+		}
+		outlookSvc = outlook.NewService(outlook.ServiceOptions{
+			Pool:            deps.Pool,
+			Config:          deps.Config,
+			Crypto:          deps.Crypto,
+			EnqueueConnSync: enqueueConn,
+			Logger:          logger,
+			Now:             nowFn,
+		})
+	}
 
 	return &Processor{
 		pool:        deps.Pool,
@@ -122,6 +143,7 @@ func NewProcessor(deps Deps) *Processor {
 		crypto:      deps.Crypto,
 		email:       deps.Email,
 		enqueuer:    deps.Enqueuer,
+		outlook:     outlookSvc,
 		logger:      logger,
 		nowFn:       nowFn,
 		orgLoader:   orgLoader,
@@ -184,6 +206,9 @@ func (p *Processor) ServeMux() *asynq.ServeMux {
 	mux.HandleFunc(TaskWebhookDeliver, p.handleWebhookDeliver)
 	mux.HandleFunc(TaskWebhookSweep, p.handleWebhookSweep)
 	mux.HandleFunc(TaskReminderSweep, p.handleReminderSweep)
+	mux.HandleFunc(TaskOutlookSyncSweep, p.handleOutlookSyncSweep)
+	mux.HandleFunc(TaskOutlookSyncConnection, p.handleOutlookSyncConnection)
+	mux.HandleFunc(TaskOutlookSyncPush, p.handleOutlookSyncPush)
 	mux.HandleFunc(TaskEncryptionBackfill, p.handleEncryptionBackfill)
 	mux.HandleFunc(TaskKeyHealthCheck, p.handleKeyHealthCheck)
 	mux.HandleFunc(TaskKeyRewrap, p.handleKeyRewrap)
@@ -2136,4 +2161,60 @@ func (p *Processor) handleImportApplications(ctx context.Context, task *asynq.Ta
 		payload.CorrelationID,
 		p.now,
 	)
+}
+
+// ---------------------------------------------------------------------------
+// 14. Microsoft Outlook Calendar bilateral sync (sweep, connection, push)
+// ---------------------------------------------------------------------------
+
+func (p *Processor) handleOutlookSyncSweep(ctx context.Context, task *asynq.Task) error {
+	var payload TenantPayload
+	if err := json.Unmarshal(task.Payload(), &payload); err != nil {
+		return nil
+	}
+	if p.outlook == nil {
+		return nil
+	}
+	return p.outlook.SweepOrganisation(ctx, payload.OrganisationID, payload.CorrelationID)
+}
+
+func (p *Processor) handleOutlookSyncConnection(ctx context.Context, task *asynq.Task) error {
+	var payload OutlookSyncConnectionPayload
+	if err := json.Unmarshal(task.Payload(), &payload); err != nil || payload.ConnectionID == "" {
+		return nil
+	}
+	if p.outlook == nil {
+		return nil
+	}
+	trigger := outlook.TriggerScheduled
+	fullResync := false
+	switch payload.SyncMode {
+	case "webhook":
+		trigger = outlook.TriggerWebhook
+	case "full":
+		trigger = outlook.TriggerInitial
+		fullResync = true
+	}
+	_, err := p.outlook.SyncConnection(ctx, payload.OrganisationID, payload.ConnectionID, outlook.SyncOptions{
+		Trigger:    trigger,
+		FullResync: fullResync,
+	})
+	if errors.Is(err, outlook.ErrSyncInProgress) || errors.Is(err, outlook.ErrReauthRequired) {
+		return nil
+	}
+	if appErr, ok := db.AsAppError(err); ok && (appErr.HTTPStatus == 404 || appErr.HTTPStatus == 409) {
+		return nil
+	}
+	return err
+}
+
+func (p *Processor) handleOutlookSyncPush(ctx context.Context, task *asynq.Task) error {
+	var payload OutlookSyncPushPayload
+	if err := json.Unmarshal(task.Payload(), &payload); err != nil || payload.EntityID == "" {
+		return nil
+	}
+	if p.outlook == nil {
+		return nil
+	}
+	return p.outlook.PushLocalEntity(ctx, payload.OrganisationID, payload.EntityType, payload.EntityID, payload.SyncMode == "delete")
 }

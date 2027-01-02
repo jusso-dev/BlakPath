@@ -13,6 +13,7 @@ export * from './organisation-keys';
 export * from './membership';
 export * from './teams';
 export * from './calendar';
+export * from './outlook-sync';
 export * from './applications';
 export * from './evidence';
 export * from './reviews';

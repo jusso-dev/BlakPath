@@ -218,7 +218,7 @@ func TestMutationGuard(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 
-	// All 7 exempt prefixes pass POST without Origin or JSON Content-Type.
+	// All 8 exempt prefixes pass POST without Origin or JSON Content-Type.
 	for _, path := range []string{
 		"/api/auth/sign-in/email",
 		"/api/mcp",
@@ -228,6 +228,7 @@ func TestMutationGuard(t *testing.T) {
 		"/api/email/events",
 		"/api/public/forms/tok",
 		"/api/csp-report",
+		"/api/calendar/outlook/webhook",
 	} {
 		if !IsMutationOriginExempt(path) {
 			t.Errorf("IsMutationOriginExempt(%q) = false, want true", path)
@@ -239,8 +240,9 @@ func TestMutationGuard(t *testing.T) {
 		}
 	}
 
-	// Cookie-authenticated /api/scim/credentials routes and removed dead
-	// /api/admin/pilot-bootstrap route MUST NOT be exempt from the guard.
+	// Cookie-authenticated /api/scim/credentials routes, /api/calendar/outlook
+	// management routes, and removed dead /api/admin/pilot-bootstrap route MUST
+	// NOT be exempt from the guard.
 	for _, tc := range []struct {
 		method string
 		path   string
@@ -249,6 +251,11 @@ func TestMutationGuard(t *testing.T) {
 		{http.MethodPost, "/api/scim/credentials/01900000-0000-7000-8000-000000000001/rotate"},
 		{http.MethodDelete, "/api/scim/credentials/01900000-0000-7000-8000-000000000001"},
 		{http.MethodPost, "/api/admin/pilot-bootstrap"},
+		{http.MethodPost, "/api/calendar/outlook/connect"},
+		{http.MethodPatch, "/api/calendar/outlook"},
+		{http.MethodDelete, "/api/calendar/outlook"},
+		{http.MethodPost, "/api/calendar/outlook/sync"},
+		{http.MethodPost, "/api/calendar/outlook/calendars"},
 	} {
 		if IsMutationOriginExempt(tc.path) {
 			t.Errorf("IsMutationOriginExempt(%q) = true, want false", tc.path)

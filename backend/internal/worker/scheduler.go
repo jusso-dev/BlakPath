@@ -23,6 +23,7 @@ const (
 	DefaultKeyHealthInterval         = 5 * time.Minute
 	DefaultEvidenceScanSweepInterval = 5 * time.Minute
 	DefaultExportSweepInterval       = 15 * time.Minute
+	DefaultOutlookSyncSweepInterval  = 10 * time.Minute
 	DefaultScheduleSyncInterval      = 5 * time.Minute
 )
 
@@ -35,6 +36,7 @@ type SchedulerIntervals struct {
 	KeyHealth         time.Duration
 	EvidenceScanSweep time.Duration
 	ExportSweep       time.Duration
+	OutlookSyncSweep  time.Duration
 	Sync              time.Duration
 }
 
@@ -48,6 +50,7 @@ func DefaultSchedulerIntervals() SchedulerIntervals {
 		KeyHealth:         DefaultKeyHealthInterval,
 		EvidenceScanSweep: DefaultEvidenceScanSweepInterval,
 		ExportSweep:       DefaultExportSweepInterval,
+		OutlookSyncSweep:  DefaultOutlookSyncSweepInterval,
 		Sync:              DefaultScheduleSyncInterval,
 	}
 }
@@ -148,6 +151,9 @@ func fillDefaultIntervals(in SchedulerIntervals) SchedulerIntervals {
 	if in.ExportSweep <= 0 {
 		in.ExportSweep = def.ExportSweep
 	}
+	if in.OutlookSyncSweep <= 0 {
+		in.OutlookSyncSweep = def.OutlookSyncSweep
+	}
 	if in.Sync <= 0 {
 		in.Sync = def.Sync
 	}
@@ -231,6 +237,7 @@ func (s *Scheduler) Reconcile(activeOrgIDs []string) (ReconcileResult, error) {
 			{QueueKeyHealth, TaskKeyHealthCheck, s.intervals.KeyHealth, 3},
 			{QueueMalwareScan, TaskMalwareScanSweep, s.intervals.EvidenceScanSweep, 3},
 			{QueueExport, TaskExportSweep, s.intervals.ExportSweep, 3},
+			{QueueOutlookSync, TaskOutlookSyncSweep, s.intervals.OutlookSyncSweep, 3},
 		}
 		for _, tj := range tenantJobs {
 			key := TenantSchedulerID(tj.queue, orgID)

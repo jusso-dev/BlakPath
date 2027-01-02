@@ -19,8 +19,9 @@ const (
 )
 
 var (
-	auditDBRolePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,62}$`)
-	snsTopicARNPattern = regexp.MustCompile(`^arn:aws:sns:[a-z0-9-]+:\d{12}:[A-Za-z0-9_-]+$`)
+	auditDBRolePattern   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,62}$`)
+	snsTopicARNPattern   = regexp.MustCompile(`^arn:aws:sns:[a-z0-9-]+:\d{12}:[A-Za-z0-9_-]+$`)
+	oauthTenantIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 )
 
 // Config holds centralised, validated server configuration loaded from
@@ -94,6 +95,13 @@ type Config struct {
 	SSOEntraClientID     string
 	SSOEntraClientSecret string
 	SSOStateSecret       string
+
+	// Microsoft Outlook Calendar sync
+	MicrosoftOAuthClientID     string
+	MicrosoftOAuthClientSecret string
+	MicrosoftOAuthTenantID     string
+	MicrosoftOAuthRedirectURI  string
+	MicrosoftGraphWebhookURL   string
 
 	// Operational / bootstrap
 	PilotBootstrapToken string
@@ -240,6 +248,12 @@ func LoadFrom(lookup func(string) (string, bool)) (*Config, error) {
 		SSOEntraClientSecret: getStr("SSO_ENTRA_CLIENT_SECRET", ""),
 		SSOStateSecret:       getStr("SSO_STATE_SECRET", ""),
 
+		MicrosoftOAuthClientID:     getStr("MICROSOFT_OAUTH_CLIENT_ID", ""),
+		MicrosoftOAuthClientSecret: getStr("MICROSOFT_OAUTH_CLIENT_SECRET", ""),
+		MicrosoftOAuthTenantID:     getStr("MICROSOFT_OAUTH_TENANT_ID", "common"),
+		MicrosoftOAuthRedirectURI:  getStr("MICROSOFT_OAUTH_REDIRECT_URI", ""),
+		MicrosoftGraphWebhookURL:   getStr("MICROSOFT_GRAPH_WEBHOOK_URL", ""),
+
 		PilotBootstrapToken: getStr("PILOT_BOOTSTRAP_TOKEN", ""),
 		AllowDevSeed:        getStr("ALLOW_DEV_SEED", ""),
 		OperatorOncallEmail: getStr("OPERATOR_ONCALL_EMAIL", ""),
@@ -305,6 +319,15 @@ func LoadFrom(lookup func(string) (string, bool)) (*Config, error) {
 	}
 	if cfg.EmailSNSTopicARN != "" && !snsTopicARNPattern.MatchString(cfg.EmailSNSTopicARN) {
 		addIssue("EMAIL_SNS_TOPIC_ARN", "must be a valid SNS topic ARN")
+	}
+	if cfg.MicrosoftOAuthTenantID != "" && !oauthTenantIDPattern.MatchString(cfg.MicrosoftOAuthTenantID) {
+		addIssue("MICROSOFT_OAUTH_TENANT_ID", "must be a valid Entra tenant identifier")
+	}
+	if cfg.MicrosoftOAuthRedirectURI != "" && !isValidURL(cfg.MicrosoftOAuthRedirectURI) {
+		addIssue("MICROSOFT_OAUTH_REDIRECT_URI", "must be a valid URL")
+	}
+	if cfg.MicrosoftGraphWebhookURL != "" && !isValidURL(cfg.MicrosoftGraphWebhookURL) {
+		addIssue("MICROSOFT_GRAPH_WEBHOOK_URL", "must be a valid URL")
 	}
 	if cfg.ClamAVPort <= 0 {
 		addIssue("CLAMAV_PORT", "must be positive")
